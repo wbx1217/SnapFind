@@ -1,0 +1,24 @@
+[package]
+name = "filesearch"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+
+[lib]
+name = "filesearch"
+crate-type = ["cdylib"]
+
+[dependencies]
+napi-ohos = { version = "1.2.0", default-features = false, features = ["napi8", "async", "tokio_rt"] }
+napi-derive-ohos = "1.2.0"
+jwalk = "0.9.0"
+memchr = "2.8.3"
+parking_lot = "0.13.0"
+
+[build-dependencies]
+napi-build-ohos = "1.2.0"
+
+[profile.release]
+lto = true
+opt-level = 3
+strip = true

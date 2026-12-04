@@ -1,0 +1,15 @@
+# 统一换行：交给 git 保管一律 LF，避免脚本在 Windows 上被转成 CRLF 而无法执行
+* text=auto eol=lf
+
+*.sh text eol=lf
+*.rs text eol=lf
+*.mjs text eol=lf
+*.ts text eol=lf
+*.ets text eol=lf
+
+# 二进制产物不做换行转换与差异比较
+*.so binary
+*.hap binary
+*.p12 binary
+*.cer binary
+*.p7b binary
