@@ -52,13 +52,6 @@ export class AppColor {
   static readonly hover: ResourceStr = $r('sys.color.interactive_hover');
   /** 选中底色 */
   static readonly select: ResourceStr = $r('sys.color.interactive_select');
-  /**
-   * 玻璃条底色：带透明度的页面底色。
-   *
-   * 必须自己给半透明底——`backgroundBlurStyle`/`backdropBlur` 只负责「模糊后面的东西」，
-   * 不给底色时它是全透的，文字会糊在内容上。深浅色各一份，见 base/dark 的 color.json。
-   */
-  static readonly glass: ResourceStr = $r('app.color.glass_bar');
 }
 
 /** 字号阶梯：只留 4 档，避免 20/18/15/14/13/12/11/10 八种字号各行其是。 */

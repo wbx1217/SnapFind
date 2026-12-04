@@ -86,10 +86,8 @@ struct Index {
     HdsNavigation(this.pageStack) {
       // 底层列表 + 顶层头部浮层。
       //
-      // 只有「筛选条」那一条是磨砂玻璃：滚动时结果行从它下面穿过、被糊掉，
-      // 这就是 2in1 上「内容在材质下滑动」的正规做法。
-      // 标题栏与搜索框保持不透明——整块头部都玻璃会太重，也会毁掉
-      // 「滚动前后标题栏零变化」这个已经被确认过的预期。
+      // 浮层（搜索区 + 筛选条）现在是一整块不透明底：模糊/玻璃版本已撤掉，
+      // 等有确定目标视觉再做。标题栏仍走 HDS 的材质策略，二者互不影响。
       Stack({ alignContent: Alignment.Top }) {
         ResultList({ vm: this.vm, listScroller: this.listScroller, topInset: this.headerHeight })
 
@@ -112,7 +110,7 @@ struct Index {
           .padding({ left: AppSpace.xl, right: AppSpace.xl, top: AppSpace.md, bottom: AppSpace.md })
           .backgroundColor(AppColor.page)
 
-          // 玻璃条：背景材质由系统给（含模糊、提亮、半透明），不自己叠 blurStyle。
+          // 筛选条：纯色不透明，与上方搜索区同色连成一块。
           SearchFilterBar({ vm: this.vm })
         }
         .width('100%')
