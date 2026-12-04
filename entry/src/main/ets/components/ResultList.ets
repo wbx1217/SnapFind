@@ -1,8 +1,9 @@
 import { SearchHit } from 'libfilesearch.so';
+import { KIND_FOLDER } from '../common/constants/SearchKinds';
 import { HighlightSegment } from '../common/model/SearchModels';
 import { AppColor, AppRadius, AppSize, AppSpace, AppText } from '../common/theme/AppTheme';
 import { kindSymbol } from '../common/util/FileKindIcon';
-import { formatSize } from '../common/util/FormatUtils';
+import { formatMtime, formatSize } from '../common/util/FormatUtils';
 import { buildHighlightSegments } from '../common/util/HighlightUtils';
 import { SearchViewModel } from '../viewmodel/SearchViewModel';
 
@@ -12,6 +13,14 @@ export struct ResultList {
   @Require @Param vm: SearchViewModel;
   /** 由首页传入的滚动器，标题栏靠它感知滚动（bindToScrollable）。 */
   @Require @Param listScroller: Scroller;
+  /**
+   * 头部浮层高度（搜索框 + 玻璃筛选条）。
+   *
+   * 用「透明 ListItem 占位」而不是 List 的 padding：
+   * padding 区的滚动内容会被列表裁掉，玻璃条底下永远是纯色，材质等于白开。
+   * 占位项会随列表一起滚走，后续行才能真正从玻璃下面穿过去。
+   */
+  @Require @Param topInset: number;
 
   /**
    * 结果行。
@@ -57,9 +66,24 @@ export struct ResultList {
       .layoutWeight(1)
       .alignItems(HorizontalAlign.Start)
 
-      Text(formatSize(hit.size))
-        .fontSize(AppText.caption)
-        .fontColor(AppColor.textTertiary)
+      // 右端元信息：大小 + 修改时间，两行右对齐。
+      //
+      // 目录不显示大小：Rust 侧 size 取的是 metadata.len()，目录拿到的是 inode 大小
+      // （4 KB 这类值），对用户是纯误导。时间对目录同样有意义（目录内最后变更时间），保留。
+      Column({ space: 2 }) {
+        if ((hit.kind & KIND_FOLDER) === 0) {
+          Text(formatSize(hit.size))
+            .fontSize(AppText.caption)
+            .fontColor(AppColor.textTertiary)
+        }
+        if (hit.mtime > 0) {
+          Text(formatMtime(hit.mtime))
+            .fontSize(AppText.caption)
+            .fontColor(AppColor.textTertiary)
+        }
+      }
+      .alignItems(HorizontalAlign.End)
+      .margin({ left: AppSpace.sm })
     }
     .width('100%')
     .height(AppSize.row)
@@ -99,10 +123,16 @@ export struct ResultList {
           .fontColor(AppColor.textSecondary)
       }
       .width('100%')
-      .layoutWeight(1)
+      .height('100%')
+      .padding({ top: this.topInset, left: AppSpace.xl, right: AppSpace.xl })
       .justifyContent(FlexAlign.Center)
     } else {
       List({ scroller: this.listScroller }) {
+        // 头部让位项：滚动时它会滚出去，结果行随后从玻璃条底下穿过。
+        ListItem() {
+          Row().width('100%').height(this.topInset)
+        }
+
         LazyForEach(this.vm.dataSource, (hit: SearchHit) => {
           ListItem() {
             this.resultItem(hit)
@@ -110,7 +140,8 @@ export struct ResultList {
         }, (hit: SearchHit) => `${hit.path}|${this.vm.query}|${this.vm.activeMask}`)
       }
       .width('100%')
-      .layoutWeight(1)
+      // Stack 里没有主轴，layoutWeight 不生效，必须显式撑满。
+      .height('100%')
       // 分割线不横贯整行：左侧缩进到文本起点，和 HDS 列表的「线只连内容区」一致。
       .divider({
         strokeWidth: 0.5,

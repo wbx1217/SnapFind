@@ -7,7 +7,7 @@ import {
 import { promptAction } from '@kit.ArkUI';
 import { LOG_DOMAIN, LOG_TAG } from '../common/constants/AppConfig';
 import { ROUTE_DIRECTORY_TREE } from '../common/constants/Routes';
-import { AppColor, AppRadius, AppSpace, AppText } from '../common/theme/AppTheme';
+import { AppColor, AppRadius, AppSize, AppSpace, AppText } from '../common/theme/AppTheme';
 import { EmptyNavParam } from '../common/model/NavParams';
 import { ResultList } from '../components/ResultList';
 import { SearchFilterBar } from '../components/SearchFilterBar';
@@ -28,6 +28,8 @@ struct Index {
   @Provider('pageInfos') pageStack: NavPathStack = new NavPathStack();
   /** 结果列表滚动器：绑定给标题栏，滚动时才触发底色/分割线变化。 */
   private listScroller: Scroller = new Scroller();
+  /** 头部浮层（搜索区 + 玻璃条）的总高，决定列表顶部让出多少。 */
+  private readonly headerHeight: number = AppSize.searchHeader;
   /**
    * 目录页「保存并返回」后通知首页重新读配置。
    *
@@ -82,25 +84,41 @@ struct Index {
 
   build() {
     HdsNavigation(this.pageStack) {
-      Column() {
-        Search({ value: this.vm.query, placeholder: '搜索文件名，空格分隔关键词' })
-          .width('calc(100% - 40vp)')
-          .height(40)
-          .borderRadius(AppRadius.search)
-          .backgroundColor(AppColor.fill)
-          .placeholderColor(AppColor.textTertiary)
-          .placeholderFont({ size: AppText.body })
-          .textFont({ size: AppText.body })
-          .margin({ top: AppSpace.md, bottom: AppSpace.md })
-          .onChange((value: string) => {
-            this.vm.onQueryChanged(value);
-          })
+      // 底层列表 + 顶层头部浮层。
+      //
+      // 只有「筛选条」那一条是磨砂玻璃：滚动时结果行从它下面穿过、被糊掉，
+      // 这就是 2in1 上「内容在材质下滑动」的正规做法。
+      // 标题栏与搜索框保持不透明——整块头部都玻璃会太重，也会毁掉
+      // 「滚动前后标题栏零变化」这个已经被确认过的预期。
+      Stack({ alignContent: Alignment.Top }) {
+        ResultList({ vm: this.vm, listScroller: this.listScroller, topInset: this.headerHeight })
 
-        // 筛选条与结果计数同一行，少一行灰字，也少一条水平切分。
-        SearchFilterBar({ vm: this.vm })
-          .margin({ bottom: AppSpace.sm })
+        Column() {
+          // 不透明区：搜索框连同它的留白，背后不留缝，列表不会从这儿透出来。
+          Column() {
+            Search({ value: this.vm.query, placeholder: '搜索文件名，空格分隔关键词' })
+              .width('100%')
+              .height(40)
+              .borderRadius(AppRadius.search)
+              .backgroundColor(AppColor.fill)
+              .placeholderColor(AppColor.textTertiary)
+              .placeholderFont({ size: AppText.body })
+              .textFont({ size: AppText.body })
+              .onChange((value: string) => {
+                this.vm.onQueryChanged(value);
+              })
+          }
+          .width('100%')
+          .padding({ left: AppSpace.xl, right: AppSpace.xl, top: AppSpace.md, bottom: AppSpace.md })
+          .backgroundColor(AppColor.page)
 
-        ResultList({ vm: this.vm, listScroller: this.listScroller })
+          // 玻璃条：背景材质由系统给（含模糊、提亮、半透明），不自己叠 blurStyle。
+          SearchFilterBar({ vm: this.vm })
+        }
+        .width('100%')
+        // 浮层空白处不吞手势：否则在窗口上半部分起手拖不动列表，
+        // 用户会觉得「列表只能从腰以下才能滚」。胶囊/搜索框自己的点击不受影响。
+        .hitTestBehavior(HitTestMode.Transparent)
       }
       .width('100%')
       .height('100%')
@@ -118,6 +136,8 @@ struct Index {
               content: {
                 icon: $r('sys.symbol.arrow_clockwise'),
                 label: '重新扫描',
+                // 扫描中自动置灰：这是最直接的防重复点击，也是「点了有反应」的一半。
+                isEnabled: !this.vm.scanning,
                 action: (): void => {
                   this.vm.rescan();
                 },

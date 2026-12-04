@@ -1,7 +1,7 @@
 import { common } from '@kit.AbilityKit';
 import { promptAction } from '@kit.ArkUI';
 import {
-  BlurStrategy, DividerShowType, HdsNavDestination, hdsMaterial,
+  BlurStrategy, DividerShowType, HdsListItemCard, HdsNavDestination, SuffixSwitch, hdsMaterial,
 } from '@kit.UIDesignKit';
 import { DefaultExclude, EXCLUDE_GROUPS, ExcludeGroup } from '../common/constants/DefaultExcludes';
 import { AppColor, AppRadius, AppSize, AppSpace, AppText } from '../common/theme/AppTheme';
@@ -533,29 +533,26 @@ export struct DirectoryTreePage {
           .margin({ bottom: AppSpace.xs })
 
         ForEach(this.vm.itemsInGroup(group.id), (item: DefaultExclude) => {
-          Row({ space: AppSpace.md }) {
-            Column({ space: 1 }) {
-              Text(item.name)
-                .fontSize(AppText.body)
-                .fontColor(this.vm.isDefaultEnabled(item.name) ? AppColor.textPrimary : AppColor.textTertiary)
-              Text(item.note)
-                .fontSize(AppText.caption)
-                .fontColor(AppColor.textTertiary)
-                .maxLines(1)
-                .textOverflow({ overflow: TextOverflow.Ellipsis })
-            }
-            .alignItems(HorizontalAlign.Start)
-            .layoutWeight(1)
-
-            // 开关用系统 Toggle：规格、动效、无障碍语义都由系统给，不自绘。
-            Toggle({ type: ToggleType.Switch, isOn: this.vm.isDefaultEnabled(item.name) })
-              .onChange((isOn: boolean) => {
+          // 行用 HdsListItemCard + SuffixSwitch：行高、文案层级、开关规格、
+          // 悬停与无障碍语义都由 HDS 给，不再自己拼 Row + Toggle。
+          // 背景与圆角清零，让它融进上面那张分组卡片，而不是每行各长一张卡。
+          HdsListItemCard({
+            textItem: {
+              primaryText: { text: item.name },
+              secondaryText: { text: item.note },
+            },
+            suffixItem: new SuffixSwitch({
+              isCheck: this.vm.isDefaultEnabled(item.name),
+              onChange: (isOn: boolean): void => {
                 this.vm.toggleDefault(item.name, isOn);
-              })
-          }
-          .width('100%')
-          .padding({ top: 6, bottom: 6 })
-          .alignItems(VerticalAlign.Center)
+              },
+            }),
+            cardBackgroundColor: Color.Transparent,
+            cardBorderRadius: 0,
+            cardHeight: 56,
+            cardId: `exclude_item_${item.name}`,
+          })
+            .width('100%')
         }, (item: DefaultExclude) => `${group.id}|${item.name}|${this.vm.isDefaultEnabled(item.name)}`)
       }
     }

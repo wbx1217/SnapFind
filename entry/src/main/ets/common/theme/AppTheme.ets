@@ -52,6 +52,13 @@ export class AppColor {
   static readonly hover: ResourceStr = $r('sys.color.interactive_hover');
   /** 选中底色 */
   static readonly select: ResourceStr = $r('sys.color.interactive_select');
+  /**
+   * 玻璃条底色：带透明度的页面底色。
+   *
+   * 必须自己给半透明底——`backgroundBlurStyle`/`backdropBlur` 只负责「模糊后面的东西」，
+   * 不给底色时它是全透的，文字会糊在内容上。深浅色各一份，见 base/dark 的 color.json。
+   */
+  static readonly glass: ResourceStr = $r('app.color.glass_bar');
 }
 
 /** 字号阶梯：只留 4 档，避免 20/18/15/14/13/12/11/10 八种字号各行其是。 */
@@ -113,4 +120,12 @@ export class AppSize {
   static readonly checkBox: number = 20;
   /** 缩进步长 */
   static readonly indent: number = 20;
+  /**
+   * 首页头部（搜索区 + 玻璃筛选条）总高。
+   *
+   * 全部由固定尺寸相加：12 上留白 + 40 搜索框 + 12 下留白 + 48 玻璃条 = 112。
+   * 不靠运行时测量——组件测量只回调一次时会拿到半成品高度，
+   * 结果列表的让位量会少 48，首行被玻璃条压掉半个字。
+   */
+  static readonly searchHeader: number = 112;
 }

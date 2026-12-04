@@ -2,7 +2,7 @@ import { common } from '@kit.AbilityKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { ProgressEvent, SearchHit } from 'libfilesearch.so';
-import { LOG_DOMAIN, LOG_TAG, MAX_RESULTS, PROGRESS_POLL_MS, SEARCH_DEBOUNCE_MS } from '../common/constants/AppConfig';
+import { LOG_DOMAIN, LOG_TAG, MAX_RESULTS, PROGRESS_POLL_MS, RESCAN_MIN_INTERVAL_MS, SEARCH_DEBOUNCE_MS } from '../common/constants/AppConfig';
 import { KIND_ALL } from '../common/constants/SearchKinds';
 import { SearchRepository } from '../data/repository/SearchRepository';
 import { ResultDataSource } from '../data/source/ResultDataSource';
@@ -44,6 +44,8 @@ export class SearchViewModel {
   /** 本轮扫描的起始时刻；0 表示当前没有计时中的扫描。 */
   private scanStartedAt: number = 0;
   private scanCostRecorded: boolean = false;
+  /** 上次「重新扫描」的点击时刻，用于节流（0 = 从未点过）。 */
+  private lastRescanAt: number = 0;
 
   private readonly progressListener: (event: ProgressEvent) => void =
     (event: ProgressEvent): void => {
@@ -166,8 +168,21 @@ export class SearchViewModel {
     return this.authorizeRoot();
   }
 
-  /** 用户主动「重新扫描」：不做配置比对，强制全量重建索引。 */
+  /**
+   * 用户主动「重新扫描」：不做配置比对，强制全量重建索引。
+   *
+   * 这里必须自己兜住连点：Rust 侧启动扫描第一件事是清空索引，
+   * 两次点击叠在一起会让「已索引 N」先归零再重爬两遍，白等好几秒。
+   * 所以扫描中、或距上次点击不足一个最小间隔，直接忽略——
+   * 标题栏按钮此时已置灰，忽略不会让用户觉得失灵。
+   */
   rescan(): void {
+    const now: number = Date.now();
+    if (this.scanning || now - this.lastRescanAt < RESCAN_MIN_INTERVAL_MS) {
+      hilog.info(LOG_DOMAIN, LOG_TAG, 'rescan ignored: scanning or throttled');
+      return;
+    }
+    this.lastRescanAt = now;
     this.applyScanConfig(true);
   }
 
@@ -204,6 +219,9 @@ export class SearchViewModel {
       // 只在提交成功后记录；失败时不更新，下次同配置还会重试。
       this.appliedConfig = next;
       this.markScanStart();
+      // 乐观置位：不等 NAPI 回调。点了「重新扫描」要立刻看到按钮置灰 + 转圈，
+      // 否则会有几百毫秒的「点了没反应」。真实状态由轮询/回调纠正。
+      this.scanning = true;
       hilog.info(LOG_DOMAIN, LOG_TAG, `scan config applied (${next.describe()})`);
     } catch (err) {
       const e = err as BusinessError;

@@ -3,6 +3,10 @@
     {
       "name": "start_window_background",
       "value": "#FFFFFF"
+    },
+    {
+      "name": "glass_bar",
+      "value": "#E6FFFFFF"
     }
   ]
 }
