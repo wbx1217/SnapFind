@@ -1,0 +1,213 @@
+import { common } from '@kit.AbilityKit';
+import { BusinessError } from '@kit.BasicServicesKit';
+import { hilog } from '@kit.PerformanceAnalysisKit';
+import { ProgressEvent, SearchHit } from 'libfilesearch.so';
+import { LOG_DOMAIN, LOG_TAG, MAX_RESULTS, PROGRESS_POLL_MS, SEARCH_DEBOUNCE_MS } from '../common/constants/AppConfig';
+import { KIND_ALL } from '../common/constants/SearchKinds';
+import { SearchRepository } from '../data/repository/SearchRepository';
+import { ResultDataSource } from '../data/source/ResultDataSource';
+import { ScanConfig } from '../domain/ScanConfig';
+import { ScanRootManager } from '../domain/ScanRootManager';
+
+/** 页面状态与交互逻辑。UI 组件只依赖这里的响应式字段。 */
+@Observed
+export class SearchViewModel {
+  query: string = '';
+  activeMask: number = KIND_ALL;
+  scanning: boolean = false;
+  indexedCount: number = 0;
+  resultCount: number = 0;
+  authorized: boolean = false;
+  authorizedPath: string = '';
+  selectedCount: number = 0;
+  readonly dataSource: ResultDataSource = new ResultDataSource();
+
+  private rootManager: ScanRootManager | null = null;
+  private destroyed: boolean = false;
+  private engineStarted: boolean = false;
+  /** 上次真正提交给引擎的扫描参数，用于判断本次是否需要重扫。 */
+  private appliedConfig: ScanConfig | null = null;
+  private lastIndexedCount: number = -1;
+  private progressTimer: number = -1;
+  private searchTimer: number = -1;
+
+  private readonly progressListener: (event: ProgressEvent) => void =
+    (event: ProgressEvent): void => {
+      if (!this.destroyed) {
+        this.scanning = event.scanning;
+        this.indexedCount = event.count;
+      }
+    };
+
+  async initialize(context: common.UIAbilityContext): Promise<void> {
+    this.rootManager = new ScanRootManager(context);
+    await this.rootManager.initialize();
+    if (this.destroyed || this.rootManager === null) {
+      return;
+    }
+    this.syncSelection();
+    if (!this.authorized) {
+      // 未授权时不启动引擎；用户点顶部「目录」时再由 ensureAuthorized 拉起 Picker。
+      // 不自动弹窗：弹窗盖住界面，用户还得先关掉才能看清应用长什么样。
+      return;
+    }
+    this.applyScanConfig(false);
+  }
+
+  /** 从目录页返回时重新读勾选结果，只有扫描参数真正变化才会重扫。 */
+  async refreshSelection(): Promise<void> {
+    if (this.rootManager === null || this.destroyed) {
+      return;
+    }
+    await this.rootManager.reloadSelection();
+    if (this.destroyed || this.rootManager === null) {
+      return;
+    }
+    this.syncSelection();
+    if (!this.authorized) {
+      return;
+    }
+    this.applyScanConfig(false);
+  }
+
+  destroy(): void {
+    this.destroyed = true;
+    if (this.progressTimer >= 0) {
+      clearInterval(this.progressTimer);
+      this.progressTimer = -1;
+    }
+    if (this.searchTimer >= 0) {
+      clearTimeout(this.searchTimer);
+      this.searchTimer = -1;
+    }
+  }
+
+  onQueryChanged(value: string): void {
+    this.query = value;
+    this.scheduleSearch();
+  }
+
+  onFilterChanged(mask: number): void {
+    this.activeMask = mask;
+    this.doSearch();
+  }
+
+  /** 拉起 Picker 授权目录；成功后按默认范围扫描。返回是否已获得授权。 */
+  async authorizeRoot(): Promise<boolean> {
+    if (this.rootManager === null) {
+      return false;
+    }
+    const ok: boolean = await this.rootManager.authorize();
+    if (this.destroyed) {
+      return false;
+    }
+    this.syncSelection();
+    if (!ok) {
+      return false;
+    }
+    this.applyScanConfig(false);
+    return true;
+  }
+
+  /**
+   * 进入目录选择页前的守卫：已授权直接放行，未授权先拉起 Picker。
+   *
+   * 目录页依赖授权根，未授权进去只会看到空白，所以跳转前先在这里挡住。
+   */
+  async ensureAuthorized(): Promise<boolean> {
+    if (this.authorized) {
+      return true;
+    }
+    return this.authorizeRoot();
+  }
+
+  /** 用户主动「重新扫描」：不做配置比对，强制全量重建索引。 */
+  rescan(): void {
+    this.applyScanConfig(true);
+  }
+
+  /**
+   * 唯一的扫描入口：冷启动、目录页返回、重新授权三条路径都收敛到这里。
+   *
+   * 配置与上次生效值相同就直接返回。用户只进目录页看一眼又退出来时，
+   * 重扫是纯浪费：Rust 侧 start_scan 第一件事是清空索引，
+   * 界面上的「已索引 664」会先掉到 0 再爬回来，白等几秒。
+   */
+  private applyScanConfig(force: boolean): void {
+    if (this.rootManager === null) {
+      return;
+    }
+    const next: ScanConfig = this.rootManager.getScanConfig();
+    if (next.isEmpty()) {
+      return;
+    }
+    const applied: ScanConfig | null = this.appliedConfig;
+    if (!force && applied !== null && applied.equals(next)) {
+      hilog.info(LOG_DOMAIN, LOG_TAG, `scan config unchanged (${next.describe()}), skip rescan`);
+      return;
+    }
+    try {
+      if (this.engineStarted) {
+        SearchRepository.updateRoots(next.roots, next.excludeNames, next.excludePaths);
+      } else {
+        SearchRepository.init(next.roots, next.excludeNames, next.excludePaths, this.progressListener);
+        this.engineStarted = true;
+        this.startProgressPolling();
+        // 启动即查一次，边扫边出结果。
+        this.doSearch();
+      }
+      // 只在提交成功后记录；失败时不更新，下次同配置还会重试。
+      this.appliedConfig = next;
+      hilog.info(LOG_DOMAIN, LOG_TAG, `scan config applied (${next.describe()})`);
+    } catch (err) {
+      const e = err as BusinessError;
+      hilog.error(LOG_DOMAIN, LOG_TAG, `apply scan config failed: ${e.code}`);
+    }
+  }
+
+  private syncSelection(): void {
+    if (this.rootManager === null) {
+      return;
+    }
+    this.authorized = this.rootManager.isAuthorized();
+    this.authorizedPath = this.rootManager.getAuthorizedPath();
+    this.selectedCount = this.rootManager.getSelectedCount();
+  }
+
+  private startProgressPolling(): void {
+    if (this.progressTimer >= 0) {
+      return;
+    }
+    this.progressTimer = setInterval(() => {
+      if (this.destroyed) {
+        return;
+      }
+      const status = SearchRepository.status();
+      this.scanning = status.scanning;
+      this.indexedCount = status.count;
+      if (status.count !== this.lastIndexedCount) {
+        this.lastIndexedCount = status.count;
+        this.doSearch();
+      }
+    }, PROGRESS_POLL_MS) as number;
+  }
+
+  private doSearch(): void {
+    const hits: SearchHit[] = SearchRepository.search(
+      this.query.trim(),
+      this.activeMask,
+      MAX_RESULTS
+    );
+    this.dataSource.setData(hits);
+    this.resultCount = hits.length;
+  }
+
+  private scheduleSearch(): void {
+    if (this.searchTimer >= 0) {
+      clearTimeout(this.searchTimer);
+    }
+    this.searchTimer = setTimeout(() => {
+      this.doSearch();
+    }, SEARCH_DEBOUNCE_MS) as number;
+  }
+}

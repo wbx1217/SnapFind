@@ -1,0 +1,9 @@
+export const KIND_ALL: number = 0xFFFFFFFF;
+export const KIND_DOCUMENT: number = 1 << 0;
+export const KIND_IMAGE: number = 1 << 1;
+export const KIND_VIDEO: number = 1 << 2;
+export const KIND_AUDIO: number = 1 << 3;
+export const KIND_ARCHIVE: number = 1 << 4;
+export const KIND_CODE: number = 1 << 5;
+export const KIND_FOLDER: number = 1 << 6;
+export const KIND_OTHER: number = 1 << 7;

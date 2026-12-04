@@ -1,0 +1,121 @@
+import { common } from '@kit.AbilityKit';
+import { preferences } from '@kit.ArkData';
+import { BusinessError } from '@kit.BasicServicesKit';
+import { hilog } from '@kit.PerformanceAnalysisKit';
+import { LOG_DOMAIN, LOG_TAG } from '../../common/constants/AppConfig';
+import { SelectionValues } from '../../domain/SelectionDiff';
+
+const STORE_NAME: string = 'filesearch_selection';
+const KEY_SCHEMA: string = 'schema';
+const KEY_INCLUDES: string = 'includes';
+const KEY_EXCLUDES: string = 'excludes';
+const KEY_EXCLUDE_NAMES: string = 'exclude_names';
+const KEY_DISABLED_DEFAULTS: string = 'disabled_defaults';
+const KEY_SAVED: string = 'saved';
+const SCHEMA_VERSION: string = '1';
+
+/**
+ * 勾选快照。
+ * - includes / excludes：三态勾选归一化后的路径集合；
+ * - customExcludeNames：用户自己添加的排除名；
+ * - disabledDefaults：被用户关掉的默认排除项（只存差异，默认项升级后新项自动生效）；
+ * - saved：是否被用户明确提交过。
+ *
+ * 为什么需要 saved：includes 与 excludes 可能同时为空（用户取消全部勾选），
+ * 单看数组长度无法区分「没选过」和「选空了」。缺这个标记时，空选择会被当成
+ * 首次使用而回落成默认三目录，用户明明清空了范围却看到又开始扫默认目录。
+ */
+export interface SelectionSnapshot extends SelectionValues {
+  saved: boolean;
+}
+
+export function emptySnapshot(): SelectionSnapshot {
+  return {
+    includes: [],
+    excludes: [],
+    customExcludeNames: [],
+    disabledDefaults: [],
+    saved: false,
+  };
+}
+
+function splitLines(raw: string): string[] {
+  const result: string[] = [];
+  if (raw.length === 0) {
+    return result;
+  }
+  for (const line of raw.split('\n')) {
+    if (line.length > 0) {
+      result.push(line);
+    }
+  }
+  return result;
+}
+
+/** 勾选结果、排除名单开关的本地持久化。 */
+export class SelectionStore {
+  private context: common.UIAbilityContext;
+
+  constructor(context: common.UIAbilityContext) {
+    this.context = context;
+  }
+
+  async load(): Promise<SelectionSnapshot> {
+    const snapshot: SelectionSnapshot = emptySnapshot();
+    try {
+      const store: preferences.Preferences = await preferences.getPreferences(this.context, STORE_NAME);
+      const schema: string = store.getSync(KEY_SCHEMA, '') as string;
+      if (schema !== SCHEMA_VERSION) {
+        // 版本不一致时按空快照处理，由上层回落到默认目录与默认名单。
+        return snapshot;
+      }
+      snapshot.includes = splitLines(store.getSync(KEY_INCLUDES, '') as string);
+      snapshot.excludes = splitLines(store.getSync(KEY_EXCLUDES, '') as string);
+      snapshot.customExcludeNames = splitLines(store.getSync(KEY_EXCLUDE_NAMES, '') as string);
+      // 新增键缺省为空 → 全部默认项按自身 defaultEnabled 生效，老数据可直接沿用。
+      snapshot.disabledDefaults = splitLines(store.getSync(KEY_DISABLED_DEFAULTS, '') as string);
+      snapshot.saved = SelectionStore.readSaved(store, snapshot);
+      return snapshot;
+    } catch (err) {
+      const e = err as BusinessError;
+      hilog.error(LOG_DOMAIN, LOG_TAG, `selection load failed: ${e.code}`);
+      return snapshot;
+    }
+  }
+
+  /**
+   * 读取「是否提交过」。
+   *
+   * 老版本没有这个键，不能直接当 false：那样升级后用户已保存的勾选会被
+   * 判成从未选过而重置为默认三目录。缺键时按旧判据推断——有选择就说明提交过。
+   */
+  private static readSaved(store: preferences.Preferences, snapshot: SelectionSnapshot): boolean {
+    const raw: string = store.getSync(KEY_SAVED, '') as string;
+    if (raw.length > 0) {
+      return raw === '1';
+    }
+    return snapshot.includes.length > 0 || snapshot.excludes.length > 0;
+  }
+
+  /**
+   * 写盘并 flush。返回是否成功：目录页「保存并返回」要靠它决定能不能离开页面，
+   * 静默失败会让用户以为改动已生效，回到主页却按旧配置扫描。
+   */
+  async save(snapshot: SelectionSnapshot): Promise<boolean> {
+    try {
+      const store: preferences.Preferences = await preferences.getPreferences(this.context, STORE_NAME);
+      await store.put(KEY_SCHEMA, SCHEMA_VERSION);
+      await store.put(KEY_INCLUDES, snapshot.includes.join('\n'));
+      await store.put(KEY_EXCLUDES, snapshot.excludes.join('\n'));
+      await store.put(KEY_EXCLUDE_NAMES, snapshot.customExcludeNames.join('\n'));
+      await store.put(KEY_DISABLED_DEFAULTS, snapshot.disabledDefaults.join('\n'));
+      await store.put(KEY_SAVED, snapshot.saved ? '1' : '0');
+      await store.flush();
+      return true;
+    } catch (err) {
+      const e = err as BusinessError;
+      hilog.error(LOG_DOMAIN, LOG_TAG, `selection save failed: ${e.code}`);
+      return false;
+    }
+  }
+}
