@@ -1,0 +1,120 @@
+import { SelectionModel } from '../.build/domain/SelectionModel.ts';
+import { describe, it, expect } from '../harness.ts';
+
+describe('SelectionModel / 归一化', () => {
+  it('勾选父级后只保留父级一条', () => {
+    const m = new SelectionModel();
+    m.toggle('/u', true);
+    m.toggle('/u/docs', true);
+    expect(m.getIncludes()).assertArray(['/u']);
+  });
+
+  it('先勾子级再勾父级，子级被父级吸收', () => {
+    const m = new SelectionModel();
+    m.toggle('/u/docs', true);
+    m.toggle('/u', true);
+    expect(m.getIncludes()).assertArray(['/u']);
+  });
+
+  it('前缀相同但不是子目录时不应视为包含关系', () => {
+    // '/u/doc' 与 '/u/docs' 共享前缀，但前者不是后者的祖先。
+    const m = new SelectionModel();
+    m.toggle('/u/docs', true);
+    m.toggle('/u/doc', true);
+    expect(m.getIncludes()).assertSet(['/u/doc', '/u/docs']);
+    expect(m.isChecked('/u/doc')).assertTrue();
+  });
+
+  it('全部取消后为空选择', () => {
+    const m = new SelectionModel();
+    m.toggle('/u', true);
+    m.toggle('/u', false);
+    expect(m.getIncludes()).assertArray([]);
+    expect(m.isEmpty()).assertTrue();
+  });
+});
+
+describe('SelectionModel / 挖洞（排除子目录）', () => {
+  it('父级勾选后排除子目录，只记录一条排除项', () => {
+    const m = new SelectionModel();
+    m.toggle('/u', true);
+    m.toggle('/u/docs', false);
+    expect(m.getIncludes()).assertArray(['/u']);
+    expect(m.getExcludes()).assertArray(['/u/docs']);
+    expect(m.isChecked('/u')).assertTrue();
+    expect(m.isChecked('/u/docs')).assertFalse();
+  });
+
+  it('被排除的子目录内部再勾选更深的目录，必须生效', () => {
+    const m = new SelectionModel();
+    m.toggle('/u', true);
+    m.toggle('/u/docs', false);      // 排除整个 docs
+    m.toggle('/u/docs/a', true);     // 只想把 docs/a 要回来
+
+    expect(m.isChecked('/u/docs/a')).assertTrue();
+    expect(m.isChecked('/u/docs/b')).assertFalse();
+    expect(m.getIncludes()).assertSet(['/u', '/u/docs/a']);
+  });
+
+  it('挖洞后父级显示为半选，而不是全选', () => {
+    const m = new SelectionModel();
+    m.toggle('/u', true);
+    m.toggle('/u/docs', false);
+    expect(m.isIndeterminate('/u')).assertFalse();
+    expect(m.hasExcludedDescendant('/u')).assertTrue();
+    // 被排除的那一层本身应该是半选：它下面还有 include
+    expect(m.isIndeterminate('/u/docs')).assertFalse();
+  });
+
+  it('挖回来的目录会让被排除的那一层变成半选，且排除项保留', () => {
+    const m = new SelectionModel();
+    m.toggle('/u', true);
+    m.toggle('/u/docs', false);
+    m.toggle('/u/docs/a', true);
+    expect(m.isIndeterminate('/u/docs')).assertTrue();
+    expect(m.getExcludes()).assertArray(['/u/docs']);
+  });
+
+  it('把被排除的目录本身重新勾选，等于恢复该子树', () => {
+    const m = new SelectionModel();
+    m.toggle('/u', true);
+    m.toggle('/u/docs', false);
+    m.toggle('/u/docs', true);
+    expect(m.getExcludes()).assertArray([]);
+    expect(m.isChecked('/u/docs')).assertTrue();
+  });
+
+  it('无关联的排除项会被清理', () => {
+    const m = new SelectionModel();
+    m.load(['/u'], ['/other/deep']);
+    expect(m.getExcludes()).assertArray([]);
+  });
+
+  it('同一路径不能既包含又排除，显式勾选胜出', () => {
+    // 旧数据与根展开都会带进这种记录：界面上会同时出现在「已选范围」和「已排除」。
+    const m = new SelectionModel();
+    m.load(['/u/Desktop'], ['/u/Desktop']);
+    expect(m.getIncludes()).assertArray(['/u/Desktop']);
+    expect(m.getExcludes()).assertArray([]);
+    expect(m.isChecked('/u/Desktop')).assertTrue();
+  });
+});
+
+describe('SelectionModel / 幂等（dirty 判定的前提）', () => {
+  it('勾选再取消，集合回到初始', () => {
+    const m = new SelectionModel();
+    m.load(['/u'], []);
+    m.toggle('/u/docs', false);
+    m.toggle('/u/docs', true);
+    expect(m.getIncludes()).assertSet(['/u']);
+    expect(m.getExcludes()).assertArray([]);
+  });
+
+  it('反复勾选同一节点不会累积', () => {
+    const m = new SelectionModel();
+    m.toggle('/u', true);
+    m.toggle('/u', true);
+    m.toggle('/u', true);
+    expect(m.getIncludes()).assertArray(['/u']);
+  });
+});
