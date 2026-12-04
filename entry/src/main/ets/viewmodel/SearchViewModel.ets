@@ -9,17 +9,23 @@ import { ResultDataSource } from '../data/source/ResultDataSource';
 import { ScanConfig } from '../domain/ScanConfig';
 import { ScanRootManager } from '../domain/ScanRootManager';
 
-/** 页面状态与交互逻辑。UI 组件只依赖这里的响应式字段。 */
-@Observed
+/**
+ * 页面状态与交互逻辑。UI 组件只依赖这里的响应式字段。
+ *
+ * V2 观察规则：@Local 只观察引用替换，普通类的属性变化不会驱动 UI。
+ * 因此 UI 会读的字段必须逐个 @Trace，否则「已索引 N」这类数字不会刷新。
+ */
+@ObservedV2
 export class SearchViewModel {
-  query: string = '';
-  activeMask: number = KIND_ALL;
-  scanning: boolean = false;
-  indexedCount: number = 0;
-  resultCount: number = 0;
-  authorized: boolean = false;
-  authorizedPath: string = '';
-  selectedCount: number = 0;
+  @Trace query: string = '';
+  @Trace activeMask: number = KIND_ALL;
+  @Trace scanning: boolean = false;
+  @Trace indexedCount: number = 0;
+  @Trace resultCount: number = 0;
+  @Trace authorized: boolean = false;
+  @Trace authorizedPath: string = '';
+  @Trace selectedCount: number = 0;
+  /** 引用恒定，内容变化由 LazyForEach 的 notifyDataReload 驱动，不需要 @Trace。 */
   readonly dataSource: ResultDataSource = new ResultDataSource();
 
   private rootManager: ScanRootManager | null = null;

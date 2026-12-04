@@ -10,6 +10,8 @@
     "deliveryWithInstall": true,
     "installationFree": false,
     "pages": "$profile:main_pages",
+    // 系统路由表：DirectoryTreePage 不再注册为独立页面，而是由 NavPathStack 按 name 装载。
+    "routerMap": "$profile:router_map",
     "requestPermissions": [
       {
         "name": "ohos.permission.FILE_ACCESS_PERSIST"

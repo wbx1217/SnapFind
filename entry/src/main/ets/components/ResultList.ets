@@ -4,9 +4,10 @@ import { formatSize } from '../common/util/FormatUtils';
 import { buildHighlightSegments } from '../common/util/HighlightUtils';
 import { SearchViewModel } from '../viewmodel/SearchViewModel';
 
-@Component
+@ComponentV2
 export struct ResultList {
-  @ObjectLink vm: SearchViewModel;
+  /** V2 单向输入：组件内不持有、不修改 vm 本身，只读它的 @Trace 字段并调用其方法。 */
+  @Require @Param vm: SearchViewModel;
 
   @Builder
   resultItem(hit: SearchHit): void {

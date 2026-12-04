@@ -1,0 +1,12 @@
+{
+  "routerMap": [
+    {
+      "name": "DirectoryTreePage",
+      "pageSourceFile": "src/main/ets/pages/DirectoryTreePage.ets",
+      "buildFunction": "DirectoryTreePageBuilder",
+      "data": {
+        "description": "索引目录范围与排除名单"
+      }
+    }
+  ]
+}

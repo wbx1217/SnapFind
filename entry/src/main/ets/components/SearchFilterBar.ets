@@ -2,9 +2,9 @@ import { SEARCH_FILTERS } from '../common/constants/SearchFilters';
 import { FilterChip } from '../common/model/SearchModels';
 import { SearchViewModel } from '../viewmodel/SearchViewModel';
 
-@Component
+@ComponentV2
 export struct SearchFilterBar {
-  @ObjectLink vm: SearchViewModel;
+  @Require @Param vm: SearchViewModel;
 
   build() {
     Scroll() {

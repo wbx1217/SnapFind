@@ -1,23 +1,102 @@
 import { common } from '@kit.AbilityKit';
-import { promptAction, router } from '@kit.ArkUI';
+import { promptAction } from '@kit.ArkUI';
+import { HdsNavDestination } from '@kit.UIDesignKit';
 import { DefaultExclude, EXCLUDE_GROUPS, ExcludeGroup } from '../common/constants/DefaultExcludes';
 import { TreeNode } from '../data/model/TreeNode';
 import {
   DirectoryTreeViewModel, STATE_CHECKED, STATE_PARTIAL,
 } from '../viewmodel/DirectoryTreeViewModel';
 
-/** 目录树：左侧懒加载树 + 右侧已选范围与排除名单（默认项开关 + 自定义项）。 */
-@Entry
-@Component
-struct DirectoryTreePage {
-  @State vm: DirectoryTreeViewModel = new DirectoryTreeViewModel();
+/**
+ * 目录树：左侧懒加载树 + 右侧已选范围与排除名单（默认项开关 + 自定义项）。
+ *
+ * 作为 HdsNavigation 的子页面，根节点必须是 HdsNavDestination（起始版本 5.1.0(18)）；
+ * 单独用只是普通容器，不具备路由能力。
+ */
+@ComponentV2
+export struct DirectoryTreePage {
+  @Local vm: DirectoryTreeViewModel = new DirectoryTreeViewModel();
+  /** 与首页共享同一个路由栈，由 Index 的 @Provider('pageInfos') 注入。 */
+  @Consumer('pageInfos') pageStack: NavPathStack = new NavPathStack();
+  /** 保存成功后通知首页重读扫描配置（由 Index 注入）。 */
+  @Consumer('onDirectorySaved') onDirectorySaved: () => void = (): void => {};
 
   aboutToAppear(): void {
     this.vm.initialize(this.getUIContext().getHostContext() as common.UIAbilityContext);
   }
 
-  /** 系统返回手势/返回键按「返回」处理，否则会绕过确认直接丢掉改动。 */
-  onBackPress(): boolean {
+  build() {
+    HdsNavDestination() {
+      Column() {
+        this.header()
+
+        Row() {
+          Column() {
+            if (!this.vm.ready) {
+              Text('加载中…').fontSize(13).fontColor('#8A9099').padding(20)
+            } else {
+              List() {
+                ForEach(this.vm.visible, (node: TreeNode) => {
+                  ListItem() {
+                    this.treeRow(node)
+                  }
+                }, (node: TreeNode) =>
+                  `${node.path}|${node.expanded}|${this.vm.stateOf(node)}|${node.blocked}`)
+              }
+              .width('100%')
+              .layoutWeight(1)
+              .divider({ strokeWidth: 1, color: '#F1F3F5' })
+            }
+          }
+          .layoutWeight(3)
+          .height('100%')
+
+          Scroll() {
+            Column() {
+              this.selectionSection()
+              this.excludeSection()
+            }
+            .width('100%')
+            .alignItems(HorizontalAlign.Start)
+          }
+          .layoutWeight(2)
+          .height('100%')
+          .padding({ left: 16, right: 20, top: 4, bottom: 8 })
+          .border({ width: { left: 1 }, color: '#F1F3F5' })
+          .align(Alignment.TopStart)
+          .scrollBar(BarState.Auto)
+        }
+        .layoutWeight(1)
+        .width('100%')
+
+        if (this.vm.message.length > 0) {
+          Text(this.vm.message)
+            .fontSize(12)
+            .fontColor('#8A9099')
+            .width('100%')
+            .padding({ left: 20, right: 20, top: 6, bottom: 6 })
+        }
+
+        Button('保存并返回')
+          .width('calc(100% - 40vp)')
+          .margin({ top: 8, bottom: 14 })
+          .backgroundColor(this.vm.dirty ? '#0A59F7' : '#F1F3F5')
+          .fontColor(this.vm.dirty ? '#FFFFFF' : '#6B7785')
+          .onClick(() => {
+            this.onSaveAndBack();
+          })
+      }
+      .width('100%')
+      .height('100%')
+      .backgroundColor('#FFFFFF')
+    }
+    // 标题栏自绘，故隐藏 HdsNavDestination 自带标题栏。
+    .hideTitleBar(true)
+    // 返回手势/返回键：有未保存改动时先确认，否则交回系统出栈。
+    .onBackPressed((): boolean => this.handleBack())
+  }
+
+  private handleBack(): boolean {
     if (!this.vm.dirty || !this.vm.ready) {
       return false;
     }
@@ -25,75 +104,10 @@ struct DirectoryTreePage {
     return true;
   }
 
-  build() {
-    Column() {
-      this.header()
-
-      Row() {
-        Column() {
-          if (!this.vm.ready) {
-            Text('加载中…').fontSize(13).fontColor('#8A9099').padding(20)
-          } else {
-            List() {
-              ForEach(this.vm.visible, (node: TreeNode) => {
-                ListItem() {
-                  this.treeRow(node)
-                }
-              }, (node: TreeNode) =>
-                `${node.path}|${node.expanded}|${this.vm.stateOf(node)}|${node.blocked}`)
-            }
-            .width('100%')
-            .layoutWeight(1)
-            .divider({ strokeWidth: 1, color: '#F1F3F5' })
-          }
-        }
-        .layoutWeight(3)
-        .height('100%')
-
-        Scroll() {
-          Column() {
-            this.selectionSection()
-            this.excludeSection()
-          }
-          .width('100%')
-          .alignItems(HorizontalAlign.Start)
-        }
-        .layoutWeight(2)
-        .height('100%')
-        .padding({ left: 16, right: 20, top: 4, bottom: 8 })
-        .border({ width: { left: 1 }, color: '#F1F3F5' })
-        .align(Alignment.TopStart)
-        .scrollBar(BarState.Auto)
-      }
-      .layoutWeight(1)
-      .width('100%')
-
-      if (this.vm.message.length > 0) {
-        Text(this.vm.message)
-          .fontSize(12)
-          .fontColor('#8A9099')
-          .width('100%')
-          .padding({ left: 20, right: 20, top: 6, bottom: 6 })
-      }
-
-      Button('保存并返回')
-        .width('calc(100% - 40vp)')
-        .margin({ top: 8, bottom: 14 })
-        .backgroundColor(this.vm.dirty ? '#0A59F7' : '#F1F3F5')
-        .fontColor(this.vm.dirty ? '#FFFFFF' : '#6B7785')
-        .onClick(() => {
-          this.onSaveAndBack();
-        })
-    }
-    .width('100%')
-    .height('100%')
-    .backgroundColor('#FFFFFF')
-  }
-
   /** 「返回」= 放弃本次编辑：不写盘，内存改动随页面销毁一起丢掉。 */
   private onBack(): void {
     if (!this.vm.dirty) {
-      router.back();
+      this.pageStack.pop();
       return;
     }
     // 有改动时必问一句：静默丢弃会让用户以为已经保存，回去却发现索引范围没变。
@@ -106,7 +120,7 @@ struct DirectoryTreePage {
       ],
     }).then((result: promptAction.ShowDialogSuccessResponse) => {
       if (result.index === 1) {
-        router.back();
+        this.pageStack.pop();
       }
     }).catch(() => {
       // 弹窗不可用：留在页面，避免误丢改动。
@@ -116,12 +130,14 @@ struct DirectoryTreePage {
   /** 「保存并返回」= 提交配置；回到主页后由配置比对决定是否重扫。 */
   private async onSaveAndBack(): Promise<void> {
     if (!this.vm.dirty) {
-      router.back();
+      this.pageStack.pop();
       return;
     }
     const ok: boolean = await this.vm.save();
     if (ok) {
-      router.back();
+      // 先通知再出栈：首页据此重读配置，配置没变则不会重扫。
+      this.onDirectorySaved();
+      this.pageStack.pop();
     }
   }
 
@@ -439,4 +455,15 @@ struct DirectoryTreePage {
     }
     return path;
   }
+}
+
+/**
+ * 系统路由表入口。
+ *
+ * 函数名必须与 router_map.json 的 buildFunction 完全一致，否则编译时报错；
+ * 页面组件本身也要 export，否则路由表加载不到。
+ */
+@Builder
+export function DirectoryTreePageBuilder() {
+  DirectoryTreePage()
 }

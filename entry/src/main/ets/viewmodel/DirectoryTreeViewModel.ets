@@ -25,25 +25,25 @@ export function leafName(path: string): string {
 }
 
 /** 目录树页面的状态与交互：懒加载、三态勾选、排除名单开关与自定义项。 */
-@Observed
+@ObservedV2
 export class DirectoryTreeViewModel {
-  visible: TreeNode[] = [];
-  includes: string[] = [];
+  @Trace visible: TreeNode[] = [];
+  @Trace includes: string[] = [];
   /** 从已选范围里挖掉的子目录；列表里必须显示，否则用户看不到自己刚才的取消生效了。 */
-  excludes: string[] = [];
-  authorizedPath: string = '';
-  rootLabel: string = '';
-  checkedCount: number = 0;
-  message: string = '';
-  customExcludeNames: string[] = [];
-  disabledDefaults: string[] = [];
-  newExcludeName: string = '';
-  effectiveCount: number = 0;
-  ready: boolean = false;
+  @Trace excludes: string[] = [];
+  @Trace authorizedPath: string = '';
+  @Trace rootLabel: string = '';
+  @Trace checkedCount: number = 0;
+  @Trace message: string = '';
+  @Trace customExcludeNames: string[] = [];
+  @Trace disabledDefaults: string[] = [];
+  @Trace newExcludeName: string = '';
+  @Trace effectiveCount: number = 0;
+  @Trace ready: boolean = false;
   /** 与进入页面时的基线有差异才为 true。不是「点过」而是「改成了什么」。 */
-  dirty: boolean = false;
+  @Trace dirty: boolean = false;
   /** 已展开的排除名单分组 id；默认为空，即全部分组收起。 */
-  expandedGroups: string[] = [];
+  @Trace expandedGroups: string[] = [];
 
   private model: SelectionModel = new SelectionModel();
   private root: TreeNode | null = null;
