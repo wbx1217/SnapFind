@@ -1,11 +1,16 @@
 import { SearchHit } from 'libfilesearch.so';
-import { KIND_FOLDER } from '../common/constants/SearchKinds';
-import { HighlightSegment } from '../common/model/SearchModels';
-import { AppColor, AppRadius, AppSize, AppSpace, AppText } from '../common/theme/AppTheme';
-import { kindSymbol } from '../common/util/FileKindIcon';
-import { formatMtime, formatSize } from '../common/util/FormatUtils';
-import { buildHighlightSegments } from '../common/util/HighlightUtils';
+import { AppColor, AppSpace, AppText } from '../common/theme/AppTheme';
 import { SearchViewModel } from '../viewmodel/SearchViewModel';
+import { ResultRow } from './ResultRow';
+
+/**
+ * 列表顶部与头部浮层之间留的呼吸位。
+ *
+ * 不留这一截，第一条结果的顶边和浮层底边严丝合缝：悬停时那圈内缩圆角块的上边
+ * 直接贴住浮层，看着像第一行被压掉了一截。留白是让「第一行」看起来完整，
+ * 不是给浮层让位——让位由 topInset 负责。
+ */
+const LIST_TOP_GAP: number = AppSpace.sm;
 
 @ComponentV2
 export struct ResultList {
@@ -14,86 +19,13 @@ export struct ResultList {
   /** 由首页传入的滚动器，标题栏靠它感知滚动（bindToScrollable）。 */
   @Require @Param listScroller: Scroller;
   /**
-   * 头部浮层高度（搜索框 + 玻璃筛选条）。
+   * 头部浮层高度（搜索框 + 筛选条）。
    *
    * 用「透明 ListItem 占位」而不是 List 的 padding：
-   * padding 区的滚动内容会被列表裁掉，玻璃条底下永远是纯色，材质等于白开。
-   * 占位项会随列表一起滚走，后续行才能真正从玻璃下面穿过去。
+   * padding 区的滚动内容会被列表裁掉，滚过去的行会在 padding 边界上被切断，
+   * 而不是从浮层底下穿过去。占位项会随列表一起滚走。
    */
   @Require @Param topInset: number;
-
-  /**
-   * 结果行。
-   *
-   * 层次按 HDS 列表行的三段式：前置图标（类别）→ 主文本 + 次文本 → 尾部信息。
-   * 前置图标固定 32 见方的弱底色块，让所有行的文本起点对齐、视觉重心一致；
-   * 图标本身只用强制弱色（icon_secondary），不按类型上彩色——彩色图标堆在一起
-   * 是界面显「俗」最快的办法。
-   */
-  @Builder
-  resultItem(hit: SearchHit): void {
-    Row({ space: AppSpace.md }) {
-      Stack() {
-        SymbolGlyph(kindSymbol(hit.kind))
-          .fontSize(20)
-          .fontColor([AppColor.iconSecondary])
-      }
-      .width(AppSize.iconHolder)
-      .height(AppSize.iconHolder)
-      .borderRadius(AppRadius.iconHolder)
-      .backgroundColor(AppColor.fill)
-
-      Column({ space: 2 }) {
-        Text() {
-          ForEach(buildHighlightSegments(hit.name, hit.ranges),
-            (segment: HighlightSegment, idx: number) => {
-              Span(segment.text)
-                .fontColor(segment.highlight ? AppColor.textEmphasize : AppColor.textPrimary)
-            },
-            (segment: HighlightSegment, idx: number) => `${idx}_${segment.text}`)
-        }
-        .fontSize(AppText.body)
-        .fontWeight(FontWeight.Medium)
-        .maxLines(1)
-        .textOverflow({ overflow: TextOverflow.Ellipsis })
-
-        Text(hit.path)
-          .fontSize(AppText.caption)
-          .fontColor(AppColor.textSecondary)
-          .maxLines(1)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
-      }
-      .layoutWeight(1)
-      .alignItems(HorizontalAlign.Start)
-
-      // 右端元信息：大小 + 修改时间，两行右对齐。
-      //
-      // 目录不显示大小：Rust 侧 size 取的是 metadata.len()，目录拿到的是 inode 大小
-      // （4 KB 这类值），对用户是纯误导。时间对目录同样有意义（目录内最后变更时间），保留。
-      Column({ space: 2 }) {
-        if ((hit.kind & KIND_FOLDER) === 0) {
-          Text(formatSize(hit.size))
-            .fontSize(AppText.caption)
-            .fontColor(AppColor.textTertiary)
-        }
-        if (hit.mtime > 0) {
-          Text(formatMtime(hit.mtime))
-            .fontSize(AppText.caption)
-            .fontColor(AppColor.textTertiary)
-        }
-      }
-      .alignItems(HorizontalAlign.End)
-      .margin({ left: AppSpace.sm })
-    }
-    .width('100%')
-    .height(AppSize.row)
-    .padding({ left: AppSize.gutter, right: AppSize.gutter })
-    // 2in1 是鼠标主场景：没有悬停反馈，用户不知道鼠标停在哪一行。
-    .hoverEffect(HoverEffect.Highlight)
-    .onClick(() => {
-      // TODO V2：用 want + FileUri 关联系统应用打开文件
-    })
-  }
 
   build() {
     if (this.vm.resultCount === 0) {
@@ -128,27 +60,23 @@ export struct ResultList {
       .justifyContent(FlexAlign.Center)
     } else {
       List({ scroller: this.listScroller }) {
-        // 头部让位项：滚动时它会滚出去，结果行随后从玻璃条底下穿过。
+        // 头部让位项：滚动时它会滚出去，结果行随后从浮层底下穿过。
         ListItem() {
-          Row().width('100%').height(this.topInset)
+          Row().width('100%').height(this.topInset + LIST_TOP_GAP)
         }
 
-        LazyForEach(this.vm.dataSource, (hit: SearchHit) => {
+        LazyForEach(this.vm.dataSource, (hit: SearchHit, index: number) => {
           ListItem() {
-            this.resultItem(hit)
+            // 分割线由行自己画（最后一行不画）。用 List 的 divider 时，
+            // 它会在「让位项」和第一条结果之间也画一条，那条线正好落在浮层底边，
+            // 看起来就是「第一行上面被横切了一刀」。
+            ResultRow({ hit: hit, dividerVisible: index < this.vm.resultCount - 1 })
           }
         }, (hit: SearchHit) => `${hit.path}|${this.vm.query}|${this.vm.activeMask}`)
       }
       .width('100%')
       // Stack 里没有主轴，layoutWeight 不生效，必须显式撑满。
       .height('100%')
-      // 分割线不横贯整行：左侧缩进到文本起点，和 HDS 列表的「线只连内容区」一致。
-      .divider({
-        strokeWidth: 0.5,
-        color: AppColor.divider,
-        startMargin: AppSize.gutter + AppSize.iconHolder + AppSpace.md,
-        endMargin: AppSize.gutter,
-      })
     }
   }
 }

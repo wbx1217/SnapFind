@@ -105,6 +105,14 @@ export class AppSize {
   static readonly gutter: number = 20;
   /** 结果行高度：32 图标 + 两行文本 */
   static readonly row: number = 60;
+  /**
+   * 结果行悬停底的横向内缩。
+   *
+   * 悬停底色做成「内缩的圆角块」而不是通宽色带：通宽色带会把行画成一条灰条，
+   * 和缩进的分割线各说各话；内缩块 + 圆角才像一行被「托起来」。
+   * 行的内容缩进 = gutter(20) - rowHoverInset(8) = 12，图标仍对齐搜索框。
+   */
+  static readonly rowHoverInset: number = 8;
   /** 类型图标底边长 */
   static readonly iconHolder: number = 32;
   /** 树行 / 设置行高度 */
