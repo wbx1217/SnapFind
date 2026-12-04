@@ -8,6 +8,7 @@ import { SearchRepository } from '../data/repository/SearchRepository';
 import { ResultDataSource } from '../data/source/ResultDataSource';
 import { ScanConfig } from '../domain/ScanConfig';
 import { ScanRootManager } from '../domain/ScanRootManager';
+import { formatDuration } from '../common/util/FormatUtils';
 
 /**
  * 页面状态与交互逻辑。UI 组件只依赖这里的响应式字段。
@@ -22,6 +23,10 @@ export class SearchViewModel {
   @Trace scanning: boolean = false;
   @Trace indexedCount: number = 0;
   @Trace resultCount: number = 0;
+  /** 本次搜索耗时（毫秒）。用户要能看到「搜索有多快」，而不是只能凭感觉。 */
+  @Trace searchCostMs: number = 0;
+  /** 上次扫描耗时（毫秒）。0 表示还没完成过一次扫描。 */
+  @Trace scanCostMs: number = 0;
   @Trace authorized: boolean = false;
   @Trace authorizedPath: string = '';
   @Trace selectedCount: number = 0;
@@ -36,12 +41,14 @@ export class SearchViewModel {
   private lastIndexedCount: number = -1;
   private progressTimer: number = -1;
   private searchTimer: number = -1;
+  /** 本轮扫描的起始时刻；0 表示当前没有计时中的扫描。 */
+  private scanStartedAt: number = 0;
+  private scanCostRecorded: boolean = false;
 
   private readonly progressListener: (event: ProgressEvent) => void =
     (event: ProgressEvent): void => {
       if (!this.destroyed) {
-        this.scanning = event.scanning;
-        this.indexedCount = event.count;
+        this.observeProgress(event.scanning, event.count);
       }
     };
 
@@ -112,7 +119,22 @@ export class SearchViewModel {
     if (this.scanning) {
       return `索引中 · 已处理 ${this.indexedCount} 个文件`;
     }
-    return `已索引 ${this.indexedCount} 个文件 · ${scope}`;
+    const base: string = `已索引 ${this.indexedCount} 个文件 · ${scope}`;
+    // 扫描耗时只在完成过一次扫描后才有意义，冷启动未扫时不要显示「0 ms」。
+    return this.scanCostMs > 0 ? `${base} · 扫描 ${formatDuration(this.scanCostMs)}` : base;
+  }
+
+  /**
+   * 筛选条右端的元信息：结果数 + 本次搜索耗时。
+   *
+   * 空查询那一次是对默认列表的排序，不代表「搜索」本身，耗时省略，
+   * 否则用户会以为空查询也要花 5 ms。
+   */
+  resultMetaLabel(): string {
+    if (this.query.trim().length === 0) {
+      return `${this.resultCount} 项`;
+    }
+    return `${this.resultCount} 项 · ${formatDuration(this.searchCostMs)}`;
   }
 
   /** 拉起 Picker 授权目录；成功后按默认范围扫描。返回是否已获得授权。 */
@@ -181,6 +203,7 @@ export class SearchViewModel {
       }
       // 只在提交成功后记录；失败时不更新，下次同配置还会重试。
       this.appliedConfig = next;
+      this.markScanStart();
       hilog.info(LOG_DOMAIN, LOG_TAG, `scan config applied (${next.describe()})`);
     } catch (err) {
       const e = err as BusinessError;
@@ -206,8 +229,7 @@ export class SearchViewModel {
         return;
       }
       const status = SearchRepository.status();
-      this.scanning = status.scanning;
-      this.indexedCount = status.count;
+      this.observeProgress(status.scanning, status.count);
       if (status.count !== this.lastIndexedCount) {
         this.lastIndexedCount = status.count;
         this.doSearch();
@@ -216,13 +238,46 @@ export class SearchViewModel {
   }
 
   private doSearch(): void {
+    const startedAt: number = Date.now();
     const hits: SearchHit[] = SearchRepository.search(
       this.query.trim(),
       this.activeMask,
       MAX_RESULTS
     );
+    // 亚毫秒的搜索会被 Date.now() 抹成 0，抬到 1 才会显示「<1 ms」。
+    this.searchCostMs = Math.max(1, Date.now() - startedAt);
     this.dataSource.setData(hits);
     this.resultCount = hits.length;
+  }
+
+  /** 提交扫描参数后开始计时；下一次 observeProgress 看到扫描结束就结算。 */
+  private markScanStart(): void {
+    this.scanStartedAt = Date.now();
+    this.scanCostRecorded = false;
+  }
+
+  /**
+   * 扫描状态的唯一观察入口（NAPI 回调与轮询共用）。
+   *
+   * 结算条件里带 `count > 0`：小目录树可能在两次轮询之间就扫完了，
+   * 从没观察到 scanning=true，只靠状态翻转会永远记不到耗时。
+   */
+  private observeProgress(scanning: boolean, count: number): void {
+    const wasScanning: boolean = this.scanning;
+    this.scanning = scanning;
+    this.indexedCount = count;
+    if (scanning) {
+      if (this.scanStartedAt === 0) {
+        this.scanStartedAt = Date.now();
+      }
+      return;
+    }
+    if (this.scanStartedAt > 0 && !this.scanCostRecorded && (wasScanning || count > 0)) {
+      this.scanCostMs = Math.max(1, Date.now() - this.scanStartedAt);
+      this.scanCostRecorded = true;
+      this.scanStartedAt = 0;
+      hilog.info(LOG_DOMAIN, LOG_TAG, `scan finished in ${this.scanCostMs}ms, files=${count}`);
+    }
   }
 
   private scheduleSearch(): void {

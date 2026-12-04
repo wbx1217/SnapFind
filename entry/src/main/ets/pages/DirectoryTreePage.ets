@@ -1,8 +1,10 @@
 import { common } from '@kit.AbilityKit';
 import { promptAction } from '@kit.ArkUI';
-import { DividerShowType, HdsNavDestination } from '@kit.UIDesignKit';
+import {
+  BlurStrategy, DividerShowType, HdsNavDestination, hdsMaterial,
+} from '@kit.UIDesignKit';
 import { DefaultExclude, EXCLUDE_GROUPS, ExcludeGroup } from '../common/constants/DefaultExcludes';
-import { AppColor, AppSpace, AppText } from '../common/theme/AppTheme';
+import { AppColor, AppRadius, AppSize, AppSpace, AppText } from '../common/theme/AppTheme';
 import { TreeNode } from '../data/model/TreeNode';
 import {
   DirectoryTreeViewModel, STATE_CHECKED, STATE_PARTIAL,
@@ -50,8 +52,6 @@ export struct DirectoryTreePage {
               }
               .width('100%')
               .layoutWeight(1)
-              .padding({ left: AppSpace.sm })
-              .divider({ strokeWidth: 0.5, color: AppColor.divider })
             }
           }
           .layoutWeight(3)
@@ -67,37 +67,38 @@ export struct DirectoryTreePage {
           }
           .layoutWeight(2)
           .height('100%')
-          .padding({ left: AppSpace.lg, right: AppSpace.xl, top: AppSpace.xs, bottom: AppSpace.sm })
+          .padding({ left: AppSpace.lg, right: AppSpace.xl, top: AppSpace.sm, bottom: AppSpace.sm })
           .border({ width: { left: 0.5 }, color: AppColor.divider })
           .align(Alignment.TopStart)
           .scrollBar(BarState.Auto)
         }
         .layoutWeight(1)
         .width('100%')
-        .padding({ top: AppSpace.sm })
+        .padding({ top: AppSpace.xs })
 
-        if (this.vm.message.length > 0) {
-          Text(this.vm.message)
-            .fontSize(AppText.caption)
-            .fontColor(AppColor.textSecondary)
-            .width('100%')
-            .padding({ left: AppSpace.xl, right: AppSpace.xl, top: 6, bottom: 6 })
-        }
+        Divider()
+          .width('100%')
+          .color(AppColor.divider)
 
         // 桌面端动作区右对齐；「返回」与「保存并返回」语义不同，必须都留着。
         Row({ space: AppSpace.sm }) {
           Blank()
+          // 次要动作是文字按钮，不铺一块灰底：底色块会让两个按钮抢同一层注意力。
           Button('返回')
+            .type(ButtonType.Normal)
             .height(36)
+            .borderRadius(AppRadius.button)
             .padding({ left: AppSpace.lg, right: AppSpace.lg })
             .fontSize(AppText.body)
-            .backgroundColor(AppColor.fill)
-            .fontColor(AppColor.textPrimary)
+            .backgroundColor(Color.Transparent)
+            .fontColor(AppColor.textSecondary)
             .onClick(() => {
               this.onBack();
             })
           Button('保存并返回')
+            .type(ButtonType.Normal)
             .height(36)
+            .borderRadius(AppRadius.button)
             .padding({ left: AppSpace.xl, right: AppSpace.xl })
             .fontSize(AppText.body)
             .backgroundColor(this.vm.dirty ? AppColor.brand : AppColor.fill)
@@ -107,11 +108,11 @@ export struct DirectoryTreePage {
             })
         }
         .width('100%')
-        .padding({ left: AppSpace.xl, right: AppSpace.xl, top: AppSpace.sm, bottom: AppSpace.md })
+        .padding({ left: AppSpace.xl, right: AppSpace.xl, top: AppSpace.md, bottom: AppSpace.md })
       }
       .width('100%')
       .height('100%')
-      .backgroundColor(AppColor.page)
+      .backgroundColor(AppColor.pageAlt)
     }
     .titleBar({
       content: {
@@ -129,7 +130,18 @@ export struct DirectoryTreePage {
       // 同首页：标题栏占位声明为组件级安全区，否则左树/右栏会被标题栏盖住顶部。
       enableComponentSafeArea: true,
       style: {
-        originalStyle: { backgroundStyle: { backgroundColor: AppColor.page } },
+        originalStyle: {
+          backgroundStyle: { backgroundColor: AppColor.pageAlt },
+          contentStyle: {
+            backIconStyle: { backgroundColor: Color.Transparent, iconColor: AppColor.iconPrimary },
+          },
+        },
+        // 材质与模糊都交给 HDS 策略：ADAPTIVE 表示跟随设备能力，能力不足自动退回纯色。
+        blurStrategy: BlurStrategy.ADAPTIVE,
+        systemMaterialEffect: {
+          materialType: hdsMaterial.MaterialType.ADAPTIVE,
+          materialLevel: hdsMaterial.MaterialLevel.ADAPTIVE,
+        },
         scrollEffectOpts: { enableScrollEffect: false },
       },
     })
@@ -192,47 +204,74 @@ export struct DirectoryTreePage {
 
   @Builder
   treeRow(node: TreeNode) {
-    Row() {
-      Row().width(node.depth * 16)
+    if (node.depth === 0) {
+      // 根目录就是「范围」本身：不是可选项，也不是可折叠容器。
+      // 之前给它画展开箭头 + 复选框，等于把容器当成一个可操作项：
+      // 用户会数成「已选 1 个目录」，也会去点它把整棵树折起来。
+      Row({ space: AppSpace.sm }) {
+        SymbolGlyph($r('sys.symbol.folder'))
+          .fontSize(16)
+          .fontColor([AppColor.iconSecondary])
+        Text(node.name)
+          .fontSize(AppText.body)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(AppColor.textSecondary)
+          .layoutWeight(1)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+      }
+      .width('100%')
+      .height(AppSize.treeRow)
+      .padding({ left: AppSize.gutter, right: AppSpace.md })
+      .alignItems(VerticalAlign.Center)
+    } else {
+      Row() {
+        // 缩进从一级目录开始算：根行是标题，子行才需要体现层级。
+        Row().width((node.depth - 1) * AppSize.indent)
 
-      // 展开箭头改用系统符号，字号与对齐由 SymbolGlyph 自己保证，不再靠 ▾/▸ 文本。
-      SymbolGlyph($r(node.expanded ? 'sys.symbol.chevron_down' : 'sys.symbol.chevron_right'))
-        .fontSize(12)
-        .fontColor([node.loaded && node.children.length === 0 ? AppColor.textTertiary : AppColor.iconSecondary])
-        .width(18)
+        Stack() {
+          // 空目录不画箭头：画了却点不开，用户会以为点击失灵。
+          if (!node.loaded || node.children.length > 0) {
+            SymbolGlyph($r('sys.symbol.chevron_right'))
+              .fontSize(14)
+              .fontColor([AppColor.iconSecondary])
+              .rotate({ angle: node.expanded ? 90 : 0 })
+              .animation({ duration: 160, curve: Curve.EaseInOut })
+          }
+        }
+        .width(28)
+        .height(28)
         .onClick(() => {
+          // ArkUI 的点击不会向父组件冒泡，点箭头只展开，不会顺带切换勾选。
           this.vm.onExpand(node);
         })
 
-      // 根目录是容器，不参与勾选：它天然是扫描起点，给出复选框只会让人
-      // 以为「已选 1 个目录」，把容器算成了一个选择项。
-      if (node.depth > 0) {
         this.checkBox(node)
-      }
 
-      Text(node.name)
-        .fontSize(AppText.body)
-        .fontWeight(node.depth === 0 ? FontWeight.Medium : FontWeight.Normal)
-        .fontColor(node.blocked ? AppColor.textTertiary : AppColor.textPrimary)
-        .layoutWeight(1)
-        .maxLines(1)
-        .textOverflow({ overflow: TextOverflow.Ellipsis })
-        .margin({ left: AppSpace.sm })
+        Text(node.name)
+          .fontSize(AppText.body)
+          .fontColor(node.blocked ? AppColor.textTertiary : AppColor.textPrimary)
+          .layoutWeight(1)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .margin({ left: AppSpace.sm })
 
-      if (node.blocked) {
-        Text('已排除')
-          .fontSize(AppText.caption)
-          .fontColor(AppColor.textTertiary)
+        if (node.blocked) {
+          Text('已排除')
+            .fontSize(AppText.caption)
+            .fontColor(AppColor.textTertiary)
+            .margin({ left: AppSpace.sm })
+        }
       }
+      .width('100%')
+      .height(AppSize.treeRow)
+      .padding({ left: AppSize.gutter, right: AppSpace.md })
+      .alignItems(VerticalAlign.Center)
+      .hoverEffect(HoverEffect.Highlight)
+      .onClick(() => {
+        this.onRowClick(node);
+      })
     }
-    .width('100%')
-    .height(40)
-    .padding({ right: AppSpace.md })
-    .alignItems(VerticalAlign.Center)
-    .hoverEffect(HoverEffect.Highlight)
-    .onClick(() => {
-      this.onRowClick(node);
-    })
   }
 
   /**
@@ -240,9 +279,8 @@ export struct DirectoryTreePage {
    * 直接跳过会让用户以为点击失灵；悄悄纳入又会绕过他设的全局规则。
    */
   private onRowClick(node: TreeNode): void {
-    // 根目录不可勾选，点一下只做展开/收起，和左侧箭头同义。
+    // 根行不可点：它既不勾选也不折叠，点了没有任何可做的动作。
     if (node.depth === 0) {
-      this.vm.onExpand(node);
       return;
     }
     if (!node.blocked) {
@@ -266,26 +304,36 @@ export struct DirectoryTreePage {
     });
   }
 
+  /**
+   * 三态勾选框。
+   *
+   * HDS 的 SuffixCheckbox 只有两态（isCheck），表达不了「部分子目录已选」，
+   * 直接用会把三态退化成两态；所以这里按系统 Checkbox 的规格自绘：
+   * 20 见方、6 圆角、1.5 描边，选中/半选统一填充品牌色、图标反白。
+   * 交互交给整行，勾选框本身不再单独吃点击（避免与行点击冲突）。
+   */
   @Builder
   checkBox(node: TreeNode) {
     Stack() {
       if (this.vm.stateOf(node) === STATE_CHECKED) {
         SymbolGlyph($r('sys.symbol.checkmark'))
-          .fontSize(12)
+          .fontSize(13)
           .fontColor([AppColor.textOnBrand])
       } else if (this.vm.stateOf(node) === STATE_PARTIAL) {
         SymbolGlyph($r('sys.symbol.minus'))
-          .fontSize(12)
-          .fontColor([AppColor.iconEmphasize])
+          .fontSize(13)
+          .fontColor([AppColor.textOnBrand])
       }
     }
-    .width(18)
-    .height(18)
-    .borderRadius(4)
-    .borderWidth(1)
-    .borderColor(node.blocked ? AppColor.divider : AppColor.brand)
-    .backgroundColor(this.vm.stateOf(node) === STATE_CHECKED
-      ? (node.blocked ? AppColor.fillStrong : AppColor.brand)
+    .width(AppSize.checkBox)
+    .height(AppSize.checkBox)
+    .borderRadius(AppRadius.checkBox)
+    .borderWidth(1.5)
+    .borderColor(this.vm.stateOf(node) === STATE_CHECKED || this.vm.stateOf(node) === STATE_PARTIAL
+      ? AppColor.brand
+      : AppColor.iconSecondary)
+    .backgroundColor(this.vm.stateOf(node) === STATE_CHECKED || this.vm.stateOf(node) === STATE_PARTIAL
+      ? AppColor.brand
       : Color.Transparent)
   }
 
@@ -293,191 +341,229 @@ export struct DirectoryTreePage {
 
   @Builder
   selectionSection() {
-    Text('已选范围')
-      .fontSize(AppText.section)
-      .fontWeight(FontWeight.Medium)
-      .fontColor(AppColor.textPrimary)
-      .width('100%')
-      .margin({ top: AppSpace.xs, bottom: AppSpace.xs })
-
-    Text(this.vm.summary())
-      .fontSize(AppText.caption)
-      .fontColor(AppColor.textSecondary)
-      .width('100%')
-      .margin({ bottom: 6 })
-
-    ForEach(this.vm.includes, (path: string) => {
-      Text(this.shortPath(path))
+    // 计数直接写在 Text 里，不走 @Builder 参数：参数是值传递，
+    // V2 下不会随 @Trace 变化重新求值，计数会一直停在初始的 0。
+    Row() {
+      Text('已选范围')
         .fontSize(AppText.caption)
-        .fontColor(AppColor.textPrimary)
-        .maxLines(1)
-        .textOverflow({ overflow: TextOverflow.Ellipsis })
-        .width('100%')
-        .padding({ top: 3, bottom: 3 })
-    }, (path: string) => path)
-
-    if (this.vm.excludes.length > 0) {
-      Text('以下子目录已从范围中排除')
+        .fontWeight(FontWeight.Medium)
+        .fontColor(AppColor.textSecondary)
+      Blank()
+      Text(`${this.vm.includes.length} 个目录`)
         .fontSize(AppText.caption)
         .fontColor(AppColor.textTertiary)
-        .width('100%')
-        .margin({ top: AppSpace.sm, bottom: 2 })
+    }
+    .width('100%')
+    .height(32)
+    .padding({ left: AppSpace.xs, right: AppSpace.xs })
 
-      ForEach(this.vm.excludes, (path: string) => {
-        Row() {
-          SymbolGlyph($r('sys.symbol.minus'))
-            .fontSize(12)
-            .fontColor([AppColor.alert])
-            .width(12)
+    Column() {
+      ForEach(this.vm.includes, (path: string) => {
+        Row({ space: AppSpace.sm }) {
+          SymbolGlyph($r('sys.symbol.folder'))
+            .fontSize(14)
+            .fontColor([AppColor.iconSecondary])
           Text(this.shortPath(path))
-            .fontSize(AppText.caption)
-            .fontColor(AppColor.textSecondary)
+            .fontSize(AppText.body)
+            .fontColor(AppColor.textPrimary)
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
             .layoutWeight(1)
-            .margin({ left: AppSpace.xs })
         }
         .width('100%')
-        .padding({ top: 3, bottom: 3 })
-      }, (path: string) => `excluded|${path}`)
+        .height(36)
+      }, (path: string) => path)
+
+      if (this.vm.excludes.length > 0) {
+        Divider()
+          .color(AppColor.divider)
+          .margin({ top: AppSpace.xs, bottom: AppSpace.xs })
+
+        Row({ space: AppSpace.sm }) {
+          SymbolGlyph($r('sys.symbol.minus'))
+            .fontSize(12)
+            .fontColor([AppColor.alert])
+          Text(`其中 ${this.vm.excludes.length} 个子目录被排除`)
+            .fontSize(AppText.caption)
+            .fontColor(AppColor.textSecondary)
+        }
+        .width('100%')
+        .height(28)
+
+        ForEach(this.vm.excludes, (path: string) => {
+          Row({ space: AppSpace.sm }) {
+            Row().width(12)
+            Text(this.shortPath(path))
+              .fontSize(AppText.caption)
+              .fontColor(AppColor.textSecondary)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .layoutWeight(1)
+          }
+          .width('100%')
+          .height(28)
+        }, (path: string) => `excluded|${path}`)
+      }
     }
+    .width('100%')
+    .padding({ left: AppSpace.md, right: AppSpace.md, top: AppSpace.xs, bottom: AppSpace.xs })
+    .backgroundColor(AppColor.surface)
+    .borderRadius(AppRadius.card)
   }
 
   // —— 右侧：排除名单 ——
 
   @Builder
   excludeSection() {
-    Divider()
-      .width('100%')
-      .color(AppColor.divider)
-      .margin({ top: AppSpace.xl, bottom: AppSpace.md })
+    Row().width('100%').height(AppSpace.xl)
 
     Row() {
-      Text('排除名单')
-        .fontSize(AppText.section)
+      Text('默认排除项')
+        .fontSize(AppText.caption)
         .fontWeight(FontWeight.Medium)
-        .fontColor(AppColor.textPrimary)
+        .fontColor(AppColor.textSecondary)
       Blank()
       Text(`生效 ${this.vm.effectiveCount} 项`)
         .fontSize(AppText.caption)
-        .fontColor(AppColor.textSecondary)
+        .fontColor(AppColor.textTertiary)
     }
     .width('100%')
+    .height(32)
+    .padding({ left: AppSpace.xs, right: AppSpace.xs })
 
     Text('关闭某项后，同名目录会重新参与索引与勾选。')
       .fontSize(AppText.caption)
       .fontColor(AppColor.textTertiary)
       .width('100%')
-      .margin({ top: 2, bottom: 6 })
+      .padding({ left: AppSpace.xs })
+      .margin({ bottom: AppSpace.sm })
 
     ForEach(EXCLUDE_GROUPS, (group: ExcludeGroup) => {
       this.excludeGroup(group)
     }, (group: ExcludeGroup) => group.id)
 
     Text('自定义排除')
-      .fontSize(AppText.body)
+      .fontSize(AppText.caption)
       .fontWeight(FontWeight.Medium)
-      .fontColor(AppColor.textPrimary)
+      .fontColor(AppColor.textSecondary)
       .width('100%')
-      .margin({ top: AppSpace.md, bottom: 6 })
+      .padding({ left: AppSpace.xs })
+      .margin({ top: AppSpace.lg, bottom: AppSpace.sm })
 
-    Row() {
+    Row({ space: AppSpace.sm }) {
       TextInput({ text: this.vm.newExcludeName, placeholder: '目录名，精确匹配、忽略大小写' })
         .layoutWeight(1)
-        .height(34)
-        .fontSize(AppText.caption)
+        .height(36)
+        .fontSize(AppText.body)
         .backgroundColor(AppColor.fill)
-        .borderRadius(17)
+        .borderRadius(AppRadius.field)
+        .padding({ left: AppSpace.md, right: AppSpace.md })
         .placeholderColor(AppColor.textTertiary)
+        .placeholderFont({ size: AppText.body })
         .onChange((value: string) => {
           this.vm.newExcludeName = value;
         })
-      Button('添加')
-        .fontSize(AppText.caption)
-        .height(34)
-        .padding({ left: AppSpace.md, right: AppSpace.md })
-        .backgroundColor(AppColor.fill)
-        .fontColor(AppColor.textEmphasize)
-        .margin({ left: AppSpace.sm })
-        .onClick(() => {
-          this.vm.addCustomName();
-        })
+      Button({ type: ButtonType.Circle }) {
+        SymbolGlyph($r('sys.symbol.plus'))
+          .fontSize(18)
+          .fontColor([AppColor.textEmphasize])
+      }
+      .width(36)
+      .height(36)
+      .backgroundColor(AppColor.fill)
+      .onClick(() => {
+        this.vm.addCustomName();
+      })
     }
     .width('100%')
 
-    ForEach(this.vm.customExcludeNames, (name: string) => {
-      Row() {
-        Text(name)
-          .fontSize(AppText.caption)
-          .fontColor(AppColor.textPrimary)
-          .layoutWeight(1)
-        Text('移除')
-          .fontSize(AppText.caption)
-          .fontColor(AppColor.alert)
+    if (this.vm.customExcludeNames.length > 0) {
+      Flex({ wrap: FlexWrap.Wrap }) {
+        ForEach(this.vm.customExcludeNames, (name: string) => {
+          Row({ space: AppSpace.xs }) {
+            Text(name)
+              .fontSize(AppText.caption)
+              .fontColor(AppColor.textPrimary)
+            SymbolGlyph($r('sys.symbol.xmark'))
+              .fontSize(10)
+              .fontColor([AppColor.textTertiary])
+          }
+          .height(28)
+          .padding({ left: AppSpace.md, right: AppSpace.sm })
+          .margin({ top: AppSpace.sm, right: AppSpace.sm })
+          .backgroundColor(AppColor.fill)
+          .borderRadius(AppRadius.pill)
           .onClick(() => {
             this.vm.removeCustomName(name);
           })
+        }, (name: string) => `custom|${name}`)
       }
       .width('100%')
-      .padding({ top: 6, bottom: 6 })
-    }, (name: string) => `custom|${name}`)
+    }
   }
 
   @Builder
   excludeGroup(group: ExcludeGroup) {
-    Row() {
-      Text(group.label)
-        .fontSize(AppText.body)
-        .fontWeight(FontWeight.Medium)
-        .fontColor(AppColor.textPrimary)
-      Text(`生效 ${this.vm.groupEnabledCount(group.id)}/${this.vm.itemsInGroup(group.id).length}`)
-        .fontSize(AppText.caption)
-        .fontColor(AppColor.textSecondary)
-        .margin({ left: AppSpace.sm })
-      Blank()
-      SymbolGlyph($r(this.vm.isGroupExpanded(group.id) ? 'sys.symbol.chevron_down' : 'sys.symbol.chevron_right'))
-        .fontSize(12)
-        .fontColor([AppColor.iconSecondary])
-        .width(16)
+    Column() {
+      Row() {
+        Text(group.label)
+          .fontSize(AppText.body)
+          .fontColor(AppColor.textPrimary)
+        Text(`${this.vm.groupEnabledCount(group.id)}/${this.vm.itemsInGroup(group.id).length}`)
+          .fontSize(AppText.caption)
+          .fontColor(AppColor.textTertiary)
+          .margin({ left: AppSpace.sm })
+        Blank()
+        SymbolGlyph($r(this.vm.isGroupExpanded(group.id) ? 'sys.symbol.chevron_down' : 'sys.symbol.chevron_right'))
+          .fontSize(14)
+          .fontColor([AppColor.iconSecondary])
+      }
+      .width('100%')
+      .height(44)
+      .hoverEffect(HoverEffect.Highlight)
+      .onClick(() => {
+        this.vm.toggleGroup(group.id);
+      })
+
+      if (this.vm.isGroupExpanded(group.id)) {
+        Text(group.hint)
+          .fontSize(AppText.caption)
+          .fontColor(AppColor.textTertiary)
+          .width('100%')
+          .margin({ bottom: AppSpace.xs })
+
+        ForEach(this.vm.itemsInGroup(group.id), (item: DefaultExclude) => {
+          Row({ space: AppSpace.md }) {
+            Column({ space: 1 }) {
+              Text(item.name)
+                .fontSize(AppText.body)
+                .fontColor(this.vm.isDefaultEnabled(item.name) ? AppColor.textPrimary : AppColor.textTertiary)
+              Text(item.note)
+                .fontSize(AppText.caption)
+                .fontColor(AppColor.textTertiary)
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+            }
+            .alignItems(HorizontalAlign.Start)
+            .layoutWeight(1)
+
+            // 开关用系统 Toggle：规格、动效、无障碍语义都由系统给，不自绘。
+            Toggle({ type: ToggleType.Switch, isOn: this.vm.isDefaultEnabled(item.name) })
+              .onChange((isOn: boolean) => {
+                this.vm.toggleDefault(item.name, isOn);
+              })
+          }
+          .width('100%')
+          .padding({ top: 6, bottom: 6 })
+          .alignItems(VerticalAlign.Center)
+        }, (item: DefaultExclude) => `${group.id}|${item.name}|${this.vm.isDefaultEnabled(item.name)}`)
+      }
     }
     .width('100%')
-    .height(38)
-    .margin({ top: 6 })
-    .hoverEffect(HoverEffect.Highlight)
-    .onClick(() => {
-      this.vm.toggleGroup(group.id);
-    })
-
-    if (this.vm.isGroupExpanded(group.id)) {
-      Text(group.hint)
-        .fontSize(AppText.caption)
-        .fontColor(AppColor.textTertiary)
-        .width('100%')
-        .margin({ top: 2, bottom: 2 })
-
-      ForEach(this.vm.itemsInGroup(group.id), (item: DefaultExclude) => {
-        Row() {
-          Column() {
-            Text(item.name)
-              .fontSize(AppText.caption)
-              .fontColor(this.vm.isDefaultEnabled(item.name) ? AppColor.textPrimary : AppColor.textTertiary)
-            Text(item.note)
-              .fontSize(AppText.caption)
-              .fontColor(AppColor.textTertiary)
-          }
-          .alignItems(HorizontalAlign.Start)
-          .layoutWeight(1)
-
-          Toggle({ type: ToggleType.Switch, isOn: this.vm.isDefaultEnabled(item.name) })
-            .onChange((isOn: boolean) => {
-              this.vm.toggleDefault(item.name, isOn);
-            })
-        }
-        .width('100%')
-        .padding({ top: 4, bottom: 4 })
-        .alignItems(VerticalAlign.Center)
-      }, (item: DefaultExclude) => `${group.id}|${item.name}|${this.vm.isDefaultEnabled(item.name)}`)
-    }
+    .padding({ left: AppSpace.md, right: AppSpace.md })
+    .backgroundColor(AppColor.surface)
+    .borderRadius(AppRadius.card)
+    .margin({ bottom: AppSpace.sm })
   }
 
   private shortPath(path: string): string {

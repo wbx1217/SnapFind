@@ -12,6 +12,8 @@
 export class AppColor {
   /** 页面底色 */
   static readonly page: ResourceStr = $r('sys.color.background_primary');
+  /** 次级页面底：设置页那种浅灰底，让白卡片浮起来 */
+  static readonly pageAlt: ResourceStr = $r('sys.color.background_secondary');
   /** 卡片、浮层、列表容器底色 */
   static readonly surface: ResourceStr = $r('sys.color.comp_background_primary');
   /** 次级填充：搜索框、胶囊按钮、悬停背景 */
@@ -72,4 +74,43 @@ export class AppSpace {
   static readonly lg: number = 16;
   static readonly xl: number = 20;
   static readonly xxl: number = 24;
+}
+
+/**
+ * 圆角阶梯。
+ *
+ * 圆角跟「控件高度的一半」或「固定档」走，不随手写 6/10/14：
+ * 同类控件圆角不一致，是界面显得杂乱的第二大来源（第一是颜色）。
+ */
+export class AppRadius {
+  /** 类型图标底：32 方形 */
+  static readonly iconHolder: number = 8;
+  /** 输入框 */
+  static readonly field: number = 10;
+  /** 分组卡片 */
+  static readonly card: number = 12;
+  /** 筛选胶囊：32 高的半圆 */
+  static readonly pill: number = 16;
+  /** 搜索框：40 高的半圆 */
+  static readonly search: number = 20;
+  /** 动作按钮：36 高的半圆 */
+  static readonly button: number = 18;
+  /** 三态勾选框 */
+  static readonly checkBox: number = 6;
+}
+
+/** 控件尺寸与布局节奏。 */
+export class AppSize {
+  /** 内容区左右边界：搜索框、筛选条、列表行、标题统一用这个值对齐 */
+  static readonly gutter: number = 20;
+  /** 结果行高度：32 图标 + 两行文本 */
+  static readonly row: number = 60;
+  /** 类型图标底边长 */
+  static readonly iconHolder: number = 32;
+  /** 树行 / 设置行高度 */
+  static readonly treeRow: number = 44;
+  /** 三态勾选框边长 */
+  static readonly checkBox: number = 20;
+  /** 缩进步长 */
+  static readonly indent: number = 20;
 }

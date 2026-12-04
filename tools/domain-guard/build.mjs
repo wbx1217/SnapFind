@@ -21,6 +21,7 @@ const SEEDS = [
   'domain/SelectionDiff.ets',
   'domain/TreeState.ets',
   'domain/RootExpansion.ets',
+  'common/util/FormatUtils.ets',
 ];
 
 const collected = new Map();

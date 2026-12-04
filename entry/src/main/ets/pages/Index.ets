@@ -1,11 +1,13 @@
 import { common } from '@kit.AbilityKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
-import { DividerShowType, HdsNavigation, HdsNavigationTitleMode } from '@kit.UIDesignKit';
+import {
+  BlurStrategy, DividerShowType, HdsNavigation, HdsNavigationTitleMode, hdsMaterial,
+} from '@kit.UIDesignKit';
 import { promptAction } from '@kit.ArkUI';
 import { LOG_DOMAIN, LOG_TAG } from '../common/constants/AppConfig';
 import { ROUTE_DIRECTORY_TREE } from '../common/constants/Routes';
-import { AppColor, AppSpace, AppText } from '../common/theme/AppTheme';
+import { AppColor, AppRadius, AppSpace, AppText } from '../common/theme/AppTheme';
 import { EmptyNavParam } from '../common/model/NavParams';
 import { ResultList } from '../components/ResultList';
 import { SearchFilterBar } from '../components/SearchFilterBar';
@@ -84,23 +86,19 @@ struct Index {
         Search({ value: this.vm.query, placeholder: '搜索文件名，空格分隔关键词' })
           .width('calc(100% - 40vp)')
           .height(40)
-          .borderRadius(20)
+          .borderRadius(AppRadius.search)
           .backgroundColor(AppColor.fill)
           .placeholderColor(AppColor.textTertiary)
           .placeholderFont({ size: AppText.body })
           .textFont({ size: AppText.body })
-          .margin({ top: AppSpace.sm, bottom: AppSpace.md })
+          .margin({ top: AppSpace.md, bottom: AppSpace.md })
           .onChange((value: string) => {
             this.vm.onQueryChanged(value);
           })
 
+        // 筛选条与结果计数同一行，少一行灰字，也少一条水平切分。
         SearchFilterBar({ vm: this.vm })
-
-        Text(`找到 ${this.vm.resultCount} 个结果`)
-          .fontSize(AppText.caption)
-          .fontColor(AppColor.textTertiary)
-          .width('100%')
-          .padding({ left: AppSpace.xl, bottom: AppSpace.sm })
+          .margin({ bottom: AppSpace.sm })
 
         ResultList({ vm: this.vm, listScroller: this.listScroller })
       }
@@ -144,7 +142,22 @@ struct Index {
       // 不设这一项时标题栏是浮在内容之上的，搜索框会被盖住。
       enableComponentSafeArea: true,
       style: {
-        originalStyle: { backgroundStyle: { backgroundColor: AppColor.page } },
+        originalStyle: {
+          backgroundStyle: { backgroundColor: AppColor.page },
+          // 标题栏图标默认带一层浅底方块，两个并排时显得重；
+          // 系统应用的做法是透明底 + 主图标色，只留图标本身。
+          contentStyle: {
+            menuStyle: { backgroundColor: Color.Transparent, iconColor: AppColor.iconPrimary },
+          },
+        },
+        // 标题栏材质走 HDS 自己的策略，不自己叠 blurStyle：
+        // ADAPTIVE = 由系统按设备能力决定用不用玻璃，能力不足时自动退回纯色。
+        // 材质常开、滚动效果关掉——滚动前后外观一致，不会再出现“一滚就变样”。
+        blurStrategy: BlurStrategy.ADAPTIVE,
+        systemMaterialEffect: {
+          materialType: hdsMaterial.MaterialType.ADAPTIVE,
+          materialLevel: hdsMaterial.MaterialLevel.ADAPTIVE,
+        },
         scrollEffectOpts: { enableScrollEffect: false },
       },
     })

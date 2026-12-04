@@ -6,7 +6,7 @@ const here = import.meta.dirname;
 execFileSync(process.execPath, [path.join(here, 'build.mjs')], { stdio: 'inherit' });
 
 const SUITES = [
-  'selection', 'scanconfig', 'excludepolicy', 'selectiondiff', 'treestate', 'rootexpansion',
+  'selection', 'scanconfig', 'excludepolicy', 'selectiondiff', 'treestate', 'rootexpansion', 'formatduration',
 ];
 
 for (const name of SUITES) {

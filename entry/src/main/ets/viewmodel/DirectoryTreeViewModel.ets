@@ -99,6 +99,11 @@ export class DirectoryTreeViewModel {
   }
 
   async onExpand(node: TreeNode): Promise<void> {
+    // 根目录是固定的范围容器：它折叠起来整棵树就没了，没有第二种含义。
+    // 根行在页面上也不再画展开箭头，这里加守卫防止误调用把树折没。
+    if (node.depth === 0) {
+      return;
+    }
     if (node.expanded) {
       node.expanded = false;
       this.rebuild();

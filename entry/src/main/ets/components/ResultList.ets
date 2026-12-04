@@ -1,6 +1,7 @@
 import { SearchHit } from 'libfilesearch.so';
 import { HighlightSegment } from '../common/model/SearchModels';
-import { AppColor, AppSpace, AppText } from '../common/theme/AppTheme';
+import { AppColor, AppRadius, AppSize, AppSpace, AppText } from '../common/theme/AppTheme';
+import { kindSymbol } from '../common/util/FileKindIcon';
 import { formatSize } from '../common/util/FormatUtils';
 import { buildHighlightSegments } from '../common/util/HighlightUtils';
 import { SearchViewModel } from '../viewmodel/SearchViewModel';
@@ -12,20 +13,38 @@ export struct ResultList {
   /** 由首页传入的滚动器，标题栏靠它感知滚动（bindToScrollable）。 */
   @Require @Param listScroller: Scroller;
 
+  /**
+   * 结果行。
+   *
+   * 层次按 HDS 列表行的三段式：前置图标（类别）→ 主文本 + 次文本 → 尾部信息。
+   * 前置图标固定 32 见方的弱底色块，让所有行的文本起点对齐、视觉重心一致；
+   * 图标本身只用强制弱色（icon_secondary），不按类型上彩色——彩色图标堆在一起
+   * 是界面显「俗」最快的办法。
+   */
   @Builder
   resultItem(hit: SearchHit): void {
-    Row() {
-      Column() {
+    Row({ space: AppSpace.md }) {
+      Stack() {
+        SymbolGlyph(kindSymbol(hit.kind))
+          .fontSize(20)
+          .fontColor([AppColor.iconSecondary])
+      }
+      .width(AppSize.iconHolder)
+      .height(AppSize.iconHolder)
+      .borderRadius(AppRadius.iconHolder)
+      .backgroundColor(AppColor.fill)
+
+      Column({ space: 2 }) {
         Text() {
           ForEach(buildHighlightSegments(hit.name, hit.ranges),
             (segment: HighlightSegment, idx: number) => {
               Span(segment.text)
                 .fontColor(segment.highlight ? AppColor.textEmphasize : AppColor.textPrimary)
-                .fontWeight(segment.highlight ? FontWeight.Medium : FontWeight.Normal)
             },
             (segment: HighlightSegment, idx: number) => `${idx}_${segment.text}`)
         }
         .fontSize(AppText.body)
+        .fontWeight(FontWeight.Medium)
         .maxLines(1)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
 
@@ -34,7 +53,6 @@ export struct ResultList {
           .fontColor(AppColor.textSecondary)
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
-          .margin({ top: AppSpace.xs })
       }
       .layoutWeight(1)
       .alignItems(HorizontalAlign.Start)
@@ -42,10 +60,10 @@ export struct ResultList {
       Text(formatSize(hit.size))
         .fontSize(AppText.caption)
         .fontColor(AppColor.textTertiary)
-        .margin({ left: AppSpace.md })
     }
     .width('100%')
-    .padding({ left: AppSpace.xl, right: AppSpace.xl, top: AppSpace.md, bottom: AppSpace.md })
+    .height(AppSize.row)
+    .padding({ left: AppSize.gutter, right: AppSize.gutter })
     // 2in1 是鼠标主场景：没有悬停反馈，用户不知道鼠标停在哪一行。
     .hoverEffect(HoverEffect.Highlight)
     .onClick(() => {
@@ -55,12 +73,29 @@ export struct ResultList {
 
   build() {
     if (this.vm.resultCount === 0) {
-      Column({ space: AppSpace.md }) {
-        SymbolGlyph($r('sys.symbol.magnifyingglass'))
-          .fontSize(28)
-          .fontColor([AppColor.iconSecondary])
+      // 空态不是一句灰字：给一个弱底圆形图标位 + 主文案 + 下一步提示，
+      // 让「没结果」看起来是界面的一个状态，而不是页面没加载完。
+      Column({ space: AppSpace.sm }) {
+        Stack() {
+          SymbolGlyph($r('sys.symbol.magnifyingglass'))
+            .fontSize(26)
+            .fontColor([AppColor.iconSecondary])
+        }
+        .width(64)
+        .height(64)
+        .borderRadius(32)
+        .backgroundColor(AppColor.fill)
+
         Text(this.vm.query.length === 0 ? '输入关键词开始搜索' : '没有找到匹配的文件')
-          .fontSize(AppText.body)
+          .fontSize(AppText.section)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(AppColor.textPrimary)
+          .margin({ top: AppSpace.xs })
+
+        Text(this.vm.query.length === 0
+          ? '只搜索已索引的目录，可在标题栏「目录」里调整范围'
+          : '试试减少关键词，或把文件类型切回「全部」')
+          .fontSize(AppText.caption)
           .fontColor(AppColor.textSecondary)
       }
       .width('100%')
@@ -76,7 +111,13 @@ export struct ResultList {
       }
       .width('100%')
       .layoutWeight(1)
-      .divider({ strokeWidth: 0.5, color: AppColor.divider })
+      // 分割线不横贯整行：左侧缩进到文本起点，和 HDS 列表的「线只连内容区」一致。
+      .divider({
+        strokeWidth: 0.5,
+        color: AppColor.divider,
+        startMargin: AppSize.gutter + AppSize.iconHolder + AppSpace.md,
+        endMargin: AppSize.gutter,
+      })
     }
   }
 }
