@@ -10,3 +10,16 @@
 /.clang-tidy
 **/.test
 /.appanalyzer
+
+# 本机签名配置：含绝对路径与口令密文，只存在于开发机
+/.sign
+
+# Rust 构建产物：target 近 1G，dist 可由 native/build-ohos.sh 重建
+/native/target
+/native/dist
+
+# domain 层自测的中间产物
+/tools/domain-guard/.build
+
+# 调试用临时截图与布局导出
+/.tmp
