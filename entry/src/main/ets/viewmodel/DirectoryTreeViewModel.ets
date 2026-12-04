@@ -1,0 +1,416 @@
+import { common } from '@kit.AbilityKit';
+import { DefaultExclude } from '../common/constants/DefaultExcludes';
+import { sameSelection } from '../domain/SelectionDiff';
+import { AuthorizedRoot } from '../data/model/AuthorizedRoot';
+import { DirNode } from '../data/model/DirNode';
+import { TreeNode } from '../data/model/TreeNode';
+import { DirectoryTreeRepository } from '../data/repository/DirectoryTreeRepository';
+import { RootAuthStore } from '../data/repository/RootAuthStore';
+import { ScanRootRepository } from '../data/repository/ScanRootRepository';
+import { SelectionSnapshot, SelectionStore } from '../data/repository/SelectionStore';
+import {
+  AddExcludeCheck, BLOCK_SOURCE_CUSTOM, BLOCK_SOURCE_DEFAULT, ExcludePolicy,
+} from '../domain/ExcludePolicy';
+import { SelectionModel } from '../domain/SelectionModel';
+import { expandRootInclude } from '../domain/RootExpansion';
+import { rowState, STATE_CHECKED } from '../domain/TreeState';
+
+// 三态常量归 domain 层，这里透出给页面，保持页面既有 import 不变。
+export { STATE_CHECKED, STATE_PARTIAL, STATE_EMPTY } from '../domain/TreeState';
+
+/** 取路径末级名字，用于名字级规则与勾选项的冲突判定。 */
+export function leafName(path: string): string {
+  const index: number = path.lastIndexOf('/');
+  return index >= 0 ? path.substring(index + 1) : path;
+}
+
+/** 目录树页面的状态与交互：懒加载、三态勾选、排除名单开关与自定义项。 */
+@Observed
+export class DirectoryTreeViewModel {
+  visible: TreeNode[] = [];
+  includes: string[] = [];
+  /** 从已选范围里挖掉的子目录；列表里必须显示，否则用户看不到自己刚才的取消生效了。 */
+  excludes: string[] = [];
+  authorizedPath: string = '';
+  rootLabel: string = '';
+  checkedCount: number = 0;
+  message: string = '';
+  customExcludeNames: string[] = [];
+  disabledDefaults: string[] = [];
+  newExcludeName: string = '';
+  effectiveCount: number = 0;
+  ready: boolean = false;
+  /** 与进入页面时的基线有差异才为 true。不是「点过」而是「改成了什么」。 */
+  dirty: boolean = false;
+  /** 已展开的排除名单分组 id；默认为空，即全部分组收起。 */
+  expandedGroups: string[] = [];
+
+  private model: SelectionModel = new SelectionModel();
+  private root: TreeNode | null = null;
+  private authStore: RootAuthStore | null = null;
+  private selectionStore: SelectionStore | null = null;
+  private readonly defaultRepository: ScanRootRepository = new ScanRootRepository();
+  /** 进入页面时的配置基线，用于判断是否真的有修改。 */
+  private baseline: SelectionSnapshot | null = null;
+
+  async initialize(context: common.UIAbilityContext): Promise<void> {
+    this.authStore = new RootAuthStore(context);
+    this.selectionStore = new SelectionStore(context);
+
+    const authorized: AuthorizedRoot | null = await this.authStore.load();
+    if (authorized === null) {
+      this.message = '尚未授权目录，请先返回并选择个人目录。';
+      this.ready = true;
+      return;
+    }
+    this.authorizedPath = authorized.path;
+    this.rootLabel = authorized.label;
+
+    const snapshot: SelectionSnapshot = await this.selectionStore.load();
+    this.customExcludeNames = snapshot.customExcludeNames;
+    this.disabledDefaults = snapshot.disabledDefaults;
+    // 与主页同一判据：提交过就尊重原有选择（哪怕是空），只有从未提交过才用默认目录。
+    if (snapshot.saved) {
+      this.model.load(snapshot.includes, snapshot.excludes);
+    } else {
+      this.model.load(this.defaultRepository.defaultIncludes(authorized.path), []);
+    }
+
+    this.root = new TreeNode(authorized.path, authorized.label, 0, false);
+    this.root.expanded = true;
+    await this.loadChildren(this.root);
+    this.expandRootSelection(authorized.path);
+    this.rebuild();
+    // 记录基线：之后的 dirty 一律由「当前状态 vs 这份基线」算出。
+    this.baseline = this.snapshotOf();
+    this.ready = true;
+  }
+
+  // —— 三态 ——
+
+  /**
+   * 名字被排除时一律显示未勾选。
+   *
+   * 即便是历史数据里某路径既在 include 又在名单，这里也按"实际扫不到"显示，
+   * 避免出现「打勾 + 灰字 + 已排除」三件矛盾的事同时挂在同一行。
+   */
+  stateOf(node: TreeNode): string {
+    return rowState(this.model, node.path, node.blocked);
+  }
+
+  async onExpand(node: TreeNode): Promise<void> {
+    if (node.expanded) {
+      node.expanded = false;
+      this.rebuild();
+      return;
+    }
+    node.expanded = true;
+    if (!node.loaded) {
+      await this.loadChildren(node);
+    }
+    this.rebuild();
+  }
+
+  /**
+   * 普通勾选。被名单挡住的节点由页面先走确认流程，再调 includeBlockedDirectory。
+   *
+   * 只改内存，不落盘：页面的「保存并返回」才提交，「返回」直接丢弃。
+   * 若在这里即时写盘，用户就没法撤销本次编辑了。
+   */
+  onToggle(node: TreeNode): void {
+    // 根目录是容器，不是可选项：它天然是扫描起点，勾与不勾没有第二种含义。
+    // 允许勾选只会让「已选 1 个目录」这种把容器算成选择项的说法出现。
+    if (node.depth === 0 || node.blocked) {
+      return;
+    }
+    const next: boolean = this.stateOf(node) !== STATE_CHECKED;
+    this.model.toggle(node.path, next);
+    this.rebuild();
+    this.refreshDirty();
+  }
+
+  /**
+   * 把「根被勾选」的历史数据展开成默认三个子目录。
+   *
+   * 根不再参与勾选，但旧版本保存过 includes=[根]（等价于"整个目录都要"）。
+   * 直接忽略会丢掉用户的设置，所以按默认范围展开；原本针对根做的挖洞
+   * 在归一化时会被自动清理（它们不再落在任何包含项之下）。
+   */
+  private expandRootSelection(rootPath: string): void {
+    const includes: string[] = this.model.getIncludes();
+    if (includes.indexOf(rootPath) < 0) {
+      return;
+    }
+    this.model.load(
+      expandRootInclude(includes, rootPath, this.defaultRepository.defaultIncludes(rootPath)),
+      this.model.getExcludes()
+    );
+  }
+
+  // —— 名字级排除与勾选的冲突 ——
+
+  /** 该目录名被哪一类规则挡住：默认项 / 自定义项 / 未命中。 */
+  blockSourceOf(name: string): string {
+    return ExcludePolicy.blockSource(name, this.disabledDefaults, this.customExcludeNames);
+  }
+
+  isBlockedByDefault(name: string): boolean {
+    return this.blockSourceOf(name) === BLOCK_SOURCE_DEFAULT;
+  }
+
+  /**
+   * 用户确认把被排除的目录纳入索引：先关掉挡住它的那条规则，再勾选。
+   * 只关一条规则，其他同名来源不受影响。
+   */
+  async includeBlockedDirectory(node: TreeNode): Promise<void> {
+    const source: string = this.blockSourceOf(node.name);
+    if (source === BLOCK_SOURCE_DEFAULT) {
+      const item: DefaultExclude | null = ExcludePolicy.findDefault(node.name);
+      if (item === null) {
+        return;
+      }
+      if (!ExcludePolicy.containsName(this.disabledDefaults, item.name)) {
+        const next: string[] = this.disabledDefaults.slice();
+        next.push(item.name);
+        this.disabledDefaults = next;
+      }
+    } else if (source === BLOCK_SOURCE_CUSTOM) {
+      this.customExcludeNames = this.customExcludeNames.filter(
+        (item: string) => item.toLowerCase() !== node.name.toLowerCase());
+    } else {
+      return;
+    }
+    this.refreshBlocked();
+    this.model.toggle(node.path, true);
+    this.rebuild();
+    this.refreshDirty();
+  }
+
+  // —— 排除名单 ——
+
+  itemsInGroup(groupId: string): DefaultExclude[] {
+    return ExcludePolicy.itemsInGroup(groupId);
+  }
+
+  isGroupExpanded(groupId: string): boolean {
+    return this.expandedGroups.indexOf(groupId) >= 0;
+  }
+
+  toggleGroup(groupId: string): void {
+    if (this.isGroupExpanded(groupId)) {
+      this.expandedGroups = this.expandedGroups.filter((item: string) => item !== groupId);
+      return;
+    }
+    const next: string[] = this.expandedGroups.slice();
+    next.push(groupId);
+    this.expandedGroups = next;
+  }
+
+  /** 分组摘要：收起时也要能看出这组有几项在生效。 */
+  groupEnabledCount(groupId: string): number {
+    let count: number = 0;
+    for (const item of ExcludePolicy.itemsInGroup(groupId)) {
+      if (this.isDefaultEnabled(item.name)) {
+        count++;
+      }
+    }
+    return count;
+  }
+
+  isDefaultEnabled(name: string): boolean {
+    return ExcludePolicy.isDefaultEnabled(name, this.disabledDefaults);
+  }
+
+  /**
+   * 开关某个默认项。关掉的记进 disabledDefaults，重新打开的从里面移除。
+   * 放开排除不自动勾选：默认项是全局模板，放开后由用户自己在树上决定搜哪一支。
+   */
+  toggleDefault(name: string, enabled: boolean): void {
+    const next: string[] = this.disabledDefaults.filter(
+      (item: string) => item.toLowerCase() !== name.toLowerCase());
+    if (!enabled) {
+      next.push(name);
+    }
+    this.disabledDefaults = next;
+    this.refreshBlocked();
+    this.rebuild();
+    this.refreshDirty();
+  }
+
+  addCustomName(): void {
+    const check: AddExcludeCheck = ExcludePolicy.checkAddCustom(
+      this.customExcludeNames, this.includedLeafNames(), this.newExcludeName);
+    if (!check.ok) {
+      this.message = check.reason;
+      return;
+    }
+    this.customExcludeNames.push(this.newExcludeName.trim());
+    this.newExcludeName = '';
+    this.message = '';
+    this.refreshBlocked();
+    this.rebuild();
+    this.refreshDirty();
+  }
+
+  removeCustomName(name: string): void {
+    this.customExcludeNames = this.customExcludeNames.filter((item: string) => item !== name);
+    this.refreshBlocked();
+    this.rebuild();
+    this.refreshDirty();
+  }
+
+  /** 当前真正传给引擎的名字集合，用于在界面上显示"生效 N 项"。 */
+  effectiveNames(): string[] {
+    return ExcludePolicy.effectiveNames(this.disabledDefaults, this.customExcludeNames);
+  }
+
+  // —— 内部 ——
+
+  private includedLeafNames(): string[] {
+    return this.model.getIncludes().map((path: string) => leafName(path));
+  }
+
+  /** 单目录超过一页时提示，避免用户以为目录是空的。 */
+  private async loadChildren(node: TreeNode): Promise<void> {
+    node.loading = true;
+    const names: string[] = this.effectiveNames();
+    const dirs: DirNode[] = DirectoryTreeRepository.listDirs(node.path, names);
+    node.children = dirs.map((dir: DirNode): TreeNode =>
+      new TreeNode(`${node.path}/${dir.name}`, dir.name, node.depth + 1, dir.blocked));
+    node.loaded = true;
+    node.loading = false;
+    if (dirs.length >= DirectoryTreeRepository.PAGE_LIMIT) {
+      this.message = `目录较多，每层仅显示前 ${DirectoryTreeRepository.PAGE_LIMIT} 项。`;
+    }
+  }
+
+  /**
+   * 名单变化只影响"是否置灰"，不影响目录是否存在。
+   * 因此就地重算已加载节点的 blocked，保留展开状态与勾选状态，不整棵树重建。
+   */
+  private refreshBlocked(): void {
+    if (this.root === null) {
+      return;
+    }
+    const names: string[] = this.effectiveNames();
+    this.applyBlocked(this.root, names);
+    this.effectiveCount = names.length;
+  }
+
+  private applyBlocked(node: TreeNode, names: string[]): void {
+    if (!node.loaded) {
+      return;
+    }
+    const dirs: DirNode[] = DirectoryTreeRepository.listDirs(node.path, names);
+    const flags: Map<string, boolean> = new Map<string, boolean>();
+    for (const dir of dirs) {
+      flags.set(dir.name, dir.blocked);
+    }
+    for (const child of node.children) {
+      const blocked: boolean | undefined = flags.get(child.name);
+      if (blocked !== undefined) {
+        child.blocked = blocked;
+      }
+      this.applyBlocked(child, names);
+    }
+  }
+
+  private rebuild(): void {
+    const flat: TreeNode[] = [];
+    if (this.root !== null) {
+      this.collect(this.root, flat);
+    }
+    this.visible = flat;
+    this.includes = this.model.getIncludes();
+    this.excludes = this.model.getExcludes();
+    this.checkedCount = this.includes.length;
+    this.effectiveCount = this.effectiveNames().length;
+  }
+
+  /**
+   * 已选范围的文字摘要。
+   *
+   * 只报「归一化后的根数」会让人困惑：勾了「个人」再取消其中三个子目录，根数永远是 1，
+   * 看起来像点击失灵。所以有挖洞时必须把排除数一起说出来。
+   */
+  summary(): string {
+    if (this.excludes.length === 0) {
+      return `共 ${this.includes.length} 个目录被纳入索引`;
+    }
+    return `共 ${this.includes.length} 个目录，其中排除 ${this.excludes.length} 个子目录`;
+  }
+
+  /** 标题栏计数：有挖洞时同时报排除数，避免「怎么点都是 1」的错觉。 */
+  countLabel(): string {
+    if (this.excludes.length === 0) {
+      return `已选 ${this.includes.length} 个目录`;
+    }
+    return `已选 ${this.includes.length} 个目录 · 排除 ${this.excludes.length}`;
+  }
+
+  /** 当前配置快照；saved 恒为 true，字段只用于与基线比较。 */
+  private snapshotOf(): SelectionSnapshot {
+    return {
+      includes: this.model.getIncludes(),
+      excludes: this.model.getExcludes(),
+      customExcludeNames: this.customExcludeNames.slice(),
+      disabledDefaults: this.disabledDefaults.slice(),
+      saved: true,
+    };
+  }
+
+  private hasChanges(): boolean {
+    const base: SelectionSnapshot | null = this.baseline;
+    if (base === null) {
+      return false;
+    }
+    return !sameSelection({
+      includes: this.model.getIncludes(),
+      excludes: this.model.getExcludes(),
+      customExcludeNames: this.customExcludeNames,
+      disabledDefaults: this.disabledDefaults,
+    }, base);
+  }
+
+  /**
+   * 重算 dirty。
+   *
+   * 必须是「当前集合 vs 基线」的比对，不能一操作就置 true：
+   * 用户勾了又取消、把开关关了又开回来，集合已回到原样，此时两个按钮
+   * 若还认为有修改，就会弹「放弃未保存的修改」，实际上什么都没改。
+   */
+  private refreshDirty(): void {
+    this.dirty = this.hasChanges();
+  }
+
+  private collect(node: TreeNode, out: TreeNode[]): void {
+    out.push(node);
+    if (!node.expanded) {
+      return;
+    }
+    for (const child of node.children) {
+      this.collect(child, out);
+    }
+  }
+
+  /**
+   * 提交本次修改。页面「保存并返回」调用，成功才允许离开。
+   * 失败时保留页面与 dirty 状态，让用户能重试，而不是带着"以为保存了"的错觉返回。
+   */
+  async save(): Promise<boolean> {
+    if (this.selectionStore === null) {
+      return false;
+    }
+    const snapshot: SelectionSnapshot = this.snapshotOf();
+    const ok: boolean = await this.selectionStore.save(snapshot);
+    if (ok) {
+      // 基线跟着前移：保存后继续编辑，dirty 依然只反映「相对已保存状态」的差异。
+      this.baseline = snapshot;
+      this.dirty = false;
+      this.message = '';
+    } else {
+      this.message = '保存失败，请重试。';
+    }
+    return ok;
+  }
+}
