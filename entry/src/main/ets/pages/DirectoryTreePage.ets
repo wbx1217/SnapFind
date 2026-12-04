@@ -1,7 +1,8 @@
 import { common } from '@kit.AbilityKit';
 import { promptAction } from '@kit.ArkUI';
 import {
-  BlurStrategy, DividerShowType, HdsListItemCard, HdsNavDestination, SuffixSwitch, hdsMaterial,
+  BlurStrategy, DividerShowType, HdsListItemCard, HdsNavDestination, SuffixCustomBuilder, SuffixSwitch,
+  hdsMaterial,
 } from '@kit.UIDesignKit';
 import { DefaultExclude, EXCLUDE_GROUPS, ExcludeGroup } from '../common/constants/DefaultExcludes';
 import { AppColor, AppRadius, AppSize, AppSpace, AppText } from '../common/theme/AppTheme';
@@ -57,19 +58,29 @@ export struct DirectoryTreePage {
           .layoutWeight(3)
           .height('100%')
 
-          Scroll() {
-            Column() {
+          // 右侧用 List 而不是 Scroll + Column：
+          // 每张卡片就是一个 ListItem，滚动、惯性、滚动条、屏外回收都交给 List；
+          // 只有当可交互行需要 HdsListItem（行级悬停/按压/横滑/选中语义）时，
+          // List 才能直接承载它——这也是后续继续迁 HDS 行的前提。
+          List() {
+            ListItem() {
               this.selectionSection()
-              this.excludeSection()
             }
-            .width('100%')
-            .alignItems(HorizontalAlign.Start)
+
+            ListItem() {
+              // ListItem 只收一个子组件；@Builder 在这里是「内容片段」，
+              // 由这层 Column 收拢成一棵子树。
+              Column() {
+                this.excludeSection()
+              }
+              .width('100%')
+              .alignItems(HorizontalAlign.Start)
+            }
           }
           .layoutWeight(2)
           .height('100%')
           .padding({ left: AppSpace.lg, right: AppSpace.xl, top: AppSpace.sm, bottom: AppSpace.sm })
           .border({ width: { left: 0.5 }, color: AppColor.divider })
-          .align(Alignment.TopStart)
           .scrollBar(BarState.Auto)
         }
         .layoutWeight(1)
@@ -341,74 +352,79 @@ export struct DirectoryTreePage {
 
   @Builder
   selectionSection() {
-    // 计数直接写在 Text 里，不走 @Builder 参数：参数是值传递，
-    // V2 下不会随 @Trace 变化重新求值，计数会一直停在初始的 0。
-    Row() {
-      Text('已选范围')
-        .fontSize(AppText.caption)
-        .fontWeight(FontWeight.Medium)
-        .fontColor(AppColor.textSecondary)
-      Blank()
-      Text(`${this.vm.includes.length} 个目录`)
-        .fontSize(AppText.caption)
-        .fontColor(AppColor.textTertiary)
-    }
-    .width('100%')
-    .height(32)
-    .padding({ left: AppSpace.xs, right: AppSpace.xs })
-
+    // ListItem 只收一个子组件：分组标题与卡片必须在同一个根里。
     Column() {
-      ForEach(this.vm.includes, (path: string) => {
-        Row({ space: AppSpace.sm }) {
-          SymbolGlyph($r('sys.symbol.folder'))
-            .fontSize(14)
-            .fontColor([AppColor.iconSecondary])
-          Text(this.shortPath(path))
-            .fontSize(AppText.body)
-            .fontColor(AppColor.textPrimary)
-            .maxLines(1)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
-            .layoutWeight(1)
-        }
-        .width('100%')
-        .height(36)
-      }, (path: string) => path)
+      // 计数直接写在 Text 里，不走 @Builder 参数：参数是值传递，
+      // V2 下不会随 @Trace 变化重新求值，计数会一直停在初始的 0。
+      Row() {
+        Text('已选范围')
+          .fontSize(AppText.caption)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(AppColor.textSecondary)
+        Blank()
+        Text(`${this.vm.includes.length} 个目录`)
+          .fontSize(AppText.caption)
+          .fontColor(AppColor.textTertiary)
+      }
+      .width('100%')
+      .height(32)
+      .padding({ left: AppSpace.xs, right: AppSpace.xs })
 
-      if (this.vm.excludes.length > 0) {
-        Divider()
-          .color(AppColor.divider)
-          .margin({ top: AppSpace.xs, bottom: AppSpace.xs })
-
-        Row({ space: AppSpace.sm }) {
-          SymbolGlyph($r('sys.symbol.minus'))
-            .fontSize(12)
-            .fontColor([AppColor.alert])
-          Text(`其中 ${this.vm.excludes.length} 个子目录被排除`)
-            .fontSize(AppText.caption)
-            .fontColor(AppColor.textSecondary)
-        }
-        .width('100%')
-        .height(28)
-
-        ForEach(this.vm.excludes, (path: string) => {
+      Column() {
+        ForEach(this.vm.includes, (path: string) => {
           Row({ space: AppSpace.sm }) {
-            Row().width(12)
+            SymbolGlyph($r('sys.symbol.folder'))
+              .fontSize(14)
+              .fontColor([AppColor.iconSecondary])
             Text(this.shortPath(path))
-              .fontSize(AppText.caption)
-              .fontColor(AppColor.textSecondary)
+              .fontSize(AppText.body)
+              .fontColor(AppColor.textPrimary)
               .maxLines(1)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
               .layoutWeight(1)
           }
           .width('100%')
+          .height(36)
+        }, (path: string) => path)
+
+        if (this.vm.excludes.length > 0) {
+          Divider()
+            .color(AppColor.divider)
+            .margin({ top: AppSpace.xs, bottom: AppSpace.xs })
+
+          Row({ space: AppSpace.sm }) {
+            SymbolGlyph($r('sys.symbol.minus'))
+              .fontSize(12)
+              .fontColor([AppColor.alert])
+            Text(`其中 ${this.vm.excludes.length} 个子目录被排除`)
+              .fontSize(AppText.caption)
+              .fontColor(AppColor.textSecondary)
+          }
+          .width('100%')
           .height(28)
-        }, (path: string) => `excluded|${path}`)
+
+          ForEach(this.vm.excludes, (path: string) => {
+            Row({ space: AppSpace.sm }) {
+              Row().width(12)
+              Text(this.shortPath(path))
+                .fontSize(AppText.caption)
+                .fontColor(AppColor.textSecondary)
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+                .layoutWeight(1)
+            }
+            .width('100%')
+            .height(28)
+          }, (path: string) => `excluded|${path}`)
+        }
       }
+      .width('100%')
+      .padding({ left: AppSpace.md, right: AppSpace.md, top: AppSpace.xs, bottom: AppSpace.xs })
+      .backgroundColor(AppColor.surface)
+      .borderRadius(AppRadius.card)
     }
     .width('100%')
-    .padding({ left: AppSpace.md, right: AppSpace.md, top: AppSpace.xs, bottom: AppSpace.xs })
-    .backgroundColor(AppColor.surface)
-    .borderRadius(AppRadius.card)
+    .alignItems(HorizontalAlign.Start)
   }
 
   // —— 右侧：排除名单 ——
@@ -505,25 +521,27 @@ export struct DirectoryTreePage {
   @Builder
   excludeGroup(group: ExcludeGroup) {
     Column() {
-      Row() {
-        Text(group.label)
-          .fontSize(AppText.body)
-          .fontColor(AppColor.textPrimary)
-        Text(`${this.vm.groupEnabledCount(group.id)}/${this.vm.itemsInGroup(group.id).length}`)
-          .fontSize(AppText.caption)
-          .fontColor(AppColor.textTertiary)
-          .margin({ left: AppSpace.sm })
-        Blank()
-        SymbolGlyph($r(this.vm.isGroupExpanded(group.id) ? 'sys.symbol.chevron_down' : 'sys.symbol.chevron_right'))
-          .fontSize(14)
-          .fontColor([AppColor.iconSecondary])
-      }
-      .width('100%')
-      .height(44)
-      .hoverEffect(HoverEffect.Highlight)
-      .onClick(() => {
-        this.vm.toggleGroup(group.id);
+      // 分组标题行也不再是裸 Row：交给 HdsListItemCard，
+      // 行高、悬停/按压态、无障碍播报与下面的开关行同一套规格。
+      //
+      // C 区用自定义构建器，是为了保住「生效计数 + 会转的箭头」：
+      // 现成的 SuffixTextAndArrow 箭头是静态的，展开后不会转，等于丢了状态反馈。
+      HdsListItemCard({
+        textItem: {
+          primaryText: { text: group.label },
+        },
+        suffixItem: new SuffixCustomBuilder((): void => {
+          this.groupSuffix(group)
+        }),
+        cardBackgroundColor: Color.Transparent,
+        cardBorderRadius: 0,
+        cardHeight: 44,
+        cardId: `exclude_group_${group.id}`,
+        onClick: (): void => {
+          this.vm.toggleGroup(group.id);
+        },
       })
+        .width('100%')
 
       if (this.vm.isGroupExpanded(group.id)) {
         Text(group.hint)
@@ -561,6 +579,21 @@ export struct DirectoryTreePage {
     .backgroundColor(AppColor.surface)
     .borderRadius(AppRadius.card)
     .margin({ bottom: AppSpace.sm })
+  }
+
+  /** 分组标题行 C 区：生效计数 + 展开箭头（展开时朝下）。 */
+  @Builder
+  groupSuffix(group: ExcludeGroup) {
+    Row({ space: AppSpace.sm }) {
+      Text(`${this.vm.groupEnabledCount(group.id)}/${this.vm.itemsInGroup(group.id).length}`)
+        .fontSize(AppText.caption)
+        .fontColor(AppColor.textTertiary)
+      SymbolGlyph(this.vm.isGroupExpanded(group.id)
+        ? $r('sys.symbol.chevron_down')
+        : $r('sys.symbol.chevron_right'))
+        .fontSize(14)
+        .fontColor([AppColor.iconSecondary])
+    }
   }
 
   private shortPath(path: string): string {
