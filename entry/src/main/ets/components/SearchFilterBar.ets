@@ -1,5 +1,6 @@
 import { SEARCH_FILTERS } from '../common/constants/SearchFilters';
 import { FilterChip } from '../common/model/SearchModels';
+import { AppColor, AppSpace, AppText } from '../common/theme/AppTheme';
 import { SearchViewModel } from '../viewmodel/SearchViewModel';
 
 @ComponentV2
@@ -8,20 +9,22 @@ export struct SearchFilterBar {
 
   build() {
     Scroll() {
-      Row({ space: 8 }) {
+      Row({ space: AppSpace.sm }) {
         ForEach(SEARCH_FILTERS, (chip: FilterChip) => {
           Text(chip.label)
-            .fontSize(13)
-            .fontColor(this.vm.activeMask === chip.mask ? '#FFFFFF' : '#3B4A5A')
-            .backgroundColor(this.vm.activeMask === chip.mask ? '#0A59F7' : '#F1F3F5')
-            .padding({ left: 12, right: 12, top: 6, bottom: 6 })
+            .fontSize(AppText.caption)
+            .fontColor(this.vm.activeMask === chip.mask ? AppColor.textEmphasize : AppColor.textSecondary)
+            .backgroundColor(this.vm.activeMask === chip.mask ? AppColor.select : AppColor.fill)
+            .fontWeight(this.vm.activeMask === chip.mask ? FontWeight.Medium : FontWeight.Normal)
+            .padding({ left: AppSpace.md, right: AppSpace.md, top: 6, bottom: 6 })
             .borderRadius(14)
+            .hoverEffect(HoverEffect.Highlight)
             .onClick(() => {
               this.vm.onFilterChanged(chip.mask);
             })
         }, (chip: FilterChip) => chip.label)
       }
-      .padding({ left: 20, right: 20, bottom: 10 })
+      .padding({ left: AppSpace.xl, right: AppSpace.xl, bottom: AppSpace.md })
     }
     .scrollable(ScrollDirection.Horizontal)
     .scrollBar(BarState.Off)

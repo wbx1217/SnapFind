@@ -1,7 +1,8 @@
 import { common } from '@kit.AbilityKit';
 import { promptAction } from '@kit.ArkUI';
-import { HdsNavDestination } from '@kit.UIDesignKit';
+import { DividerShowType, HdsNavDestination } from '@kit.UIDesignKit';
 import { DefaultExclude, EXCLUDE_GROUPS, ExcludeGroup } from '../common/constants/DefaultExcludes';
+import { AppColor, AppSpace, AppText } from '../common/theme/AppTheme';
 import { TreeNode } from '../data/model/TreeNode';
 import {
   DirectoryTreeViewModel, STATE_CHECKED, STATE_PARTIAL,
@@ -12,6 +13,9 @@ import {
  *
  * 作为 HdsNavigation 的子页面，根节点必须是 HdsNavDestination（起始版本 5.1.0(18)）；
  * 单独用只是普通容器，不具备路由能力。
+ *
+ * 标题栏同样交给系统：返回图标、标题、副标题（范围 + 未保存标记）由 titleBar 绘制，
+ * 页面不再自绘 header——自绘的 header 拿不到系统的返回语义与主题色。
  */
 @ComponentV2
 export struct DirectoryTreePage {
@@ -28,12 +32,13 @@ export struct DirectoryTreePage {
   build() {
     HdsNavDestination() {
       Column() {
-        this.header()
-
         Row() {
           Column() {
             if (!this.vm.ready) {
-              Text('加载中…').fontSize(13).fontColor('#8A9099').padding(20)
+              Text('加载中…')
+                .fontSize(AppText.caption)
+                .fontColor(AppColor.textTertiary)
+                .padding(AppSpace.xl)
             } else {
               List() {
                 ForEach(this.vm.visible, (node: TreeNode) => {
@@ -45,7 +50,8 @@ export struct DirectoryTreePage {
               }
               .width('100%')
               .layoutWeight(1)
-              .divider({ strokeWidth: 1, color: '#F1F3F5' })
+              .padding({ left: AppSpace.sm })
+              .divider({ strokeWidth: 0.5, color: AppColor.divider })
             }
           }
           .layoutWeight(3)
@@ -61,39 +67,80 @@ export struct DirectoryTreePage {
           }
           .layoutWeight(2)
           .height('100%')
-          .padding({ left: 16, right: 20, top: 4, bottom: 8 })
-          .border({ width: { left: 1 }, color: '#F1F3F5' })
+          .padding({ left: AppSpace.lg, right: AppSpace.xl, top: AppSpace.xs, bottom: AppSpace.sm })
+          .border({ width: { left: 0.5 }, color: AppColor.divider })
           .align(Alignment.TopStart)
           .scrollBar(BarState.Auto)
         }
         .layoutWeight(1)
         .width('100%')
+        .padding({ top: AppSpace.sm })
 
         if (this.vm.message.length > 0) {
           Text(this.vm.message)
-            .fontSize(12)
-            .fontColor('#8A9099')
+            .fontSize(AppText.caption)
+            .fontColor(AppColor.textSecondary)
             .width('100%')
-            .padding({ left: 20, right: 20, top: 6, bottom: 6 })
+            .padding({ left: AppSpace.xl, right: AppSpace.xl, top: 6, bottom: 6 })
         }
 
-        Button('保存并返回')
-          .width('calc(100% - 40vp)')
-          .margin({ top: 8, bottom: 14 })
-          .backgroundColor(this.vm.dirty ? '#0A59F7' : '#F1F3F5')
-          .fontColor(this.vm.dirty ? '#FFFFFF' : '#6B7785')
-          .onClick(() => {
-            this.onSaveAndBack();
-          })
+        // 桌面端动作区右对齐；「返回」与「保存并返回」语义不同，必须都留着。
+        Row({ space: AppSpace.sm }) {
+          Blank()
+          Button('返回')
+            .height(36)
+            .padding({ left: AppSpace.lg, right: AppSpace.lg })
+            .fontSize(AppText.body)
+            .backgroundColor(AppColor.fill)
+            .fontColor(AppColor.textPrimary)
+            .onClick(() => {
+              this.onBack();
+            })
+          Button('保存并返回')
+            .height(36)
+            .padding({ left: AppSpace.xl, right: AppSpace.xl })
+            .fontSize(AppText.body)
+            .backgroundColor(this.vm.dirty ? AppColor.brand : AppColor.fill)
+            .fontColor(this.vm.dirty ? AppColor.textOnBrand : AppColor.textTertiary)
+            .onClick(() => {
+              this.onSaveAndBack();
+            })
+        }
+        .width('100%')
+        .padding({ left: AppSpace.xl, right: AppSpace.xl, top: AppSpace.sm, bottom: AppSpace.md })
       }
       .width('100%')
       .height('100%')
-      .backgroundColor('#FFFFFF')
+      .backgroundColor(AppColor.page)
     }
-    // 标题栏自绘，故隐藏 HdsNavDestination 自带标题栏。
-    .hideTitleBar(true)
+    .titleBar({
+      content: {
+        // 未保存标记进副标题，颜色交给系统，不再自绘一个橙色小字。
+        title: { mainTitle: '选择索引目录', subTitle: this.subtitle() },
+        backIcon: {
+          icon: $r('sys.symbol.chevron_left'),
+          label: '返回',
+          action: (): void => {
+            this.onBack();
+          },
+        },
+        divider: { showType: DividerShowType.ON },
+      },
+      // 同首页：标题栏占位声明为组件级安全区，否则左树/右栏会被标题栏盖住顶部。
+      enableComponentSafeArea: true,
+      style: {
+        originalStyle: { backgroundStyle: { backgroundColor: AppColor.page } },
+        scrollEffectOpts: { enableScrollEffect: false },
+      },
+    })
     // 返回手势/返回键：有未保存改动时先确认，否则交回系统出栈。
     .onBackPressed((): boolean => this.handleBack())
+  }
+
+  /** 副标题：范围摘要 + 是否未保存。 */
+  private subtitle(): string {
+    const base: string = this.vm.countLabel();
+    return this.vm.dirty ? `${base} · 未保存` : base;
   }
 
   private handleBack(): boolean {
@@ -115,8 +162,8 @@ export struct DirectoryTreePage {
       title: '放弃未保存的修改？',
       message: '本次在目录范围和排除名单上的改动不会生效，原有索引保持不变。',
       buttons: [
-        { text: '继续编辑', color: '#6B7785' },
-        { text: '放弃修改', color: '#D00000' },
+        { text: '继续编辑', color: AppColor.textSecondary },
+        { text: '放弃修改', color: AppColor.alert },
       ],
     }).then((result: promptAction.ShowDialogSuccessResponse) => {
       if (result.index === 1) {
@@ -141,35 +188,6 @@ export struct DirectoryTreePage {
     }
   }
 
-  @Builder
-  header() {
-    Row() {
-      Button('返回')
-        .fontSize(13)
-        .backgroundColor('#F1F3F5')
-        .fontColor('#1F2933')
-        .onClick(() => {
-          this.onBack();
-        })
-      Text('选择索引目录')
-        .fontSize(18)
-        .fontWeight(FontWeight.Bold)
-        .margin({ left: 12 })
-      Blank()
-      if (this.vm.dirty) {
-        Text('未保存')
-          .fontSize(11)
-          .fontColor('#D97706')
-          .margin({ right: 10 })
-      }
-      Text(this.vm.countLabel())
-        .fontSize(13)
-        .fontColor('#6B7785')
-    }
-    .width('100%')
-    .padding({ left: 20, right: 20, top: 14, bottom: 10 })
-  }
-
   // —— 左树 ——
 
   @Builder
@@ -177,11 +195,11 @@ export struct DirectoryTreePage {
     Row() {
       Row().width(node.depth * 16)
 
-      Text(node.loaded && node.children.length === 0 ? ' ' : (node.expanded ? '▾' : '▸'))
+      // 展开箭头改用系统符号，字号与对齐由 SymbolGlyph 自己保证，不再靠 ▾/▸ 文本。
+      SymbolGlyph($r(node.expanded ? 'sys.symbol.chevron_down' : 'sys.symbol.chevron_right'))
         .fontSize(12)
-        .fontColor('#6B7785')
+        .fontColor([node.loaded && node.children.length === 0 ? AppColor.textTertiary : AppColor.iconSecondary])
         .width(18)
-        .textAlign(TextAlign.Center)
         .onClick(() => {
           this.vm.onExpand(node);
         })
@@ -193,24 +211,25 @@ export struct DirectoryTreePage {
       }
 
       Text(node.name)
-        .fontSize(14)
+        .fontSize(AppText.body)
         .fontWeight(node.depth === 0 ? FontWeight.Medium : FontWeight.Normal)
-        .fontColor(node.blocked ? '#B8BEC7' : '#1F2933')
+        .fontColor(node.blocked ? AppColor.textTertiary : AppColor.textPrimary)
         .layoutWeight(1)
         .maxLines(1)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
-        .margin({ left: 8 })
+        .margin({ left: AppSpace.sm })
 
       if (node.blocked) {
         Text('已排除')
-          .fontSize(11)
-          .fontColor('#B8BEC7')
+          .fontSize(AppText.caption)
+          .fontColor(AppColor.textTertiary)
       }
     }
     .width('100%')
-    .height(36)
-    .padding({ right: 12 })
+    .height(40)
+    .padding({ right: AppSpace.md })
     .alignItems(VerticalAlign.Center)
+    .hoverEffect(HoverEffect.Highlight)
     .onClick(() => {
       this.onRowClick(node);
     })
@@ -235,8 +254,8 @@ export struct DirectoryTreePage {
       title: '该目录当前被排除',
       message: `「${node.name}」因${source}被跳过，不会进入索引。关闭该排除后，它会随已选范围一起被索引。`,
       buttons: [
-        { text: '保持排除', color: '#6B7785' },
-        { text: '关闭排除并纳入', color: '#0A59F7' },
+        { text: '保持排除', color: AppColor.textSecondary },
+        { text: '关闭排除并纳入', color: AppColor.textEmphasize },
       ],
     }).then((result: promptAction.ShowDialogSuccessResponse) => {
       if (result.index === 1) {
@@ -251,21 +270,23 @@ export struct DirectoryTreePage {
   checkBox(node: TreeNode) {
     Stack() {
       if (this.vm.stateOf(node) === STATE_CHECKED) {
-        Text('✓')
+        SymbolGlyph($r('sys.symbol.checkmark'))
           .fontSize(12)
-          .fontColor('#FFFFFF')
+          .fontColor([AppColor.textOnBrand])
       } else if (this.vm.stateOf(node) === STATE_PARTIAL) {
-        Text('−')
+        SymbolGlyph($r('sys.symbol.minus'))
           .fontSize(12)
-          .fontColor('#0A59F7')
+          .fontColor([AppColor.iconEmphasize])
       }
     }
     .width(18)
     .height(18)
     .borderRadius(4)
     .borderWidth(1)
-    .borderColor(node.blocked ? '#DCE0E5' : '#0A59F7')
-    .backgroundColor(this.vm.stateOf(node) === STATE_CHECKED ? (node.blocked ? '#DCE0E5' : '#0A59F7') : '#FFFFFF')
+    .borderColor(node.blocked ? AppColor.divider : AppColor.brand)
+    .backgroundColor(this.vm.stateOf(node) === STATE_CHECKED
+      ? (node.blocked ? AppColor.fillStrong : AppColor.brand)
+      : Color.Transparent)
   }
 
   // —— 右侧：已选范围 ——
@@ -273,21 +294,22 @@ export struct DirectoryTreePage {
   @Builder
   selectionSection() {
     Text('已选范围')
-      .fontSize(14)
+      .fontSize(AppText.section)
       .fontWeight(FontWeight.Medium)
+      .fontColor(AppColor.textPrimary)
       .width('100%')
-      .margin({ top: 4, bottom: 4 })
+      .margin({ top: AppSpace.xs, bottom: AppSpace.xs })
 
     Text(this.vm.summary())
-      .fontSize(12)
-      .fontColor('#8A9099')
+      .fontSize(AppText.caption)
+      .fontColor(AppColor.textSecondary)
       .width('100%')
       .margin({ bottom: 6 })
 
     ForEach(this.vm.includes, (path: string) => {
       Text(this.shortPath(path))
-        .fontSize(12)
-        .fontColor('#1F2933')
+        .fontSize(AppText.caption)
+        .fontColor(AppColor.textPrimary)
         .maxLines(1)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
         .width('100%')
@@ -296,23 +318,24 @@ export struct DirectoryTreePage {
 
     if (this.vm.excludes.length > 0) {
       Text('以下子目录已从范围中排除')
-        .fontSize(11)
-        .fontColor('#8A9099')
+        .fontSize(AppText.caption)
+        .fontColor(AppColor.textTertiary)
         .width('100%')
-        .margin({ top: 8, bottom: 2 })
+        .margin({ top: AppSpace.sm, bottom: 2 })
 
       ForEach(this.vm.excludes, (path: string) => {
         Row() {
-          Text('−')
+          SymbolGlyph($r('sys.symbol.minus'))
             .fontSize(12)
-            .fontColor('#D00000')
+            .fontColor([AppColor.alert])
             .width(12)
           Text(this.shortPath(path))
-            .fontSize(12)
-            .fontColor('#6B7785')
+            .fontSize(AppText.caption)
+            .fontColor(AppColor.textSecondary)
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
             .layoutWeight(1)
+            .margin({ left: AppSpace.xs })
         }
         .width('100%')
         .padding({ top: 3, bottom: 3 })
@@ -326,22 +349,24 @@ export struct DirectoryTreePage {
   excludeSection() {
     Divider()
       .width('100%')
-      .margin({ top: 10, bottom: 10 })
+      .color(AppColor.divider)
+      .margin({ top: AppSpace.xl, bottom: AppSpace.md })
 
     Row() {
       Text('排除名单')
-        .fontSize(14)
+        .fontSize(AppText.section)
         .fontWeight(FontWeight.Medium)
+        .fontColor(AppColor.textPrimary)
       Blank()
       Text(`生效 ${this.vm.effectiveCount} 项`)
-        .fontSize(12)
-        .fontColor('#8A9099')
+        .fontSize(AppText.caption)
+        .fontColor(AppColor.textSecondary)
     }
     .width('100%')
 
     Text('关闭某项后，同名目录会重新参与索引与勾选。')
-      .fontSize(11)
-      .fontColor('#8A9099')
+      .fontSize(AppText.caption)
+      .fontColor(AppColor.textTertiary)
       .width('100%')
       .margin({ top: 2, bottom: 6 })
 
@@ -350,23 +375,30 @@ export struct DirectoryTreePage {
     }, (group: ExcludeGroup) => group.id)
 
     Text('自定义排除')
-      .fontSize(13)
+      .fontSize(AppText.body)
       .fontWeight(FontWeight.Medium)
+      .fontColor(AppColor.textPrimary)
       .width('100%')
-      .margin({ top: 12, bottom: 6 })
+      .margin({ top: AppSpace.md, bottom: 6 })
 
     Row() {
       TextInput({ text: this.vm.newExcludeName, placeholder: '目录名，精确匹配、忽略大小写' })
         .layoutWeight(1)
-        .height(32)
-        .fontSize(12)
+        .height(34)
+        .fontSize(AppText.caption)
+        .backgroundColor(AppColor.fill)
+        .borderRadius(17)
+        .placeholderColor(AppColor.textTertiary)
         .onChange((value: string) => {
           this.vm.newExcludeName = value;
         })
       Button('添加')
-        .fontSize(12)
-        .height(32)
-        .margin({ left: 8 })
+        .fontSize(AppText.caption)
+        .height(34)
+        .padding({ left: AppSpace.md, right: AppSpace.md })
+        .backgroundColor(AppColor.fill)
+        .fontColor(AppColor.textEmphasize)
+        .margin({ left: AppSpace.sm })
         .onClick(() => {
           this.vm.addCustomName();
         })
@@ -376,12 +408,12 @@ export struct DirectoryTreePage {
     ForEach(this.vm.customExcludeNames, (name: string) => {
       Row() {
         Text(name)
-          .fontSize(12)
-          .fontColor('#1F2933')
+          .fontSize(AppText.caption)
+          .fontColor(AppColor.textPrimary)
           .layoutWeight(1)
         Text('移除')
-          .fontSize(12)
-          .fontColor('#D00000')
+          .fontSize(AppText.caption)
+          .fontColor(AppColor.alert)
           .onClick(() => {
             this.vm.removeCustomName(name);
           })
@@ -395,30 +427,31 @@ export struct DirectoryTreePage {
   excludeGroup(group: ExcludeGroup) {
     Row() {
       Text(group.label)
-        .fontSize(13)
+        .fontSize(AppText.body)
         .fontWeight(FontWeight.Medium)
+        .fontColor(AppColor.textPrimary)
       Text(`生效 ${this.vm.groupEnabledCount(group.id)}/${this.vm.itemsInGroup(group.id).length}`)
-        .fontSize(11)
-        .fontColor('#8A9099')
-        .margin({ left: 8 })
+        .fontSize(AppText.caption)
+        .fontColor(AppColor.textSecondary)
+        .margin({ left: AppSpace.sm })
       Blank()
-      Text(this.vm.isGroupExpanded(group.id) ? '▾' : '▸')
-        .fontSize(11)
-        .fontColor('#6B7785')
+      SymbolGlyph($r(this.vm.isGroupExpanded(group.id) ? 'sys.symbol.chevron_down' : 'sys.symbol.chevron_right'))
+        .fontSize(12)
+        .fontColor([AppColor.iconSecondary])
         .width(16)
-        .textAlign(TextAlign.Center)
     }
     .width('100%')
-    .height(34)
+    .height(38)
     .margin({ top: 6 })
+    .hoverEffect(HoverEffect.Highlight)
     .onClick(() => {
       this.vm.toggleGroup(group.id);
     })
 
     if (this.vm.isGroupExpanded(group.id)) {
       Text(group.hint)
-        .fontSize(11)
-        .fontColor('#8A9099')
+        .fontSize(AppText.caption)
+        .fontColor(AppColor.textTertiary)
         .width('100%')
         .margin({ top: 2, bottom: 2 })
 
@@ -426,11 +459,11 @@ export struct DirectoryTreePage {
         Row() {
           Column() {
             Text(item.name)
-              .fontSize(12)
-              .fontColor(this.vm.isDefaultEnabled(item.name) ? '#1F2933' : '#8A9099')
+              .fontSize(AppText.caption)
+              .fontColor(this.vm.isDefaultEnabled(item.name) ? AppColor.textPrimary : AppColor.textTertiary)
             Text(item.note)
-              .fontSize(10)
-              .fontColor('#B8BEC7')
+              .fontSize(AppText.caption)
+              .fontColor(AppColor.textTertiary)
           }
           .alignItems(HorizontalAlign.Start)
           .layoutWeight(1)

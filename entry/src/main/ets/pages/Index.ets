@@ -1,9 +1,11 @@
 import { common } from '@kit.AbilityKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
-import { HdsNavigation } from '@kit.UIDesignKit';
+import { DividerShowType, HdsNavigation, HdsNavigationTitleMode } from '@kit.UIDesignKit';
+import { promptAction } from '@kit.ArkUI';
 import { LOG_DOMAIN, LOG_TAG } from '../common/constants/AppConfig';
 import { ROUTE_DIRECTORY_TREE } from '../common/constants/Routes';
+import { AppColor, AppSpace, AppText } from '../common/theme/AppTheme';
 import { EmptyNavParam } from '../common/model/NavParams';
 import { ResultList } from '../components/ResultList';
 import { SearchFilterBar } from '../components/SearchFilterBar';
@@ -12,8 +14,9 @@ import { SearchViewModel } from '../viewmodel/SearchViewModel';
 /**
  * 首页：HdsNavigation 作为整个应用的导航根容器（起始版本 5.1.0(18)）。
  *
- * 标题栏仍由页面自绘，所以 hideTitleBar(true)；换成系统标题栏时可直接删掉这一行，
- * 把「重新扫描」「目录」搬进 titleBar 的 menu。
+ * 标题栏交给系统：标题、副标题（索引状态）、右侧两个图标菜单（重新扫描 / 目录）
+ * 都由 HdsNavigation 的 titleBar 绘制，滚动时自动叠底色与分割线。
+ * 之前这里 hideTitleBar(true) + 自绘 Row，等于把 HDS 最值钱的那层关掉了。
  */
 @Entry
 @ComponentV2
@@ -21,6 +24,8 @@ struct Index {
   @Local vm: SearchViewModel = new SearchViewModel();
   /** 路由栈：根容器与子页面必须共享同一实例，子页面用 @Consumer 取。 */
   @Provider('pageInfos') pageStack: NavPathStack = new NavPathStack();
+  /** 结果列表滚动器：绑定给标题栏，滚动时才触发底色/分割线变化。 */
+  private listScroller: Scroller = new Scroller();
   /**
    * 目录页「保存并返回」后通知首页重新读配置。
    *
@@ -29,6 +34,7 @@ struct Index {
    */
   @Provider('onDirectorySaved') onDirectorySaved: () => void = (): void => {
     this.vm.refreshSelection();
+    this.showSavedToast();
   };
 
   aboutToAppear(): void {
@@ -37,6 +43,19 @@ struct Index {
 
   aboutToDisappear(): void {
     this.vm.destroy();
+  }
+
+  /**
+   * 保存成功的一次性反馈。
+   *
+   * 用系统 toast 而不是 HdsSnackBar：后者在 2in1 浮动窗口里会把浮层锚到窗口偏上的位置，
+   * 正好压住筛选胶囊。toast 由系统统一贴底，且不会拦点击。
+   */
+  private showSavedToast(): void {
+    this.getUIContext().getPromptAction().showToast({
+      message: '目录范围已保存',
+      duration: 2000,
+    });
   }
 
   /**
@@ -62,45 +81,15 @@ struct Index {
   build() {
     HdsNavigation(this.pageStack) {
       Column() {
-        Row() {
-          Text('文件搜索')
-            .fontSize(20)
-            .fontWeight(FontWeight.Bold)
-          Blank()
-          Text(this.vm.authorized
-            ? (this.vm.scanning ? `索引中 ${this.vm.indexedCount}` : `已索引 ${this.vm.indexedCount}`)
-            : '未授权目录')
-            .fontSize(13)
-            .fontColor('#6B7785')
-          Button('重新扫描')
-            .fontSize(12)
-            .height(28)
-            .padding({ left: 10, right: 10 })
-            .backgroundColor('#F1F3F5')
-            .fontColor('#1F2933')
-            .margin({ left: 12 })
-            .onClick(() => {
-              this.vm.rescan();
-            })
-          Button('目录')
-            .id('openDirectoryButton')
-            .fontSize(12)
-            .height(28)
-            .padding({ left: 10, right: 10 })
-            .margin({ left: 8 })
-            .onClick(() => {
-              this.openDirectory();
-            })
-        }
-        .width('100%')
-        .padding({ left: 20, right: 20, top: 16, bottom: 12 })
-
-        Search({
-          value: this.vm.query,
-          placeholder: '搜索文件名，空格分隔多个关键词'
-        })
+        Search({ value: this.vm.query, placeholder: '搜索文件名，空格分隔关键词' })
           .width('calc(100% - 40vp)')
-          .margin({ bottom: 10 })
+          .height(40)
+          .borderRadius(20)
+          .backgroundColor(AppColor.fill)
+          .placeholderColor(AppColor.textTertiary)
+          .placeholderFont({ size: AppText.body })
+          .textFont({ size: AppText.body })
+          .margin({ top: AppSpace.sm, bottom: AppSpace.md })
           .onChange((value: string) => {
             this.vm.onQueryChanged(value);
           })
@@ -108,20 +97,64 @@ struct Index {
         SearchFilterBar({ vm: this.vm })
 
         Text(`找到 ${this.vm.resultCount} 个结果`)
-          .fontSize(12)
-          .fontColor('#8A9099')
+          .fontSize(AppText.caption)
+          .fontColor(AppColor.textTertiary)
           .width('100%')
-          .padding({ left: 20, bottom: 6 })
+          .padding({ left: AppSpace.xl, bottom: AppSpace.sm })
 
-        ResultList({ vm: this.vm })
+        ResultList({ vm: this.vm, listScroller: this.listScroller })
       }
       .width('100%')
       .height('100%')
-      .backgroundColor('#FFFFFF')
+      .backgroundColor(AppColor.page)
     }
+    .titleBar({
+      content: {
+        title: {
+          mainTitle: '文件搜索',
+          subTitle: this.vm.statusLabel(),
+        },
+        menu: {
+          value: [
+            {
+              content: {
+                icon: $r('sys.symbol.arrow_clockwise'),
+                label: '重新扫描',
+                action: (): void => {
+                  this.vm.rescan();
+                },
+              },
+            },
+            {
+              content: {
+                icon: $r('sys.symbol.folder'),
+                label: '目录',
+                componentId: 'openDirectoryButton',
+                action: (): void => {
+                  this.openDirectory();
+                },
+              },
+            },
+          ],
+        },
+        // 静止的分割线：滚动时标题栏不再自己变色/浮出阴影，避免“一滚就变样”。
+        divider: { showType: DividerShowType.ON },
+      },
+      // 关键：标题栏被声明为组件级安全区，内容区才会从标题栏下方开始。
+      // 不设这一项时标题栏是浮在内容之上的，搜索框会被盖住。
+      enableComponentSafeArea: true,
+      style: {
+        originalStyle: { backgroundStyle: { backgroundColor: AppColor.page } },
+        scrollEffectOpts: { enableScrollEffect: false },
+      },
+    })
+    // 内容区滚动只认这个 Scroller，否则标题栏永远停在“未滚动”状态。
+    .bindToScrollable([this.listScroller])
+    .titleMode(HdsNavigationTitleMode.MINI)
+    // 首页是栈底，没有可返回的目标；不显式关闭时系统仍会画出返回箭头。
+    .hideBackButton(true)
     // 2in1 宽屏下默认 Auto 会走分栏，把首页压进 240vp 的 navBar，按钮会被裁掉。
     // 目录页自身已是左右分栏，再套一层分栏只会更挤，所以固定单栏栈。
     .mode(NavigationMode.Stack)
-    .hideTitleBar(true)
   }
 }

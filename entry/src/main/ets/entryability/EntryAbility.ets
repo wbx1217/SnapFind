@@ -20,6 +20,14 @@ export default class EntryAbility extends UIAbility {
       }
     });
 
+    // 2in1 的窗口标题栏会再画一遍应用名，与 HDS 标题栏重复成一个“文件搜索 文件搜索”。
+    // 应用身份由窗口图标 + 任务栏保证，标题栏里只留 HDS 那一行，清空 caption 文字。
+    try {
+      windowStage.getMainWindowSync().setWindowTitle('');
+    } catch (err) {
+      hilog.error(DOMAIN, TAG, 'setWindowTitle failed: %{public}s', JSON.stringify(err));
+    }
+
     try {
       this.context.getApplicationContext().setColorMode(ConfigurationConstant.ColorMode.COLOR_MODE_NOT_SET);
     } catch (err) {

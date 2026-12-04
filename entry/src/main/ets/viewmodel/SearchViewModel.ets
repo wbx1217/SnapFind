@@ -98,6 +98,23 @@ export class SearchViewModel {
     this.doSearch();
   }
 
+  /**
+   * 标题栏副标题：一处收敛「授权 / 扫描中 / 已索引 / 范围」四种状态。
+   *
+   * 放在 ViewModel 而不是页面里，是因为它由状态推导而非布局决定；
+   * 页面只负责把它塞进 titleBar，不再各自拼字符串。
+   */
+  statusLabel(): string {
+    if (!this.authorized) {
+      return '未选择索引目录';
+    }
+    const scope: string = `${this.selectedCount} 个目录`;
+    if (this.scanning) {
+      return `索引中 · 已处理 ${this.indexedCount} 个文件`;
+    }
+    return `已索引 ${this.indexedCount} 个文件 · ${scope}`;
+  }
+
   /** 拉起 Picker 授权目录；成功后按默认范围扫描。返回是否已获得授权。 */
   async authorizeRoot(): Promise<boolean> {
     if (this.rootManager === null) {
