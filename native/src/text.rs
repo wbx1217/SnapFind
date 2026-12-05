@@ -1,17 +1,35 @@
 /// 查询串分词：ASCII 小写化，保持字节长度不变，避免高亮偏移错位。
+///
+/// 重复的 token 只保留一份：`"pdf pdf"` 不该产出两段相同的高亮区间，
+/// 也会让 AND 判断多做一次无意义的 memmem 查找。token 数量通常个位数，
+/// 线性去重比建 HashSet 更省。
 pub fn tokenize(query: &str) -> Vec<String> {
-    query
-        .split_whitespace()
-        .map(|s| s.to_ascii_lowercase())
-        .filter(|s| !s.is_empty())
-        .collect()
+    let mut tokens: Vec<String> = Vec::new();
+    for word in query.split_whitespace() {
+        let token = word.to_ascii_lowercase();
+        if !token.is_empty() && !tokens.contains(&token) {
+            tokens.push(token);
+        }
+    }
+    tokens
 }
 
 /// 把 UTF-8 字节偏移换算成 UTF-16 码元索引（JS String.slice 的索引单位）。
-/// byte_offset 必须落在 UTF-8 字符边界上（memmem 的匹配结果满足此条件）。
+///
+/// memmem 的匹配结果必然落在字符边界上；这里仍不直接切片，而是累计字符的
+/// UTF-16 长度——万一将来有非边界输入，也只会得到「向下取整」的偏移，
+/// 不会 panic 穿过 NAPI 的 extern "C" 边界。
 pub fn byte_offset_to_utf16(s: &str, byte_offset: usize) -> usize {
     let boundary = byte_offset.min(s.len());
-    s[..boundary].encode_utf16().count()
+    let mut units: usize = 0;
+    for (offset, ch) in s.char_indices() {
+        // 只计入完整落在 boundary 之前的字符，等价于把偏移向下取整到字符边界。
+        if offset + ch.len_utf8() > boundary {
+            break;
+        }
+        units += ch.len_utf16();
+    }
+    units
 }
 
 #[cfg(test)]
@@ -34,7 +52,7 @@ mod tests {
         let s = byte_offset_to_utf16(&lower, pos);
         let e = byte_offset_to_utf16(&lower, pos + needle.len());
         assert_eq!((s, e), (4, 6));
-        assert_eq!(slice_utf16(&name, s, e), "年度");
+        assert_eq!(slice_utf16(name, s, e), "年度");
     }
 
     #[test]
@@ -50,6 +68,25 @@ mod tests {
         let e = byte_offset_to_utf16(name, pos + needle.len());
         assert_eq!((s, e), (2, 4));
         assert_eq!(slice_utf16(name, s, e), "文件");
+    }
+
+    #[test]
+    fn byte_offset_beyond_len_is_clamped() {
+        assert_eq!(byte_offset_to_utf16("abcd", 999), 4);
+    }
+
+    #[test]
+    fn non_boundary_offset_does_not_panic() {
+        // "年" 占 3 字节；byte_offset=1 落在字符中间，必须安全降级而不是 panic。
+        assert_eq!(byte_offset_to_utf16("年度", 1), 0);
+        assert_eq!(byte_offset_to_utf16("年度", 3), 1);
+    }
+
+    #[test]
+    fn tokenize_lowercases_and_dedupes() {
+        assert_eq!(tokenize("PDF Report"), vec!["pdf", "report"]);
+        assert_eq!(tokenize("pdf pdf  PDF"), vec!["pdf"]);
+        assert!(tokenize("   ").is_empty());
     }
 
     fn slice_utf16(s: &str, start: usize, end: usize) -> String {
