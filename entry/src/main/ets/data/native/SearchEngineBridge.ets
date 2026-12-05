@@ -1,26 +1,12 @@
-import engine, { DirNode, EngineStatus, ProgressEvent, SearchHit } from 'libfilesearch.so';
+import engine, { DirNode, EngineStatus, SearchHit } from 'libfilesearch.so';
 
 /** 只做原生调用的薄封装，不做业务判断。 */
 export class SearchEngineBridge {
-  private static initialized: boolean = false;
-  private static progressListener: ((event: ProgressEvent) => void) | null = null;
-
   static init(
     roots: string[],
     excludeNames: string[],
-    excludePaths: string[],
-    onProgress?: (event: ProgressEvent) => void
+    excludePaths: string[]
   ): void {
-    if (!SearchEngineBridge.initialized) {
-      // ThreadsafeFunction 在 JS 侧的调用签名是 (err, arg)，须剥掉 err 再转发。
-      engine.registerProgressCallback((err: Error | null, event: ProgressEvent): void => {
-        if (err === null && event != null && SearchEngineBridge.progressListener !== null) {
-          SearchEngineBridge.progressListener(event);
-        }
-      });
-      SearchEngineBridge.initialized = true;
-    }
-    SearchEngineBridge.progressListener = onProgress !== undefined ? onProgress : null;
     engine.initEngine(roots, excludeNames, excludePaths);
   }
 
@@ -36,11 +22,8 @@ export class SearchEngineBridge {
     return engine.search(query, typeMask, limit);
   }
 
+  /** 状态由 Rust 在一次读锁里取齐，四字段不会出现混合时刻。 */
   static status(): EngineStatus {
     return engine.getStatus();
-  }
-
-  static notifyProgress(): void {
-    engine.notifyProgress();
   }
 }

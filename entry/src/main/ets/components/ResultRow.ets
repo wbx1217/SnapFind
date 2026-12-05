@@ -25,7 +25,7 @@ const HOVER_FADE_OUT_MS: number = 0;
  * 只能退回系统的 hoverEffect（即上面的问题）。
  *
  * 入参是 ResultItem 而不是裸 SearchHit：它带着 @Trace，高亮区间变化时
- * 只重绘这一行，不需要换掉 LazyForEach 的键值（换键值等于整表重建）。
+ * 只重绘这一行，不需要换掉 Repeat 的 key（换 key 等于整表重建）。
  */
 @ComponentV2
 export struct ResultRow {
@@ -106,8 +106,8 @@ export struct ResultRow {
       // 缩进到 gutter 而不是「文字起点」：每行都有前置图标，
       // 线跳过图标会让一行看起来被切成两半（图标下面无线、文字下面有线）。
       //
-      // 「是不是最后一行」不在这里判断：LazyForEach 的行不会因为后面多了/少了行而重建，
-      // 用 index 判断会留下一条悬空的线。标志由数据源维护。
+      // 「是不是最后一行」不在这里判断：Repeat 里已有行的节点不会因为后面多了/少了行而重建，
+      // 用 index 判断会留下一条悬空的线。标志由 ViewModel 维护。
       if (this.item.showDivider) {
         Divider()
           .width('100%')

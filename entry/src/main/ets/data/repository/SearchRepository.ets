@@ -1,4 +1,4 @@
-import { EngineStatus, ProgressEvent, SearchHit } from 'libfilesearch.so';
+import { EngineStatus, SearchHit } from 'libfilesearch.so';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { LOG_DOMAIN, LOG_TAG } from '../../common/constants/AppConfig';
@@ -9,10 +9,9 @@ export class SearchRepository {
   static init(
     roots: string[],
     excludeNames: string[],
-    excludePaths: string[],
-    onProgress?: (event: ProgressEvent) => void
+    excludePaths: string[]
   ): void {
-    SearchEngineBridge.init(roots, excludeNames, excludePaths, onProgress);
+    SearchEngineBridge.init(roots, excludeNames, excludePaths);
   }
 
   static updateRoots(roots: string[], excludeNames: string[], excludePaths: string[]): void {

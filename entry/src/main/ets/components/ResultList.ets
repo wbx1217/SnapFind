@@ -92,8 +92,10 @@ export struct ResultList {
             }
           })
           .key((item: ResultItem): string => item.path)
-          // 懒加载模式：按可视区域 + 预加载区域建节点，500 条不会一次性全建。
+          // 懒加载模式：按可视区域 + 预加载区域建节点，200 条不会一次性全建。
           // 不传参时 totalCount 取数组长度、reusable 默认 true。
+          // 「只建可视行」由框架负责，不需要我们按 50 条切片：切片只会把一次
+          // 亚毫秒的跨语言传输拆成四次，反而更慢。
           .virtualScroll()
       }
       .width('100%')
@@ -101,6 +103,10 @@ export struct ResultList {
       .height('100%')
       // 头部让位：内容区从筛选条下方开始，滚动时不会跑到头部浮层上面。
       .contentStartOffset(this.topInset + LIST_TOP_GAP)
+      // 结果按 mtime 倒序，扫描期新文件会插到列表前部。没有这条属性，
+      // 用户滚到中段时会被新插入的行顶下去；有了它，显示区域之前的增删
+      // 保持视口不动（API 20）。
+      .maintainVisibleContentPosition(true)
     }
   }
 }

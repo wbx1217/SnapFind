@@ -1,7 +1,7 @@
 import { common } from '@kit.AbilityKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
-import { ProgressEvent, SearchHit } from 'libfilesearch.so';
+import { SearchHit } from 'libfilesearch.so';
 import { LOG_DOMAIN, LOG_TAG, MAX_RESULTS, PROGRESS_POLL_MS, RESCAN_MIN_INTERVAL_MS, SEARCH_DEBOUNCE_MS } from '../common/constants/AppConfig';
 import { KIND_ALL } from '../common/constants/SearchKinds';
 import { SearchRepository } from '../data/repository/SearchRepository';
@@ -43,8 +43,8 @@ export class SearchViewModel {
   /**
    * 当前结果集。整体替换即触发列表刷新，不再需要 IDataSource 与手动通知。
    *
-   * 探针阶段：每次搜索都构造新对象，先确认 Repeat 的渲染与布局；
-   * 对象复用（同 path 复用、只改 @Trace 区间）留到下一步，避免一次动两个变量。
+   * 按 path 复用同一个 ResultItem：ranges 是 @Trace 字段，复用对象只改字段时，
+   * Repeat 判定「item 没变」不重建节点，高亮仍由 V2 属性订阅刷新。
    */
   @Trace hits: ResultItem[] = [];
 
@@ -54,6 +54,8 @@ export class SearchViewModel {
   /** 上次真正提交给引擎的扫描参数，用于判断本次是否需要重扫。 */
   private appliedConfig: ScanConfig | null = null;
   private lastIndexedCount: number = -1;
+  /** 上次看到的索引版本号：只看 count 会漏掉「改名 / 只改 mtime」这类净零变化。 */
+  private lastRevision: number = -1;
   private progressTimer: number = -1;
   private searchTimer: number = -1;
   /** 本轮扫描的起始时刻；0 表示当前没有计时中的扫描。 */
@@ -61,13 +63,6 @@ export class SearchViewModel {
   private scanCostRecorded: boolean = false;
   /** 上次「重新扫描」的点击时刻，用于节流（0 = 从未点过）。 */
   private lastRescanAt: number = 0;
-
-  private readonly progressListener: (event: ProgressEvent) => void =
-    (event: ProgressEvent): void => {
-      if (!this.destroyed) {
-        this.observeProgress(event.scanning, event.count);
-      }
-    };
 
   async initialize(context: common.UIAbilityContext): Promise<void> {
     this.rootManager = new ScanRootManager(context);
@@ -184,12 +179,11 @@ export class SearchViewModel {
   }
 
   /**
-   * 用户主动「重新扫描」：不做配置比对，强制全量重建索引。
+   * 用户主动「重新扫描」：不做配置比对，强制重新遍历。
    *
-   * 这里必须自己兜住连点：Rust 侧启动扫描第一件事是清空索引，
-   * 两次点击叠在一起会让「已索引 N」先归零再重爬两遍，白等好几秒。
-   * 所以扫描中、或距上次点击不足一个最小间隔，直接忽略——
-   * 标题栏按钮此时已置灰，忽略不会让用户觉得失灵。
+   * 这里必须自己兜住连点：新扫描会递增 generation 让旧线程立刻退出，
+   * 连点等于把一次完整遍历拆成两段、白烧一次 I/O。所以扫描中、或距上次
+   * 点击不足一个最小间隔，直接忽略——标题栏按钮此时已置灰，忽略不会让用户觉得失灵。
    */
   rescan(): void {
     const now: number = Date.now();
@@ -205,8 +199,8 @@ export class SearchViewModel {
    * 唯一的扫描入口：冷启动、目录页返回、重新授权三条路径都收敛到这里。
    *
    * 配置与上次生效值相同就直接返回。用户只进目录页看一眼又退出来时，
-   * 重扫是纯浪费：Rust 侧 start_scan 第一件事是清空索引，
-   * 界面上的「已索引 664」会先掉到 0 再爬回来，白等几秒。
+   * 重扫是纯浪费：虽然增量扫描不再清空索引、列表不会闪，但整棵树仍要
+   * 重新遍历一遍，没必要为「什么都没改」付这个 I/O。
    */
   private applyScanConfig(force: boolean): void {
     if (this.rootManager === null) {
@@ -225,7 +219,7 @@ export class SearchViewModel {
       if (this.engineStarted) {
         SearchRepository.updateRoots(next.roots, next.excludeNames, next.excludePaths);
       } else {
-        SearchRepository.init(next.roots, next.excludeNames, next.excludePaths, this.progressListener);
+        SearchRepository.init(next.roots, next.excludeNames, next.excludePaths);
         this.engineStarted = true;
         this.startProgressPolling();
         // 启动即查一次，边扫边出结果。
@@ -263,7 +257,10 @@ export class SearchViewModel {
       }
       const status = SearchRepository.status();
       this.observeProgress(status.scanning, status.count);
-      if (status.count !== this.lastIndexedCount) {
+      // 版本号为主判据，count 作兜底：增量扫描下「删一条 + 加一条」的改名
+      // 或只改 mtime 时条目数不变，只看 count 会让界面一直显示旧文件名。
+      if (status.revision !== this.lastRevision || status.count !== this.lastIndexedCount) {
+        this.lastRevision = status.revision;
         this.lastIndexedCount = status.count;
         this.doSearch();
       }
