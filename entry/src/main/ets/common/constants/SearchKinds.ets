@@ -7,3 +7,75 @@ export const KIND_ARCHIVE: number = 1 << 4;
 export const KIND_CODE: number = 1 << 5;
 export const KIND_FOLDER: number = 1 << 6;
 export const KIND_OTHER: number = 1 << 7;
+
+/**
+ * 排序字段。数值编码与 Rust 侧 `SortField` 一一对应，改动必须两边同步。
+ *
+ * 名称排在 0：它不依赖 stat，扫描期间也永远精确，是最安全的默认值。
+ */
+export const SORT_NAME: number = 0;
+export const SORT_MTIME: number = 1;
+export const SORT_SIZE: number = 2;
+
+/** 一次排序选择：字段 + 方向。 */
+export class SortOrder {
+  readonly field: number;
+  readonly asc: boolean;
+
+  constructor(field: number, asc: boolean) {
+    this.field = field;
+    this.asc = asc;
+  }
+
+  /** 默认：名称升序。 */
+  static defaultOrder(): SortOrder {
+    return new SortOrder(SORT_NAME, true);
+  }
+
+  static of(field: number, asc: boolean): SortOrder {
+    return new SortOrder(field, asc);
+  }
+
+  equals(other: SortOrder): boolean {
+    return this.field === other.field && this.asc === other.asc;
+  }
+
+  /** 与已存配置比较用：编码成字符串，Preferences 里只存这个。 */
+  encode(): string {
+    return `${this.field}:${this.asc ? 1 : 0}`;
+  }
+
+  static decode(raw: string, fallback: SortOrder): SortOrder {
+    const parts: string[] = raw.split(':');
+    if (parts.length !== 2) {
+      return fallback;
+    }
+    const field: number = Number(parts[0]);
+    if (field !== SORT_NAME && field !== SORT_MTIME && field !== SORT_SIZE) {
+      return fallback;
+    }
+    return new SortOrder(field, parts[1] === '1');
+  }
+
+  /** 菜单文案。 */
+  label(): string {
+    switch (this.field) {
+      case SORT_MTIME:
+        return this.asc ? '修改时间（最早）' : '修改时间（最近）';
+      case SORT_SIZE:
+        return this.asc ? '大小（最小）' : '大小（最大）';
+      default:
+        return this.asc ? '名称（A→Z）' : '名称（Z→A）';
+    }
+  }
+
+  /**
+   * 该排序是否依赖 stat 结果。
+   *
+   * 名称不依赖：扫描期间也能给出精确顺序，所以切到它无需任何提示。
+   * 时间与大小依赖：扫描未完成时顺序依据可能是旧值，界面需要说明。
+   */
+  dependsOnMeta(): boolean {
+    return this.field !== SORT_NAME;
+  }
+}

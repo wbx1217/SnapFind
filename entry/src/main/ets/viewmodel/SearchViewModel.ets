@@ -1,9 +1,10 @@
 import { common } from '@kit.AbilityKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
-import { SearchHit } from 'libfilesearch.so';
-import { LOG_DOMAIN, LOG_TAG, MAX_RESULTS, PROGRESS_POLL_MS, RESCAN_MIN_INTERVAL_MS, SEARCH_DEBOUNCE_MS } from '../common/constants/AppConfig';
-import { KIND_ALL } from '../common/constants/SearchKinds';
+import { FileMeta, SearchHit } from 'libfilesearch.so';
+import { LOG_DOMAIN, LOG_TAG, HYDRATE_BUFFER, HYDRATE_MAX, MAX_RESULTS, PROGRESS_POLL_MS, RESCAN_MIN_INTERVAL_MS, SEARCH_DEBOUNCE_MS, UPDATED_HOLD_MS } from '../common/constants/AppConfig';
+import { KIND_ALL, SORT_NAME, SortOrder } from '../common/constants/SearchKinds';
+import { ScanPhase } from '../common/model/ScanPhase';
 import { SearchRepository } from '../data/repository/SearchRepository';
 import { ResultItem } from '../data/model/ResultItem';
 import { MERGE_DROP, MERGE_NEW, planMerge } from '../domain/ResultMerge';
@@ -48,6 +49,27 @@ export class SearchViewModel {
    */
   @Trace hits: ResultItem[] = [];
 
+  /** 当前排序。切换会立刻重查并回顶（用户主动改条件，停在原位没有意义）。 */
+  @Trace sortOrder: SortOrder = SortOrder.defaultOrder();
+
+  /**
+   * 元数据校准进度 0~100。
+   *
+   * 100 表示索引里每条 size/mtime 都是本轮 stat 出来的真值；
+   * 小于 100 时列表显示的可能是上次启动留下的旧值 —— 界面必须让用户知道，
+   * 但**不阻塞任何操作**（搜索、筛选、排序、打开都照常可用）。
+   */
+  @Trace progress: number = 100;
+
+  /**
+   * 进度条文案状态。与 progress 分开，是因为「已完成」需要停留一小会儿
+   * 让用户看到「已是最新」，而不是数字跳到 100 就瞬间消失。
+   */
+  @Trace scanPhase: ScanPhase = ScanPhase.Idle;
+
+  /** 命中总数（不受 MAX_RESULTS 截断）。用于「300 项（共 1247 项）」提示。 */
+  @Trace totalMatched: number = 0;
+
   private rootManager: ScanRootManager | null = null;
   private destroyed: boolean = false;
   private engineStarted: boolean = false;
@@ -63,6 +85,10 @@ export class SearchViewModel {
   private scanCostRecorded: boolean = false;
   /** 上次「重新扫描」的点击时刻，用于节流（0 = 从未点过）。 */
   private lastRescanAt: number = 0;
+  /** 上一轮的进度，用于判定是否跨过 25/50/75 节点再重查，避免每 500ms 重排一次。 */
+  private lastProgressBucket: number = -1;
+  /** 「已是最新」状态要显示多久再收起 pill。 */
+  private doneTimer: number = -2;
 
   async initialize(context: common.UIAbilityContext): Promise<void> {
     this.rootManager = new ScanRootManager(context);
@@ -105,6 +131,10 @@ export class SearchViewModel {
       clearTimeout(this.searchTimer);
       this.searchTimer = -1;
     }
+    if (this.doneTimer >= -1) {
+      clearTimeout(this.doneTimer);
+      this.doneTimer = -2;
+    }
   }
 
   onQueryChanged(value: string): void {
@@ -139,14 +169,22 @@ export class SearchViewModel {
   /**
    * 筛选条右端的元信息：结果数 + 本次搜索耗时。
    *
+   * 截断时把命中总数一起显示：「300 项（共 1247 项）」。
+   * 只显示 300 会让用户以为真的只有 300 个，而搜索工具的正解是
+   * 「加关键词缩小范围」——不告诉他总数，他就不知道还要不要继续加词。
+   *
    * 空查询那一次是对默认列表的排序，不代表「搜索」本身，耗时省略，
    * 否则用户会以为空查询也要花 5 ms。
    */
   resultMetaLabel(): string {
+    const truncated: boolean = this.totalMatched > this.resultCount;
+    const countLabel: string = truncated
+      ? `${this.resultCount} 项（共 ${this.totalMatched} 项）`
+      : `${this.resultCount} 项`;
     if (this.query.trim().length === 0) {
-      return `${this.resultCount} 项`;
+      return countLabel;
     }
-    return `${this.resultCount} 项 · ${formatDuration(this.searchCostMs)}`;
+    return `${countLabel} · ${formatDuration(this.searchCostMs)}`;
   }
 
   /** 拉起 Picker 授权目录；成功后按默认范围扫描。返回是否已获得授权。 */
@@ -256,30 +294,98 @@ export class SearchViewModel {
         return;
       }
       const status = SearchRepository.status();
-      this.observeProgress(status.scanning, status.count);
-      // 版本号为主判据，count 作兜底：增量扫描下「删一条 + 加一条」的改名
-      // 或只改 mtime 时条目数不变，只看 count 会让界面一直显示旧文件名。
-      if (status.revision !== this.lastRevision || status.count !== this.lastIndexedCount) {
-        this.lastRevision = status.revision;
-        this.lastIndexedCount = status.count;
-        this.doSearch();
-      }
+      this.observeProgress(status.scanning, status.count, status.progress);
     }, PROGRESS_POLL_MS) as number;
   }
 
+  /**
+   * 搜索并刷新列表。
+   *
+   * `userInitiated` 只控制一件事：要不要把列表滚回顶部。
+   * 用户主动改条件（输入、改筛选、改排序）→ 回顶；
+   * 引擎推进（扫描增量、校准完成）→ 保持在原位。
+   */
   private doSearch(userInitiated: boolean = false): void {
     const startedAt: number = Date.now();
-    const hits: SearchHit[] = SearchRepository.search(
+    const result = SearchRepository.search(
       this.query.trim(),
       this.activeMask,
-      MAX_RESULTS
+      MAX_RESULTS,
+      this.sortOrder
     );
     // 亚毫秒的搜索会被 Date.now() 抹成 0，抬到 1 才会显示「<1 ms」。
     this.searchCostMs = Math.max(1, Date.now() - startedAt);
-    this.applyHits(hits);
-    // 用户主动改条件才回顶；扫描推进时保持用户当前的位置。
+    this.totalMatched = result.totalMatched;
+    this.applyHits(result.hits);
+    // 用户主动改条件才回顶；扫描推进、校准完成时保持用户当前的位置。
     if (userInitiated) {
       this.scrollResetToken++;
+    }
+  }
+
+  /**
+   * 切换排序。
+   *
+   * 两种语义要分开：
+   * - 点**同一个字段** → 翻转方向（用户想看反过来）；
+   * - 点**另一个字段** → 用该字段的自然默认方向。
+   *
+   * 自然默认：名称升序（A→Z）、大小与时间降序（大的/新的在前）。
+   * 按大小默认升序会把一堆 0 字节文件顶在最前，用户第一眼看到的就是垃圾。
+   */
+  onSortChanged(field: number): void {
+    if (this.sortOrder.field === field) {
+      this.sortOrder = SortOrder.of(field, !this.sortOrder.asc);
+    } else {
+      // 名称 A→Z 符合直觉；大小与时间「大的、新的在前」才是用户要的。
+      const asc: boolean = field === SORT_NAME;
+      this.sortOrder = SortOrder.of(field, asc);
+    }
+    this.doSearch(true);
+  }
+
+  /**
+   * 视口水合：把屏幕上可见（含上下缓冲）但尚未确认的条目补齐 size/mtime。
+   *
+   * 只更新值，不重排、不回顶 —— 用户滚动时不希望列表自己在动。
+   * 由 ResultList 在 onScrollIndex 里调用。
+   */
+  hydrateVisible(start: number, end: number): void {
+    if (this.hits.length === 0) {
+      return;
+    }
+    const from: number = Math.max(0, start - HYDRATE_BUFFER);
+    const to: number = Math.min(this.hits.length - 1, end + HYDRATE_BUFFER);
+    const paths: string[] = [];
+    for (let i = from; i <= to && paths.length < HYDRATE_MAX; i++) {
+      const item: ResultItem = this.hits[i];
+      // 已确认的不用再问：省掉一次跨语言往返。
+      if (!item.verified) {
+        paths.push(item.path);
+      }
+    }
+    if (paths.length === 0) {
+      return;
+    }
+    const metas = SearchRepository.hydratePaths(paths);
+    if (metas.length === 0) {
+      return;
+    }
+    // 按 path 写回：列表可能在请求与写回之间重排或换过 query，按下标必错。
+    const byPath: Map<string, FileMeta> = new Map<string, FileMeta>();
+    for (const m of metas) {
+      byPath.set(m.path, m);
+    }
+    let touched: number = 0;
+    for (const item of this.hits) {
+      const m: FileMeta | undefined = byPath.get(item.path);
+      if (m !== undefined && m.verified) {
+        item.updateMeta(m.size, m.mtime);
+        touched++;
+      }
+    }
+    if (touched > 0) {
+      hilog.info(LOG_DOMAIN, LOG_TAG, `hydrated ${touched}/${paths.length} visible rows`);
     }
   }
 
@@ -337,27 +443,84 @@ export class SearchViewModel {
   }
 
   /**
-   * 扫描状态的唯一观察入口（NAPI 回调与轮询共用）。
+   * 扫描状态的唯一观察入口（轮询驱动）。
    *
-   * 结算条件里带 `count > 0`：小目录树可能在两次轮询之间就扫完了，
-   * 从没观察到 scanning=true，只靠状态翻转会永远记不到耗时。
+   * 三件事在这里汇合：
+   * 1. 进度条：只按 25/50/75 的档位推进，避免每 500ms 刷新一次数字闪屏；
+   * 2. 名字变化：revision 或 count 变了就重查（否则新增/删除的文件不出现）；
+   * 3. 校准完成：进度到 100 时**重新查一次并刷新数据，但不回顶**——
+   *    用户要看到「已是最新」，但滚动位置不能动。
    */
-  private observeProgress(scanning: boolean, count: number): void {
+  private observeProgress(scanning: boolean, count: number, progress: number): void {
     const wasScanning: boolean = this.scanning;
     this.scanning = scanning;
     this.indexedCount = count;
+
+    // 阶段判定：从未见过条目 = 首次建立；否则是「显示旧数据、正在刷新」。
+    if (scanning) {
+      if (this.scanPhase !== ScanPhase.Building && this.scanPhase !== ScanPhase.Refreshing) {
+        this.scanPhase = count > 0 ? ScanPhase.Refreshing : ScanPhase.Building;
+      }
+    }
+
+    const bucket: number = progress >= 75 ? 75 : progress >= 50 ? 50 : progress >= 25 ? 25 : 0;
+    const crossedBucket: boolean = bucket !== this.lastProgressBucket;
+    this.progress = progress;
+    if (crossedBucket) {
+      this.lastProgressBucket = bucket;
+    }
+
+    // 名字集合变了（新增/删除/改名）→ 必须重查，否则列表显示的是旧文件列表。
+    // revision 是主判据（条目数不变也能发现改名），count 兜底。
+    const status = SearchRepository.status();
+    const namesChanged: boolean =
+      this.lastRevision >= 0 &&
+      (status.revision !== this.lastRevision || count !== this.lastIndexedCount);
+    this.lastRevision = status.revision;
+    this.lastIndexedCount = count;
+
     if (scanning) {
       if (this.scanStartedAt === 0) {
         this.scanStartedAt = Date.now();
       }
+      // 名字变了就刷新，但这是「引擎推进」不是用户操作 → 不回顶。
+      if (namesChanged) {
+        this.doSearch();
+      }
+      // 排序依赖元数据时，跨过档位就重查一次，让顺序逐步逼近正确。
+      if (crossedBucket && this.sortOrder.dependsOnMeta()) {
+        this.doSearch();
+      }
       return;
     }
+
+    // 扫描结束：结算耗时 + 刷新一次并把 pill 切到「已是最新」。
     if (this.scanStartedAt > 0 && !this.scanCostRecorded && (wasScanning || count > 0)) {
       this.scanCostMs = Math.max(1, Date.now() - this.scanStartedAt);
       this.scanCostRecorded = true;
       this.scanStartedAt = 0;
       hilog.info(LOG_DOMAIN, LOG_TAG, `scan finished in ${this.scanCostMs}ms, files=${count}`);
     }
+    if (wasScanning || namesChanged) {
+      // 关键：不传 userInitiated，列表保持在用户当前滚动位置，只是数据变新。
+      this.doSearch();
+      this.markUpdated();
+    }
+  }
+
+  /** 扫描完成后短暂显示「已是最新」，然后收起 pill。 */
+  private markUpdated(): void {
+    this.scanPhase = ScanPhase.Updated;
+    this.progress = 100;
+    if (this.doneTimer >= -1) {
+      clearTimeout(this.doneTimer);
+    }
+    this.doneTimer = setTimeout(() => {
+      if (!this.destroyed && !this.scanning) {
+        this.scanPhase = ScanPhase.Idle;
+      }
+      this.doneTimer = -2;
+    }, UPDATED_HOLD_MS) as number;
   }
 
   private scheduleSearch(): void {

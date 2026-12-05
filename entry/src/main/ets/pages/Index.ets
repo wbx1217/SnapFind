@@ -10,6 +10,7 @@ import { ROUTE_DIRECTORY_TREE } from '../common/constants/Routes';
 import { AppColor, AppRadius, AppSize, AppSpace, AppText } from '../common/theme/AppTheme';
 import { EmptyNavParam } from '../common/model/NavParams';
 import { ResultList } from '../components/ResultList';
+import { ScanStatusPill } from '../components/ScanStatusPill';
 import { SearchFilterBar } from '../components/SearchFilterBar';
 import { SearchViewModel } from '../viewmodel/SearchViewModel';
 
@@ -96,6 +97,19 @@ struct Index {
           topInset: this.headerHeight,
           scrollResetToken: this.vm.scrollResetToken,
         })
+
+        // 扫描状态 pill：底部居中悬浮，叠在列表之上。
+        // 单独一层 Stack 是为了让它对齐到底部；外层 Stack 是 Top 对齐。
+        Stack({ alignContent: Alignment.Bottom }) {
+          ScanStatusPill({
+            phase: this.vm.scanPhase,
+            progress: this.vm.progress,
+            metaDependent: this.vm.sortOrder.dependsOnMeta(),
+          })
+        }
+        .width('100%')
+        .height('100%')
+        .hitTestBehavior(HitTestMode.Transparent)
 
         Column() {
           // 不透明区：搜索框连同它的留白，背后不留缝，列表不会从这儿透出来。

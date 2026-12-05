@@ -15,6 +15,15 @@ import { ResultRow } from './ResultRow';
  */
 const LIST_TOP_GAP: number = AppSpace.lg;
 
+/**
+ * 首帧主动水合时猜测的可见行数。
+ *
+ * onScrollIndex 要等第一次滚动才回调，若不在 onAppear 补一次，
+ * 开局头几行会一直显示旧值或「--」。按最大化窗口实测 15.5 行取 16，
+ * 多补几行只会多花几毫秒（每条 136µs），不会浪费到影响帧率。
+ */
+const VISIBLE_GUESS: number = 16;
+
 @ComponentV2
 export struct ResultList {
   /** V2 单向输入：组件内不持有、不修改 vm 本身，只读它的 @Trace 字段并调用其方法。 */
@@ -92,7 +101,7 @@ export struct ResultList {
             }
           })
           .key((item: ResultItem): string => item.path)
-          // 懒加载模式：按可视区域 + 预加载区域建节点，200 条不会一次性全建。
+          // 懒加载模式：按可视区域 + 预加载区域建节点，300 条不会一次性全建。
           // 不传参时 totalCount 取数组长度、reusable 默认 true。
           // 「只建可视行」由框架负责，不需要我们按 50 条切片：切片只会把一次
           // 亚毫秒的跨语言传输拆成四次，反而更慢。
@@ -107,6 +116,15 @@ export struct ResultList {
       // 用户滚到中段时会被新插入的行顶下去；有了它，显示区域之前的增删
       // 保持视口不动（API 20）。
       .maintainVisibleContentPosition(true)
+      // 视口水合：滑到哪一行，就把那一行附近的 size/mtime 补成真值。
+      // 只更新值、不重排、不回顶 —— 滚动时列表不该自己动。
+      .onScrollIndex((start: number, end: number) => {
+        this.vm.hydrateVisible(start, end);
+      })
+      // 首帧不会触发 onScrollIndex，这里主动补一次，避免开局几行一直是旧值/占位。
+      .onAppear(() => {
+        this.vm.hydrateVisible(0, VISIBLE_GUESS);
+      })
     }
   }
 }

@@ -51,10 +51,44 @@ export class ResultItem {
       && this.hit.size === hit.size
       && this.hit.mtime === hit.mtime;
     if (metaSame && sameRanges(this.ranges, hit.ranges)) {
+      // 值没变但确认状态可能变了（从「旧值」变成「已校准」），也要写回：
+      // 否则行上的弱化显示（若有）不会消失。
+      if (this.hit.verified !== hit.verified) {
+        this.hit = hit;
+        return true;
+      }
       return false;
     }
     this.hit = hit;
     this.ranges = hit.ranges;
     return true;
+  }
+
+  /**
+   * 视口水合回填：只替换 size/mtime（以及 verified 标记），不动高亮与身份。
+   *
+   * 单独一个方法而不是走 `update`，是因为水合只拿到元数据、拿不到 ranges，
+   * 用 `update` 会把高亮区间冲掉。
+   */
+  updateMeta(size: string, mtime: number): void {
+    if (this.hit.size === size && this.hit.mtime === mtime && this.hit.verified) {
+      return;
+    }
+    // SearchHit 是 interface，直接改字段即可；@Trace 在 hit 上，整块替换更稳妥。
+    const next: SearchHit = {
+      name: this.hit.name,
+      path: this.hit.path,
+      kind: this.hit.kind,
+      size: size,
+      mtime: mtime,
+      verified: true,
+      ranges: this.hit.ranges
+    };
+    this.hit = next;
+  }
+
+  /** 本条的 size/mtime 是否已是本轮扫描确认过的真值。 */
+  get verified(): boolean {
+    return this.hit.verified;
   }
 }
