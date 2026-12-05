@@ -1,3 +1,6 @@
+use std::collections::HashMap;
+use std::sync::OnceLock;
+
 pub const KIND_ALL: u32 = 0xFFFF_FFFF;
 pub const KIND_DOCUMENT: u32 = 1 << 0;
 pub const KIND_IMAGE: u32 = 1 << 1;
@@ -9,7 +12,8 @@ pub const KIND_FOLDER: u32 = 1 << 6;
 pub const KIND_OTHER: u32 = 1 << 7;
 
 const DOCUMENT_EXTS: &[&str] = &[
-    "doc", "docx", "pdf", "txt", "md", "xls", "xlsx", "ppt", "pptx", "rtf", "odt", "wps", "epub", "mobi",
+    "doc", "docx", "pdf", "txt", "md", "xls", "xlsx", "ppt", "pptx", "rtf", "odt", "wps", "epub",
+    "mobi",
 ];
 const IMAGE_EXTS: &[&str] = &[
     "jpg", "jpeg", "png", "gif", "bmp", "webp", "svg", "heic", "heif", "tiff", "ico", "raw",
@@ -25,28 +29,65 @@ const ARCHIVE_EXTS: &[&str] = &[
 ];
 const CODE_EXTS: &[&str] = &[
     "rs", "c", "cc", "cpp", "h", "hpp", "java", "js", "ts", "tsx", "jsx", "py", "go", "rb", "php",
-    "html", "css", "scss", "json", "xml", "yaml", "yml", "toml", "sh", "bat", "ps1", "sql", "swift", "kt", "dart",
+    "html", "css", "scss", "json", "xml", "yaml", "yml", "toml", "sh", "bat", "ps1", "sql",
+    "swift", "kt", "dart",
 ];
 
+/// 扩展名 → 类型位的表，只构建一次。原来每个文件都要低整名 + 线性扫 6 张表（约 90 次比较），
+/// 现在按 `&str` 直接哈希查表，O(1) 且零分配。
+static EXT_TABLE: OnceLock<HashMap<&'static str, u32>> = OnceLock::new();
+
+fn ext_table() -> &'static HashMap<&'static str, u32> {
+    EXT_TABLE.get_or_init(|| {
+        let mut table = HashMap::new();
+        for (exts, kind) in [
+            (DOCUMENT_EXTS, KIND_DOCUMENT),
+            (IMAGE_EXTS, KIND_IMAGE),
+            (VIDEO_EXTS, KIND_VIDEO),
+            (AUDIO_EXTS, KIND_AUDIO),
+            (ARCHIVE_EXTS, KIND_ARCHIVE),
+            (CODE_EXTS, KIND_CODE),
+        ] {
+            for ext in exts {
+                table.insert(*ext, kind);
+            }
+        }
+        table
+    })
+}
+
 /// 按扩展名归类；目录由调用方直接传 KIND_FOLDER。
-pub fn classify(name: &str) -> u32 {
-    let lower = name.to_ascii_lowercase();
-    let Some((_, ext)) = lower.rsplit_once('.') else {
+///
+/// 入参必须是**已 ASCII 小写化**的文件名：`scanner::to_entry` 已经为搜索算过
+/// `name_lower`，这里直接复用，避免每个文件多一次 String 分配与 lowercase。
+pub fn classify_lower(lower_name: &str) -> u32 {
+    let Some((_, ext)) = lower_name.rsplit_once('.') else {
         return KIND_OTHER;
     };
-    if DOCUMENT_EXTS.contains(&ext) {
-        KIND_DOCUMENT
-    } else if IMAGE_EXTS.contains(&ext) {
-        KIND_IMAGE
-    } else if VIDEO_EXTS.contains(&ext) {
-        KIND_VIDEO
-    } else if AUDIO_EXTS.contains(&ext) {
-        KIND_AUDIO
-    } else if ARCHIVE_EXTS.contains(&ext) {
-        KIND_ARCHIVE
-    } else if CODE_EXTS.contains(&ext) {
-        KIND_CODE
-    } else {
-        KIND_OTHER
+    ext_table().get(ext).copied().unwrap_or(KIND_OTHER)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classifies_common_extensions() {
+        assert_eq!(classify_lower("report.pdf"), KIND_DOCUMENT);
+        assert_eq!(classify_lower("photo.png"), KIND_IMAGE);
+        assert_eq!(classify_lower("main.rs"), KIND_CODE);
+        assert_eq!(classify_lower("archive.tar.gz"), KIND_ARCHIVE);
+    }
+
+    #[test]
+    fn upper_case_input_is_not_matched() {
+        // 契约：调用方负责小写化。这里明确固定行为，避免有人误传原始文件名。
+        assert_eq!(classify_lower("REPORT.PDF"), KIND_OTHER);
+    }
+
+    #[test]
+    fn unknown_extension_is_other() {
+        assert_eq!(classify_lower("file.unknown"), KIND_OTHER);
+        assert_eq!(classify_lower("README"), KIND_OTHER);
     }
 }

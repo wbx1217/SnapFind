@@ -1,35 +1,38 @@
 use crate::blacklist::is_excluded_name;
-use crate::file_kind::{classify, KIND_FOLDER};
-use crate::index::FileIndex;
+use crate::file_kind::{classify_lower, KIND_FOLDER};
+use crate::index::{FileIndex, UpsertStat};
 use crate::model::FileEntry;
-use parking_lot::RwLock;
 use std::collections::HashSet;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 const BATCH_SIZE: usize = 2048;
 
-/// 一次扫描任务。generation 由调用方分配，旧任务检测到代数变化会自行退出。
+/// 一次扫描任务。代数由 `FileIndex::begin_generation` 分配，旧任务的写入与提交
+/// 都会被索引层的代际门禁拒绝，因此这里只需要一个轻量的「提前退出」检查来省 I/O。
 pub struct ScanJob {
     roots: Vec<String>,
     exclude_names: Vec<String>,
     exclude_paths: Vec<String>,
     index: Arc<FileIndex>,
-    generation: Arc<AtomicU64>,
-    scanning: Arc<RwLock<bool>>,
     gen: u64,
 }
 
+/// 扫描过程中被静默降级的错误计数。索引仍照常产出，但收尾日志要留下诊断信号，
+/// 否则用户只会看到「索引条数偏少」却无从排查。
+#[derive(Default)]
+struct ScanErrors {
+    walk: usize,
+    metadata: usize,
+    no_name: usize,
+}
+
 impl ScanJob {
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         roots: Vec<String>,
         exclude_names: Vec<String>,
         exclude_paths: Vec<String>,
         index: Arc<FileIndex>,
-        generation: Arc<AtomicU64>,
-        scanning: Arc<RwLock<bool>>,
         gen: u64,
     ) -> Self {
         Self {
@@ -37,17 +40,16 @@ impl ScanJob {
             exclude_names,
             exclude_paths,
             index,
-            generation,
-            scanning,
             gen,
         }
     }
 
-    pub fn spawn(self) {
+    /// 线程创建失败返回 `Err`，绝不 panic：调用链经过 NAPI 的 extern "C" 边界。
+    pub fn spawn(self) -> std::io::Result<()> {
         std::thread::Builder::new()
             .name("filesearch-scanner".to_string())
-            .spawn(move || self.run())
-            .expect("failed to spawn scanner thread");
+            .spawn(move || self.run())?;
+        Ok(())
     }
 
     fn run(self) {
@@ -56,8 +58,6 @@ impl ScanJob {
             exclude_names,
             exclude_paths,
             index,
-            generation,
-            scanning,
             gen,
         } = self;
 
@@ -65,9 +65,13 @@ impl ScanJob {
         // 不再重复克隆整份名单。闭包会被 jwalk 的多线程共享，所以只能用 Arc 而非借用。
         let exclude_names: Arc<[String]> = Arc::from(exclude_names);
         let exclude_paths: Arc<HashSet<String>> = Arc::new(exclude_paths.into_iter().collect());
-        let is_stale = || gen != generation.load(Ordering::SeqCst);
+        // 正确性不依赖这个检查（写锁内有代际门禁），它只用来尽早退出省 I/O，
+        // 因此只在根目录与批次边界各查一次，不再每个条目都做一次原子读。
+        let is_stale = || gen != index.generation();
 
         let mut batch: Vec<FileEntry> = Vec::with_capacity(BATCH_SIZE);
+        let mut stat = UpsertStat::default();
+        let mut errors = ScanErrors::default();
         for root in &roots {
             if is_stale() {
                 return;
@@ -90,27 +94,46 @@ impl ScanJob {
                 })
                 .into_iter()
             {
-                if is_stale() {
-                    return;
-                }
                 let Ok(walk_entry) = walk_result else {
+                    errors.walk += 1;
                     continue;
                 };
                 let file_type = walk_entry.file_type();
                 let path = walk_entry.path();
-                let Some(entry) = to_entry(&path, file_type.is_dir()) else {
+                let Some(entry) = to_entry(&path, file_type.is_dir(), &mut errors) else {
                     continue;
                 };
                 batch.push(entry);
                 if batch.len() >= BATCH_SIZE {
-                    index.append(&mut batch);
+                    if is_stale() {
+                        return;
+                    }
+                    stat.merge(index.upsert_batch(&mut batch, gen));
                 }
             }
         }
-        index.append(&mut batch);
-        if !is_stale() {
-            *scanning.write() = false;
+        if is_stale() {
+            return;
         }
+        stat.merge(index.upsert_batch(&mut batch, gen));
+
+        // 代际复核、删除、复位 scanning、发布 revision 由索引在同一把写锁内完成。
+        // 返回 None 表示已被更新的扫描取代：本任务不提交任何东西，也不碰状态。
+        let Some(removed) = index.commit_generation(gen) else {
+            return;
+        };
+        println!(
+            "[filesearch] scan gen={} +{} ~{} ={} -{} err(walk={} stat={} name={}) => {}",
+            gen,
+            stat.added,
+            stat.updated,
+            stat.unchanged,
+            removed,
+            errors.walk,
+            errors.metadata,
+            errors.no_name,
+            index.len()
+        );
     }
 }
 
@@ -136,9 +159,24 @@ fn keep_child(
     !exclude_paths.contains(entry.path().to_string_lossy().as_ref())
 }
 
-fn to_entry(path: &Path, is_dir: bool) -> Option<FileEntry> {
-    let name = path.file_name()?.to_string_lossy().into_owned();
-    let metadata = std::fs::symlink_metadata(path).ok();
+/// 构造条目。`name_lower` 只小写一次，同时供搜索匹配与扩展名分类复用。
+fn to_entry(path: &Path, is_dir: bool, errors: &mut ScanErrors) -> Option<FileEntry> {
+    let name = match path.file_name() {
+        Some(n) => n.to_string_lossy().into_owned(),
+        None => {
+            errors.no_name += 1;
+            return None;
+        }
+    };
+    // ASCII 小写化字节长度不变，保证匹配偏移能精确映射回原文件名。
+    let name_lower = name.to_ascii_lowercase();
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(m) => Some(m),
+        Err(_) => {
+            errors.metadata += 1;
+            None
+        }
+    };
     let size = metadata.as_ref().map(|m| m.len()).unwrap_or(0);
     let mtime = metadata
         .as_ref()
@@ -149,13 +187,12 @@ fn to_entry(path: &Path, is_dir: bool) -> Option<FileEntry> {
     let kind = if is_dir {
         KIND_FOLDER
     } else {
-        classify(&name)
+        classify_lower(&name_lower)
     };
-    // ASCII 小写化字节长度不变，保证匹配偏移能精确映射回原文件名。
-    let name_lower = name.to_ascii_lowercase();
     Some(FileEntry {
         name,
-        path: path.to_string_lossy().into_owned(),
+        // Arc<str> 与索引的 by_path 表共享同一份字符，避免 10 万条时多存一份路径。
+        path: Arc::from(path.to_string_lossy().as_ref()),
         name_lower,
         kind,
         size,

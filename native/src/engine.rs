@@ -1,18 +1,18 @@
-use crate::index::FileIndex;
+use crate::index::{FileIndex, IndexSnapshot};
 use crate::model::SearchHit;
 use crate::scanner::ScanJob;
 use parking_lot::RwLock;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 #[cfg(test)]
 use crate::model::FileEntry;
 
 /// 搜索引擎门面：持有扫描根目录、索引与扫描状态，编排扫描与查询。
+///
+/// 代际、scanning、revision 的真相全在 `FileIndex` 的一把写锁里，这里只做转发；
+/// 不再另存一份 `AtomicU64 generation` / `RwLock<bool>`，避免两份状态互相打架。
 pub struct SearchEngine {
     index: Arc<FileIndex>,
-    generation: Arc<AtomicU64>,
-    scanning: Arc<RwLock<bool>>,
     roots: RwLock<Vec<String>>,
     exclude_names: RwLock<Vec<String>>,
     exclude_paths: RwLock<Vec<String>>,
@@ -22,24 +22,16 @@ impl SearchEngine {
     pub fn new() -> Self {
         Self {
             index: Arc::new(FileIndex::new()),
-            generation: Arc::new(AtomicU64::new(0)),
-            scanning: Arc::new(RwLock::new(false)),
             roots: RwLock::new(Vec::new()),
             exclude_names: RwLock::new(Vec::new()),
             exclude_paths: RwLock::new(Vec::new()),
         }
     }
 
-    pub fn is_scanning(&self) -> bool {
-        *self.scanning.read()
-    }
-
-    pub fn entry_count(&self) -> usize {
-        self.index.len()
-    }
-
-    pub fn roots(&self) -> Vec<String> {
-        self.roots.read().clone()
+    /// 一次性取齐状态快照 + 根目录，供 `getStatus` 使用。
+    /// 快照内部由 `FileIndex` 保证同一时刻，roots 是低频配置，单独读不会造成状态错乱。
+    pub fn status(&self) -> (IndexSnapshot, Vec<String>) {
+        (self.index.snapshot(), self.roots.read().clone())
     }
 
     pub fn set_roots(&self, roots: Vec<String>) {
@@ -54,25 +46,30 @@ impl SearchEngine {
         *self.exclude_paths.write() = paths;
     }
 
-    /// 启动后台扫描。每次调用递增 generation，旧扫描线程检测到代数变化会自动退出。
-    pub fn start_scan(self: &Arc<Self>) {
-        let gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
-        *self.scanning.write() = true;
-        self.index.clear();
-
+    /// 启动后台扫描。
+    ///
+    /// 先由索引在写锁内开启新一代（旧任务此后的写入与提交都会被门禁拒绝），
+    /// 再 spawn 线程。线程创建失败返回 `Err` 而不是 panic：NAPI 是 extern "C" 边界，
+    /// panic 穿过去是 UB。失败时复位 `scanning`，UI 不会永远停在「索引中」。
+    ///
+    /// 这里**不清空索引**：扫描线程把结果原地合并进来，条目数在重扫期间保持稳定。
+    pub fn start_scan(self: &Arc<Self>) -> Result<(), String> {
+        let gen = self.index.begin_generation();
         let roots = self.roots.read().clone();
         let exclude_names = self.exclude_names.read().clone();
         let exclude_paths = self.exclude_paths.read().clone();
-        ScanJob::new(
+        let job = ScanJob::new(
             roots,
             exclude_names,
             exclude_paths,
             Arc::clone(&self.index),
-            Arc::clone(&self.generation),
-            Arc::clone(&self.scanning),
             gen,
-        )
-        .spawn();
+        );
+        if let Err(err) = job.spawn() {
+            self.index.abort_generation(gen);
+            return Err(format!("failed to spawn scanner thread: {err}"));
+        }
+        Ok(())
     }
 
     pub fn search(&self, query: &str, type_mask: u32, limit: usize) -> Vec<SearchHit> {
@@ -80,7 +77,8 @@ impl SearchEngine {
     }
 
     #[cfg(test)]
-    pub fn seed_for_test(&self, entries: Vec<FileEntry>) {
-        self.index.replace(entries);
+    pub fn seed_for_test(&self, mut entries: Vec<FileEntry>) {
+        let gen = self.index.begin_generation();
+        self.index.upsert_batch(&mut entries, gen);
     }
 }

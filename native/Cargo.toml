@@ -9,7 +9,10 @@ name = "filesearch"
 crate-type = ["cdylib"]
 
 [dependencies]
-napi-ohos = { version = "1.2.0", default-features = false, features = ["napi8", "async", "tokio_rt"] }
+# 只用同步 #[napi] 与 #[napi(object)]。async / tokio_rt 会把整个 tokio + futures
+# 依赖树拉进 cdylib，但本工程零 async 调用；去掉可缩小 .so 与交叉编译依赖面。
+# ThreadsafeFunction 模块本身不受这两个 feature 门控（本项目已删除该死通路）。
+napi-ohos = { version = "1.2.0", default-features = false, features = ["napi8"] }
 napi-derive-ohos = "1.2.0"
 jwalk = "0.9.0"
 memchr = "2.8.3"

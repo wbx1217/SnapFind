@@ -2,34 +2,12 @@ use crate::engine::SearchEngine;
 use crate::model::MatchRange;
 use napi_derive_ohos::napi;
 use napi_ohos::bindgen_prelude::*;
-use napi_ohos::threadsafe_function::{ThreadsafeFunction, ThreadsafeFunctionCallMode};
-use parking_lot::RwLock;
 use std::sync::{Arc, OnceLock};
 
 static ENGINE: OnceLock<Arc<SearchEngine>> = OnceLock::new();
-static PROGRESS_CB: OnceLock<RwLock<Option<Arc<ThreadsafeFunction<ProgressEvent, ()>>>>> = OnceLock::new();
 
 fn engine() -> &'static Arc<SearchEngine> {
     ENGINE.get_or_init(|| Arc::new(SearchEngine::new()))
-}
-
-fn progress_slot() -> &'static RwLock<Option<Arc<ThreadsafeFunction<ProgressEvent, ()>>>> {
-    PROGRESS_CB.get_or_init(|| RwLock::new(None))
-}
-
-pub struct ProgressEvent {
-    pub scanning: bool,
-    pub count: u32,
-}
-
-impl ToNapiValue for ProgressEvent {
-    unsafe fn to_napi_value(env: sys::napi_env, val: Self) -> Result<sys::napi_value> {
-        let env_ref = Env::from_raw(env);
-        let mut obj = Object::new(&env_ref)?;
-        obj.set("scanning", val.scanning)?;
-        obj.set("count", val.count)?;
-        Ok(obj.value().value)
-    }
 }
 
 #[napi(object)]
@@ -43,6 +21,8 @@ pub struct JsSearchHit {
     pub name: String,
     pub path: String,
     pub kind: u32,
+    /// 文件大小的十进制字符串。不用 u64：napi-ohos 会把 u64 映射成 JS BigInt，
+    /// 与 ArkTS 侧 `formatSize(size: string)` 的 number 语义不兼容。
     pub size: String,
     pub mtime: i64,
     pub ranges: Vec<JsMatchRange>,
@@ -52,6 +32,9 @@ pub struct JsSearchHit {
 pub struct JsEngineStatus {
     pub scanning: bool,
     pub count: u32,
+    /// 索引内容版本号：内容有真实变化才 +1，条目数不变时也能触发重搜。
+    /// Rust 侧就是 u32，与 JS number 一一对应，不做跨语言截断。
+    pub revision: u32,
     pub roots: Vec<String>,
 }
 
@@ -62,8 +45,7 @@ pub struct JsDirNode {
     pub blocked: bool,
 }
 
-#[napi(js_name = "initEngine")]
-pub fn init_engine(
+fn start_scan(
     roots: Vec<String>,
     exclude_names: Vec<String>,
     exclude_paths: Vec<String>,
@@ -72,8 +54,17 @@ pub fn init_engine(
     engine.set_roots(roots);
     engine.set_exclude_names(exclude_names);
     engine.set_exclude_paths(exclude_paths);
-    engine.clone().start_scan();
-    Ok(())
+    // start_scan 现在返回 Result：spawn 失败会转成 NAPI 错误，不再 panic 穿过 FFI。
+    engine.clone().start_scan().map_err(Error::from_reason)
+}
+
+#[napi(js_name = "initEngine")]
+pub fn init_engine(
+    roots: Vec<String>,
+    exclude_names: Vec<String>,
+    exclude_paths: Vec<String>,
+) -> Result<()> {
+    start_scan(roots, exclude_names, exclude_paths)
 }
 
 #[napi(js_name = "updateScanRoots")]
@@ -82,12 +73,7 @@ pub fn update_scan_roots(
     exclude_names: Vec<String>,
     exclude_paths: Vec<String>,
 ) -> Result<()> {
-    let engine = engine();
-    engine.set_roots(roots);
-    engine.set_exclude_names(exclude_names);
-    engine.set_exclude_paths(exclude_paths);
-    engine.clone().start_scan();
-    Ok(())
+    start_scan(roots, exclude_names, exclude_paths)
 }
 
 /// 懒加载目录树：只列一层子目录，blocked 已合并内置名单与用户名单。
@@ -102,21 +88,14 @@ pub fn list_subdirs(path: String, limit: u32, exclude_names: Vec<String>) -> Vec
         .collect()
 }
 
-#[napi(js_name = "registerProgressCallback")]
-pub fn register_progress_callback(
-    callback: Arc<ThreadsafeFunction<ProgressEvent, ()>>,
-) -> Result<()> {
-    *progress_slot().write() = Some(callback);
-    Ok(())
-}
-
 #[napi]
 pub fn search(query: String, type_mask: u32, limit: u32) -> Vec<JsSearchHit> {
     let hits = engine().search(&query, type_mask, limit as usize);
     hits.into_iter()
         .map(|hit| JsSearchHit {
-            name: hit.entry.name,
-            path: hit.entry.path,
+            name: hit.entry.name.clone(),
+            // 跨语言边界必须复制一次；索引内部那份 Arc<str> 不跨出去。
+            path: hit.entry.path.as_ref().to_string(),
             kind: hit.entry.kind,
             size: hit.entry.size.to_string(),
             mtime: hit.entry.mtime,
@@ -132,26 +111,15 @@ pub fn search(query: String, type_mask: u32, limit: u32) -> Vec<JsSearchHit> {
         .collect()
 }
 
+/// 状态一次性取齐：`scanning` / `count` / `revision` 来自同一把读锁的快照，
+/// 不会返回「取自不同时刻」的混合状态。
 #[napi(js_name = "getStatus")]
 pub fn get_status() -> JsEngineStatus {
-    let engine = engine();
+    let (snapshot, roots) = engine().status();
     JsEngineStatus {
-        scanning: engine.is_scanning(),
-        count: engine.entry_count() as u32,
-        roots: engine.roots(),
+        scanning: snapshot.scanning,
+        count: u32::try_from(snapshot.count).unwrap_or(u32::MAX),
+        revision: snapshot.revision,
+        roots,
     }
-}
-
-
-#[napi(js_name = "notifyProgress")]
-pub fn notify_progress() -> Result<()> {
-    let engine = engine();
-    let event = ProgressEvent {
-        scanning: engine.is_scanning(),
-        count: engine.entry_count() as u32,
-    };
-    if let Some(callback) = progress_slot().read().as_ref() {
-        callback.call(Ok(event), ThreadsafeFunctionCallMode::NonBlocking);
-    }
-    Ok(())
 }
