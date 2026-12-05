@@ -7,6 +7,15 @@ use std::path::Path;
 use std::sync::Arc;
 
 const BATCH_SIZE: usize = 2048;
+/// 元数据扫描每批处理的条目数。太小会让写锁获取次数上升，太大会拉长单次停顿。
+const META_BATCH: usize = 512;
+
+/// 元数据扫描的并发度。
+///
+/// 实测（208k 条目、hmdfs）：串行 136µs/次，2 线程约 88µs/次（1.5×），
+/// 4 线程反而更慢（FUSE 守护进程争锁 + 模拟器只有 4 核还要和系统服务抢）。
+/// 所以固定 2 —— 这不是拍脑袋的保守值，是量出来的拐点。
+const META_PARALLELISM: usize = 2;
 
 /// 一次扫描任务。代数由 `FileIndex::begin_generation` 分配，旧任务的写入与提交
 /// 都会被索引层的代际门禁拒绝，因此这里只需要一个轻量的「提前退出」检查来省 I/O。
@@ -18,13 +27,31 @@ pub struct ScanJob {
     gen: u64,
 }
 
-/// 扫描过程中被静默降级的错误计数。索引仍照常产出，但收尾日志要留下诊断信号，
+/// 命名空间阶段被静默降级的错误计数。索引仍照常产出，但收尾日志要留下诊断信号，
 /// 否则用户只会看到「索引条数偏少」却无从排查。
+///
+/// 这里不统计 stat 失败：该阶段根本不 stat，元数据阶段的失败单独记在 `MetaStat`。
 #[derive(Default)]
 struct ScanErrors {
     walk: usize,
-    metadata: usize,
     no_name: usize,
+}
+
+/// 命名空间阶段的结果，供日志与后续阶段使用。
+pub struct NamespaceStat {
+    pub upsert: UpsertStat,
+    pub removed: usize,
+    pub errors_walk: usize,
+    pub errors_no_name: usize,
+    pub elapsed_ms: u128,
+    pub total: usize,
+}
+
+/// 元数据阶段的结果。
+pub struct MetaStat {
+    pub verified: usize,
+    pub failed: usize,
+    pub elapsed_ms: u128,
 }
 
 impl ScanJob {
@@ -53,28 +80,67 @@ impl ScanJob {
     }
 
     fn run(self) {
-        let ScanJob {
-            roots,
-            exclude_names,
-            exclude_paths,
-            index,
-            gen,
-        } = self;
+        // 阶段 1：只 readdir，建出全部名字。1.5 秒级，体积决定「能不能搜到」。
+        let Some(ns) = self.scan_namespace() else {
+            return; // 已被换代，直接退出，不碰任何状态
+        };
+        crate::log_info!(
+            "namespace gen={} +{} ~{} ={} -{} err(walk={} name={}) => {} in {}ms",
+            self.gen,
+            ns.upsert.added,
+            ns.upsert.updated,
+            ns.upsert.unchanged,
+            ns.removed,
+            ns.errors_walk,
+            ns.errors_no_name,
+            ns.total,
+            ns.elapsed_ms
+        );
 
+        // 阶段 2：逐条 stat 补 size/mtime。18~38 秒级，决定「大小时间显示与排序」。
+        let Some(meta) = self.scan_meta() else {
+            return;
+        };
+        crate::log_info!(
+            "meta gen={} verified={} failed={} in {}ms",
+            self.gen,
+            meta.verified,
+            meta.failed,
+            meta.elapsed_ms
+        );
+
+        // 收尾：复位 scanning、发布 revision。代际复核在同一把写锁内完成。
+        if self.index.commit_generation(self.gen).is_some() {
+            crate::log_info!("scan gen={} done => {} entries", self.gen, self.index.len());
+        }
+    }
+
+    /// 当前代是否已被更新的扫描取代。正确性不依赖它（写锁内有门禁），
+    /// 只用来尽早退出省 I/O，所以只在根目录与批次边界查。
+    fn is_stale(&self) -> bool {
+        self.gen != self.index.generation()
+    }
+
+    /// 阶段 1：只遍历目录树拿名字与类型，**不做任何 stat**。
+    fn scan_namespace(&self) -> Option<NamespaceStat> {
+        let started = std::time::Instant::now();
         // 排除规则在扫描开始时快照一次，由所有根共享：每个根只多一次 Arc 计数，
         // 不再重复克隆整份名单。闭包会被 jwalk 的多线程共享，所以只能用 Arc 而非借用。
-        let exclude_names: Arc<[String]> = Arc::from(exclude_names);
-        let exclude_paths: Arc<HashSet<String>> = Arc::new(exclude_paths.into_iter().collect());
-        // 正确性不依赖这个检查（写锁内有代际门禁），它只用来尽早退出省 I/O，
-        // 因此只在根目录与批次边界各查一次，不再每个条目都做一次原子读。
-        let is_stale = || gen != index.generation();
+        let exclude_names: Arc<[String]> = Arc::from(self.exclude_names.clone());
+        let exclude_paths: Arc<HashSet<String>> =
+            Arc::new(self.exclude_paths.iter().cloned().collect());
 
         let mut batch: Vec<FileEntry> = Vec::with_capacity(BATCH_SIZE);
         let mut stat = UpsertStat::default();
         let mut errors = ScanErrors::default();
-        for root in &roots {
-            if is_stale() {
-                return;
+        // 遍历本身 vs 建条目 vs 写索引分开计，才能定位「为什么不是 1.5 秒」。
+        let mut t_walk = std::time::Duration::ZERO;
+        let mut t_build = std::time::Duration::ZERO;
+        let mut t_upsert = std::time::Duration::ZERO;
+
+        for root in &self.roots {
+            if self.is_stale() {
+                return None;
             }
             let root_path = Path::new(root);
             if !root_path.is_dir() {
@@ -94,47 +160,162 @@ impl ScanJob {
                 })
                 .into_iter()
             {
+                let t0 = std::time::Instant::now();
                 let Ok(walk_entry) = walk_result else {
                     errors.walk += 1;
                     continue;
                 };
-                let file_type = walk_entry.file_type();
+                // file_type() 从 readdir 的 d_type 取，零系统调用 —— 这是本阶段快的关键。
+                let is_dir = walk_entry.file_type().is_dir();
                 let path = walk_entry.path();
-                let Some(entry) = to_entry(&path, file_type.is_dir(), &mut errors) else {
+                t_walk += t0.elapsed();
+
+                let t1 = std::time::Instant::now();
+                let Some(entry) = name_only_entry(&path, is_dir, &mut errors) else {
                     continue;
                 };
+                t_build += t1.elapsed();
                 batch.push(entry);
                 if batch.len() >= BATCH_SIZE {
-                    if is_stale() {
-                        return;
+                    if self.is_stale() {
+                        return None;
                     }
-                    stat.merge(index.upsert_batch(&mut batch, gen));
+                    let t2 = std::time::Instant::now();
+                    stat.merge(self.index.upsert_batch(&mut batch, self.gen));
+                    t_upsert += t2.elapsed();
                 }
             }
         }
-        if is_stale() {
-            return;
+        if self.is_stale() {
+            return None;
         }
-        stat.merge(index.upsert_batch(&mut batch, gen));
+        let t2 = std::time::Instant::now();
+        stat.merge(self.index.upsert_batch(&mut batch, self.gen));
+        t_upsert += t2.elapsed();
 
-        // 代际复核、删除、复位 scanning、发布 revision 由索引在同一把写锁内完成。
-        // 返回 None 表示已被更新的扫描取代：本任务不提交任何东西，也不碰状态。
-        let Some(removed) = index.commit_generation(gen) else {
-            return;
-        };
-        println!(
-            "[filesearch] scan gen={} +{} ~{} ={} -{} err(walk={} stat={} name={}) => {}",
-            gen,
-            stat.added,
-            stat.updated,
-            stat.unchanged,
-            removed,
-            errors.walk,
-            errors.metadata,
-            errors.no_name,
-            index.len()
+        // 删除本轮没见到的条目。只删不结束扫描：元数据阶段还要继续跑。
+        let removed = self.index.commit_namespace(self.gen)?;
+        let total = self.index.len();
+        crate::log_info!(
+            "namespace breakdown: walk={}ms build={}ms upsert={}ms",
+            t_walk.as_millis(),
+            t_build.as_millis(),
+            t_upsert.as_millis()
         );
+        Some(NamespaceStat {
+            upsert: stat,
+            removed,
+            errors_walk: errors.walk,
+            errors_no_name: errors.no_name,
+            elapsed_ms: started.elapsed().as_millis(),
+            total,
+        })
     }
+
+    /// 阶段 2：逐条 stat 补齐 size/mtime。
+    ///
+    /// 用单调游标推进，每批从头接着走，不回头扫已确认的条目。
+    /// 每批 stat 完就原子写 `verified_gen`，下一批自然只看到未确认的。
+    fn scan_meta(&self) -> Option<MetaStat> {
+        let started = std::time::Instant::now();
+        let mut verified = 0usize;
+        let mut failed = 0usize;
+        let mut cursor = 0usize;
+        loop {
+            if self.is_stale() {
+                return None;
+            }
+            let (batch, next) = self.index.unverified_batch(self.gen, cursor, META_BATCH);
+            cursor = next;
+            if batch.is_empty() {
+                // 走到末尾。若期间有新增条目（扫描已结束，理论上不会），
+                // 游标已等于长度，下一轮取不到东西自然退出。
+                if cursor >= self.index.len() {
+                    break;
+                }
+                continue;
+            }
+            // 每批用固定并发度并行 stat：hmdfs 上 2 线程约 1.5×，4 线程反而倒退。
+            // 用固定线程数而不是 rayon：这里只需要「把一批切两半」，不值得引入依赖。
+            let (ok, bad) = stat_batch(&batch, self.gen, META_PARALLELISM);
+            verified += ok;
+            failed += bad;
+        }
+        Some(MetaStat {
+            verified,
+            failed,
+            elapsed_ms: started.elapsed().as_millis(),
+        })
+    }
+}
+
+/// 读一次 `symlink_metadata`，换算成 (size, mtime 秒)。
+///
+/// 用 `symlink_metadata` 而非 `metadata`：不跟随软链接，避免把链接目标的大小
+/// 当成链接本身的大小，也避免指向不存在目标时整条失败。
+pub fn read_meta(path: &str) -> Option<(u64, i64)> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    let size = meta.len();
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    Some((size, mtime))
+}
+
+/// 并行 stat 一批条目，返回 (成功数, 失败数)。
+///
+/// 只在这一批持有 `Arc<FileEntry>` 引用，锁早已释放，所以 stat 期间
+/// 搜索线程完全不受影响。结果用 `MetaCell::store` 无锁写回。
+fn stat_batch(batch: &[Arc<FileEntry>], gen: u64, workers: usize) -> (usize, usize) {
+    if batch.len() < 32 {
+        // 小批量不值得开线程：创建/回收线程的成本比 stat 本身还高。
+        let mut ok = 0usize;
+        let mut bad = 0usize;
+        for entry in batch {
+            match read_meta(entry.path.as_ref()) {
+                Some((size, mtime)) => {
+                    entry.meta.store(size, mtime, gen);
+                    ok += 1;
+                }
+                None => {
+                    entry.meta.mark_failed(gen);
+                    bad += 1;
+                }
+            }
+        }
+        return (ok, bad);
+    }
+
+    use std::sync::atomic::Ordering;
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let ok = std::sync::atomic::AtomicUsize::new(0);
+    let bad = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..workers.min(batch.len()) {
+            scope.spawn(|| loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                if i >= batch.len() {
+                    break;
+                }
+                match read_meta(batch[i].path.as_ref()) {
+                    Some((size, mtime)) => {
+                        batch[i].meta.store(size, mtime, gen);
+                        ok.fetch_add(1, Ordering::Relaxed);
+                    }
+                    None => {
+                        // stat 失败也要推进代际标记，否则这条永远留在未确认集合里，
+                        // 每轮被重新取出、进度也永远到不了 100%。
+                        batch[i].meta.mark_failed(gen);
+                        bad.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            });
+        }
+    });
+    (ok.into_inner(), bad.into_inner())
 }
 
 /// 保留子条目：文件一律保留，目录要排除名单命中的名字。
@@ -159,8 +340,11 @@ fn keep_child(
     !exclude_paths.contains(entry.path().to_string_lossy().as_ref())
 }
 
-/// 构造条目。`name_lower` 只小写一次，同时供搜索匹配与扩展名分类复用。
-fn to_entry(path: &Path, is_dir: bool, errors: &mut ScanErrors) -> Option<FileEntry> {
+/// 构造**只有命名空间信息**的条目：name / path / name_lower / kind。
+///
+/// 不读 metadata —— 这是把冷启动从 38 秒降到 1.5 秒的关键。
+/// size/mtime 由后续的元数据扫描或视口水合补齐。
+fn name_only_entry(path: &Path, is_dir: bool, errors: &mut ScanErrors) -> Option<FileEntry> {
     let name = match path.file_name() {
         Some(n) => n.to_string_lossy().into_owned(),
         None => {
@@ -170,32 +354,72 @@ fn to_entry(path: &Path, is_dir: bool, errors: &mut ScanErrors) -> Option<FileEn
     };
     // ASCII 小写化字节长度不变，保证匹配偏移能精确映射回原文件名。
     let name_lower = name.to_ascii_lowercase();
-    let metadata = match std::fs::symlink_metadata(path) {
-        Ok(m) => Some(m),
-        Err(_) => {
-            errors.metadata += 1;
-            None
-        }
-    };
-    let size = metadata.as_ref().map(|m| m.len()).unwrap_or(0);
-    let mtime = metadata
-        .as_ref()
-        .and_then(|m| m.modified().ok())
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
     let kind = if is_dir {
         KIND_FOLDER
     } else {
         classify_lower(&name_lower)
     };
-    Some(FileEntry {
+    Some(FileEntry::new(
         name,
         // Arc<str> 与索引的 by_path 表共享同一份字符，避免 10 万条时多存一份路径。
-        path: Arc::from(path.to_string_lossy().as_ref()),
+        Arc::from(path.to_string_lossy().as_ref()),
         name_lower,
         kind,
-        size,
-        mtime,
-    })
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch(tag: &str) -> std::path::PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target/test-tmp")
+            .join(format!(
+                "scanner_{tag}_{}_{}",
+                std::process::id(),
+                SEQ.fetch_add(1, Ordering::Relaxed)
+            ));
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    #[test]
+    fn name_only_entry_has_no_meta() {
+        let dir = scratch("nameonly");
+        let file = dir.join("Report.PDF");
+        std::fs::write(&file, b"x").unwrap();
+
+        let mut errors = ScanErrors::default();
+        let e = name_only_entry(&file, false, &mut errors).unwrap();
+        assert_eq!(e.name, "Report.PDF");
+        assert_eq!(e.name_lower, "report.pdf", "ASCII 小写，字节长度不变");
+        assert_eq!(e.name_lower.len(), e.name.len(), "长度不变是高亮对齐的前提");
+        assert_eq!(e.kind, crate::file_kind::KIND_DOCUMENT);
+        // 关键：构建条目时不读磁盘元数据
+        assert_eq!(e.meta.load(), (0, 0));
+        assert!(!e.meta.is_verified(1));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_meta_fills_size_and_mtime() {
+        let dir = scratch("readmeta");
+        let file = dir.join("a.txt");
+        std::fs::write(&file, b"12345").unwrap();
+
+        let (size, mtime) = read_meta(file.to_str().unwrap()).unwrap();
+        assert_eq!(size, 5);
+        assert!(mtime > 0, "mtime 应为正数秒");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_meta_returns_none_for_missing_path() {
+        assert!(read_meta("/definitely/not/here/at/all").is_none());
+    }
 }

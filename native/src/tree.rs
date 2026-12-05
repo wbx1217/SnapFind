@@ -51,9 +51,10 @@ pub fn list_subdirs(path: &str, limit: usize, exclude_names: &[String]) -> Vec<D
         }
     }
     if read_errors > 0 {
-        println!(
-            "[filesearch] list_subdirs {}: skipped {} unreadable entries",
-            path, read_errors
+        crate::log_info!(
+            "list_subdirs {}: skipped {} unreadable entries",
+            path,
+            read_errors
         );
     }
     // into_sorted_vec 已是按排序键升序，无需再排一次。

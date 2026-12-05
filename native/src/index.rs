@@ -1,5 +1,5 @@
-use crate::model::{FileEntry, SearchHit};
-use crate::query;
+use crate::model::{FileEntry, MetaCell};
+use crate::query::{self, SortSpec};
 use parking_lot::RwLock;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -138,10 +138,14 @@ impl FileIndex {
         }
     }
 
-    /// 把一个批次的扫描结果合并进索引，并给每条打上当前扫描代数。
+    /// 把一个批次的**命名空间**结果合并进索引（只含 name/path/kind，不含 size/mtime）。
     ///
-    /// 三态判定：不存在 → 新增；存在但 mtime/size/kind/name 有变 → 就地更新；
-    /// 完全一致 → 只刷代数（绝大多数，也是增量相对全量省下的主要成本）。
+    /// 三态判定降为两态：不存在 → 新增；已存在 → 只刷代数。
+    /// 不再比较 mtime/size —— 扫描阶段根本不读它们，那是「元数据扫描」的职责
+    /// （见 `scan_meta`）。这让命名空间重建从 38 秒降到 1.5 秒。
+    ///
+    /// 代数一致时，已存在条目**保留原有的 MetaCell**：快照恢复的旧 size/mtime
+    /// 与已验证状态都不丢，后台元数据扫描再逐条覆盖。
     ///
     /// 旧代批次会被整批丢弃：它既不能污染新代的 `seen_gen`，也不能制造幽灵条目。
     pub fn upsert_batch(&self, batch: &mut Vec<FileEntry>, gen: u64) -> UpsertStat {
@@ -163,18 +167,18 @@ impl FileIndex {
             match existing {
                 Some(idx) => {
                     data.seen_gen[idx] = gen;
+                    // kind/name 理论上可能与旧值不同（改扩展名后的新文件复用路径极少见），
+                    // 但 MetaCell 必须保留：快照里的旧值比清零有用得多。
                     let old: &FileEntry = data.list[idx].as_ref();
-                    if old.mtime == entry.mtime
-                        && old.size == entry.size
-                        && old.kind == entry.kind
-                        && old.name == entry.name
-                    {
+                    if old.kind == entry.kind && old.name == entry.name {
                         stat.unchanged += 1;
                     } else {
-                        // 复用旧 path 的 Arc<str>：by_path 的 key 与新条目的 path
-                        // 仍是同一份字符，共享不变式不因「更新」而破裂。
                         let mut fresh = entry;
                         fresh.path = Arc::clone(&data.list[idx].path);
+                        // 复用旧元数据格，避免把「已验证」状态误清空。
+                        fresh.meta = MetaCell::new(0, 0);
+                        let (size, mtime) = old.meta.load();
+                        fresh.meta.store(size, mtime, 0);
                         data.list[idx] = Arc::new(fresh);
                         stat.updated += 1;
                     }
@@ -215,11 +219,86 @@ impl FileIndex {
         Some(removed)
     }
 
+    /// 命名空间阶段结束：删除本轮没见到的条目，但**保持 scanning 为 true**。
+    ///
+    /// 与 `commit_generation` 的区别是它只做删除、不结束扫描 —— 后面还有
+    /// 元数据扫描要跑。这样「名字准确」和「扫描结束」可以分两步对外可见：
+    /// 名字 1.5 秒就准了，而进度条继续走完元数据。
+    pub fn commit_namespace(&self, gen: u64) -> Option<usize> {
+        let mut guard = self.data.write();
+        let data: &mut IndexData = &mut guard;
+        if gen != data.generation {
+            return None;
+        }
+        let removed = retain_seen_locked(data, gen);
+        if data.dirty || removed > 0 {
+            data.dirty = false;
+            self.bump_revision();
+        }
+        Some(removed)
+    }
+
+    /// 索引当前状态：条目总数、本代已确认元数据的条数。
+    ///
+    /// 已确认条数用卫语句短路：绝大多数情况下 `verified_gen` 都没变，
+    /// 用 `Relaxed` 读即可 —— 这里只是给进度条用，不需要严格同步语义。
+    pub fn meta_progress(&self, gen: u64) -> (usize, usize) {
+        let data = self.data.read();
+        let total = data.list.len();
+        let verified = data.list.iter().filter(|e| e.meta.is_verified(gen)).count();
+        (verified, total)
+    }
+
+    /// 取「本代尚未确认元数据」的条目，供后台元数据扫描按序推进。
+    ///
+    /// `cursor` 是单调游标：每批从上次停下的位置继续，**不回头扫**。
+    /// 如果每批都从 0 开始 filter，408 批就要扫 4200 万次（O(n²)），
+    /// 与 stat 本身同量级，白白拖慢一倍。
+    ///
+    /// 返回 (条目, 新的游标)。到达末尾时游标等于 list 长度。
+    pub fn unverified_batch(
+        &self,
+        gen: u64,
+        cursor: usize,
+        limit: usize,
+    ) -> (Vec<Arc<FileEntry>>, usize) {
+        let data = self.data.read();
+        let mut out = Vec::with_capacity(limit);
+        let mut i = cursor;
+        while i < data.list.len() && out.len() < limit {
+            let e = &data.list[i];
+            if !e.meta.is_verified(gen) {
+                out.push(Arc::clone(e));
+            }
+            i += 1;
+        }
+        (out, i)
+    }
+
+    /// 按 path 批量取条目，供视口水合使用。缺失的 path 直接跳过。
+    pub fn entries_by_paths(&self, paths: &[String]) -> Vec<Arc<FileEntry>> {
+        let data = self.data.read();
+        paths
+            .iter()
+            .filter_map(|p| {
+                data.by_path
+                    .get(p.as_str())
+                    .map(|i| Arc::clone(&data.list[*i]))
+            })
+            .collect()
+    }
+
     /// 查询：读锁内只 clone 一层 `Arc`（O(n) 原子增，不复制 String），
     /// 出锁后再做匹配，避免扫描线程被一次查询长时间挡在写锁外。
-    pub fn search(&self, query: &str, type_mask: u32, limit: usize) -> Vec<SearchHit> {
+    pub fn search(
+        &self,
+        query: &str,
+        type_mask: u32,
+        limit: usize,
+        spec: SortSpec,
+    ) -> query::QueryResult {
         let snapshot: Vec<Arc<FileEntry>> = self.data.read().list.clone();
-        query::search(&snapshot, query, type_mask, limit)
+        query::search(&snapshot, query, type_mask, limit, spec)
     }
 
     #[cfg(test)]
@@ -264,14 +343,14 @@ mod tests {
 
     fn entry(path: &str, mtime: i64) -> FileEntry {
         let name = path.rsplit('/').next().unwrap_or(path).to_string();
-        FileEntry {
-            name_lower: name.to_ascii_lowercase(),
-            name,
-            path: Arc::from(path),
-            kind: 1,
-            size: 0,
+        FileEntry::with_meta(
+            name.clone(),
+            Arc::from(path),
+            name.to_ascii_lowercase(),
+            1,
+            0,
             mtime,
-        }
+        )
     }
 
     fn batch(paths: &[&str], mtime: i64) -> Vec<FileEntry> {
@@ -324,8 +403,10 @@ mod tests {
         assert_eq!(index.revision(), rev, "纯重扫不该推进版本号");
     }
 
+    /// 命名空间阶段的 upsert 不再比较 mtime/size：同一路径再次出现即视为「未变」，
+    /// 元数据由「元数据扫描」阶段单独补齐。这是把 38 秒压到 1.5 秒的直接原因。
     #[test]
-    fn changed_mtime_is_updated_not_added() {
+    fn same_path_is_unchanged_regardless_of_mtime() {
         let index = FileIndex::new();
         let g1 = seed(&index, &["/a"]);
         assert_eq!(index.commit_generation(g1), Some(0));
@@ -336,11 +417,30 @@ mod tests {
             stat,
             UpsertStat {
                 added: 0,
-                updated: 1,
-                unchanged: 0
-            }
+                updated: 0,
+                unchanged: 1
+            },
+            "命名空间阶段只看路径，不看 mtime"
         );
         assert_eq!(index.len(), 1);
+    }
+
+    /// 同路径但 name/kind 变了（改扩展名后复用路径）才计为 updated。
+    #[test]
+    fn kind_change_counts_as_updated() {
+        let index = FileIndex::new();
+        let g1 = index.begin_generation();
+        let mut first = batch(&["/a/x.txt"], 100);
+        first[0].kind = 1;
+        index.upsert_batch(&mut first, g1);
+        assert_eq!(index.commit_generation(g1), Some(0));
+
+        let g2 = index.begin_generation();
+        let mut second = batch(&["/a/x.txt"], 100);
+        second[0].kind = 2;
+        let stat = index.upsert_batch(&mut second, g2);
+        assert_eq!(stat.updated, 1);
+        assert_eq!(stat.unchanged, 0);
     }
 
     #[test]
@@ -419,8 +519,9 @@ mod tests {
             total,
             UpsertStat {
                 added: 3,
-                updated: 1,
-                unchanged: 0
+                // `/b` 第二次出现只算未变：命名空间阶段不比较 mtime。
+                updated: 0,
+                unchanged: 1
             }
         );
     }

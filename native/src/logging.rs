@@ -1,0 +1,83 @@
+/// Hilog 适配：Rust 的 `println!` 在 OHOS 上不进 hilog，日志会被静默丢弃。
+///
+/// 这里直接调 libhilog 的 `OH_LOG_Print`（NDK 公开符号，`libhilog_ndk.z.so`）。
+/// 只用一个很薄的封装，不引入 `hilog_rust` 之类额外依赖。
+///
+/// 边界编码：domain 用 `LOG_DOMAIN`（0x4F53，与 ArkTS 侧一致），
+/// level 固定 INFO(4)，type 固定 LOG_APP(0)。
+#[cfg(target_os = "linux")]
+mod platform {
+    use std::ffi::CString;
+    use std::os::raw::{c_char, c_int};
+
+    pub const LOG_DOMAIN: u32 = 0x4F53;
+    /// `LogType`：hilog/log.h 里 `LOG_APP = 0`。
+    /// 注意不是 1 —— 传非法枚举值时 hilog 会**静默丢弃**整条日志。
+    const LOG_APP: c_int = 0;
+    /// `LogLevel`：DEBUG=3 / INFO=4 / WARN=5 / ERROR=6 / FATAL=7。
+    const LEVEL_INFO: c_int = 4;
+    const LEVEL_ERROR: c_int = 6;
+
+    extern "C" {
+        fn OH_LOG_Print(
+            type_: c_int,
+            level: c_int,
+            domain: u32,
+            tag: *const c_char,
+            fmt: *const c_char,
+            ...
+        ) -> c_int;
+    }
+
+    /// 打印一行。`%s` 是唯一的格式符，参数是已 `CString` 化的消息体，
+    /// 避免把用户文件名里的 `%` 当成格式符（那会读错栈）。
+    ///
+    /// 用 `%{public}s` 而不是 `%s`：hilog 默认把参数当隐私数据打成 `<private>`，
+    /// 不带 public 标记的日志在正式版本里会整段消失，调试时看不出来。
+    pub fn log(level: c_int, msg: &str) {
+        // 消息里的 NUL 会截断 CString，先替换掉：日志不值得为此 panic。
+        let safe: String = msg.replace('\0', " ");
+        let Ok(body) = CString::new(safe) else {
+            return;
+        };
+        let Ok(tag) = CString::new("FileSearchNative") else {
+            return;
+        };
+        let Ok(fmt) = CString::new("%{public}s") else {
+            return;
+        };
+        // SAFETY: 两个 CString 的生命周期覆盖本次调用；fmt 只有一个 %s，
+        // 与传入的唯一参数匹配。
+        unsafe {
+            OH_LOG_Print(
+                LOG_APP,
+                level,
+                LOG_DOMAIN,
+                tag.as_ptr(),
+                fmt.as_ptr(),
+                body.as_ptr(),
+            );
+        }
+    }
+
+    pub fn info(msg: &str) {
+        log(LEVEL_INFO, msg);
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+mod platform {
+    pub fn info(msg: &str) {
+        println!("[filesearch] {msg}");
+    }
+}
+
+pub use platform::info;
+
+/// 与 `println!` 同形的便捷宏，避免每个调用点都写 `format!`。
+#[macro_export]
+macro_rules! log_info {
+    ($($arg:tt)*) => {
+        $crate::logging::info(&format!($($arg)*))
+    };
+}
