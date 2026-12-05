@@ -28,7 +28,7 @@ struct Index {
   @Provider('pageInfos') pageStack: NavPathStack = new NavPathStack();
   /** 结果列表滚动器：绑定给标题栏，滚动时才触发底色/分割线变化。 */
   private listScroller: Scroller = new Scroller();
-  /** 头部浮层（搜索区 + 玻璃条）的总高，决定列表顶部让出多少。 */
+  /** 头部浮层（搜索区 + 筛选条）的总高，决定列表内容区从哪儿开始。 */
   private readonly headerHeight: number = AppSize.searchHeader;
   /**
    * 目录页「保存并返回」后通知首页重新读配置。
@@ -86,8 +86,9 @@ struct Index {
     HdsNavigation(this.pageStack) {
       // 底层列表 + 顶层头部浮层。
       //
-      // 浮层（搜索区 + 筛选条）现在是一整块不透明底：模糊/玻璃版本已撤掉，
-      // 等有确定目标视觉再做。标题栏仍走 HDS 的材质策略，二者互不影响。
+      // 浮层是一整块不透明底：搜索区与筛选条同色连成一块，列表滚到这儿被干净截断。
+      // 不做模糊/玻璃——在 2in1 模拟器上它要么完全不透明、要么把内容硬切，
+      // 且会让首行的悬停圆角看起来被压掉。标题栏的材质是 HDS 自己的策略，与这里无关。
       Stack({ alignContent: Alignment.Top }) {
         ResultList({
           vm: this.vm,

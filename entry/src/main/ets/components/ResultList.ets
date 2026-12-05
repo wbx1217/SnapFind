@@ -7,13 +7,13 @@ import { SearchViewModel } from '../viewmodel/SearchViewModel';
 import { ResultRow } from './ResultRow';
 
 /**
- * 列表顶部与头部浮层之间留的呼吸位。
+ * 列表顶部与头部之间留的呼吸位。
  *
- * 不留这一截，第一条结果的顶边和浮层底边严丝合缝：悬停时那圈内缩圆角块的上边
- * 直接贴住浮层，看着像第一行被压掉了一截。留白是让「第一行」看起来完整，
- * 不是给浮层让位——让位由 topInset 负责。
+ * 悬停块自带 12vp 圆角，间距必须大于圆角才看得见上沿：
+ * 之前是 8vp，实测首行顶边距筛选条只有 13px（约 7vp），
+ * 圆角上沿被压成一条直线，看起来就是「第一行没有上圆角」。
  */
-const LIST_TOP_GAP: number = AppSpace.sm;
+const LIST_TOP_GAP: number = AppSpace.lg;
 
 @ComponentV2
 export struct ResultList {
@@ -22,11 +22,12 @@ export struct ResultList {
   /** 由首页传入的滚动器，标题栏靠它感知滚动（bindToScrollable）。 */
   @Require @Param listScroller: Scroller;
   /**
-   * 头部浮层高度（搜索框 + 筛选条）。
+   * 头部（搜索区 + 筛选条）总高。
    *
-   * 用「透明 ListItem 占位」而不是 List 的 padding：
-   * padding 区的滚动内容会被列表裁掉，滚过去的行会在 padding 边界上被切断，
-   * 而不是从浮层底下穿过去。占位项会随列表一起滚走。
+   * 用 List 的 contentStartOffset 让出这一截，不再塞一个透明 ListItem 占位：
+   * Repeat 的使用限制明确「滚动容器内不建议同时包含 ListItem 与 Repeat」，
+   * 而占位项还会让 onDataAdd 的下标整体偏移一格（上一轮专门验证过没出事，
+   * 但那是运气，不是契约）。
    */
   @Require @Param topInset: number;
   /**
@@ -80,26 +81,26 @@ export struct ResultList {
       .justifyContent(FlexAlign.Center)
     } else {
       List({ scroller: this.listScroller }) {
-        // 头部让位项：滚动时它会滚出去，结果行随后从浮层底下穿过。
-        ListItem() {
-          Row().width('100%').height(this.topInset + LIST_TOP_GAP)
-        }
-
-        // 键值只取 path：它表达「这是哪一行」，不参与内容判断。
-        // 高亮区间、分割线这些随搜索变化的内容由 ResultItem 的 @Trace 驱动刷新；
-        // 把 query 拼进键值等于每次换筛选都整表重建、滚动位置丢失。
-        LazyForEach(this.vm.dataSource, (item: ResultItem) => {
-          ListItem() {
-            // 分割线由行自己画（最后一行不画）。用 List 的 divider 时，
-            // 它会在「让位项」和第一条结果之间也画一条，那条线正好落在浮层底边，
-            // 看起来就是「第一行上面被横切了一刀」。
-            ResultRow({ item: item })
-          }
-        }, (item: ResultItem) => item.path)
+        // 键值只取 path：它表达「这是哪一行」，不表达「画什么」。
+        // 高亮区间、分割线由 ResultItem 的 @Trace 驱动，换筛选不再整表重建。
+        Repeat<ResultItem>(this.vm.hits)
+          .each((ri: RepeatItem<ResultItem>) => {
+            ListItem() {
+              // 分割线由行自己画（最后一行不画）。用 List 的 divider 时，
+              // 它会在首行上方也画一条，正好压在筛选条底边上。
+              ResultRow({ item: ri.item })
+            }
+          })
+          .key((item: ResultItem): string => item.path)
+          // 懒加载模式：按可视区域 + 预加载区域建节点，500 条不会一次性全建。
+          // 不传参时 totalCount 取数组长度、reusable 默认 true。
+          .virtualScroll()
       }
       .width('100%')
       // Stack 里没有主轴，layoutWeight 不生效，必须显式撑满。
       .height('100%')
+      // 头部让位：内容区从筛选条下方开始，滚动时不会跑到头部浮层上面。
+      .contentStartOffset(this.topInset + LIST_TOP_GAP)
     }
   }
 }

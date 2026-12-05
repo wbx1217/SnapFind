@@ -5,7 +5,7 @@ import { ProgressEvent, SearchHit } from 'libfilesearch.so';
 import { LOG_DOMAIN, LOG_TAG, MAX_RESULTS, PROGRESS_POLL_MS, RESCAN_MIN_INTERVAL_MS, SEARCH_DEBOUNCE_MS } from '../common/constants/AppConfig';
 import { KIND_ALL } from '../common/constants/SearchKinds';
 import { SearchRepository } from '../data/repository/SearchRepository';
-import { ApplyResult, ResultDataSource } from '../data/source/ResultDataSource';
+import { ResultItem } from '../data/model/ResultItem';
 import { ScanConfig } from '../domain/ScanConfig';
 import { ScanRootManager } from '../domain/ScanRootManager';
 import { formatDuration } from '../common/util/FormatUtils';
@@ -39,8 +39,13 @@ export class SearchViewModel {
    * 具体怎么滚由 ResultList 的 @Monitor 负责。
    */
   @Trace scrollResetToken: number = 0;
-  /** 引用恒定，内容变化由 LazyForEach 的增量通知驱动，不需要 @Trace。 */
-  readonly dataSource: ResultDataSource = new ResultDataSource();
+  /**
+   * 当前结果集。整体替换即触发列表刷新，不再需要 IDataSource 与手动通知。
+   *
+   * 探针阶段：每次搜索都构造新对象，先确认 Repeat 的渲染与布局；
+   * 对象复用（同 path 复用、只改 @Trace 区间）留到下一步，避免一次动两个变量。
+   */
+  @Trace hits: ResultItem[] = [];
 
   private rootManager: ScanRootManager | null = null;
   private destroyed: boolean = false;
@@ -273,16 +278,14 @@ export class SearchViewModel {
     );
     // 亚毫秒的搜索会被 Date.now() 抹成 0，抬到 1 才会显示「<1 ms」。
     this.searchCostMs = Math.max(1, Date.now() - startedAt);
-    // 增量应用：同一个 path 的行对象被复用，只有真的变了的内容才触发重绘。
-    const applied: ApplyResult = this.dataSource.apply(hits);
-    this.resultCount = applied.total;
+    // 分割线标志随数组一起构造：Repeat 不会因为末尾增删重建前面的行，
+    // 靠行内 index 判断「我在不在末尾」会留下一条悬空的线。
+    this.hits = hits.map((hit: SearchHit, index: number): ResultItem =>
+      new ResultItem(hit, index < hits.length - 1));
+    this.resultCount = this.hits.length;
     // 用户主动改条件才回顶；扫描推进时保持用户当前的位置。
     if (userInitiated) {
       this.scrollResetToken++;
-    }
-    if (applied.added > 0 || applied.removed > 0) {
-      hilog.info(LOG_DOMAIN, LOG_TAG,
-        `results +${applied.added} -${applied.removed} ~${applied.updated} = ${applied.total}`);
     }
   }
 
