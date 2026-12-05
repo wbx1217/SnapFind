@@ -421,8 +421,13 @@ fn keep_child(
 
 /// 构造**只有命名空间信息**的条目：name / path / name_lower / kind。
 ///
-/// 不读 metadata —— 这是把冷启动从 38 秒降到 1.5 秒的关键。
+/// 不读 metadata —— 这是把冷启动从 38 秒降到 5 秒的关键。
 /// size/mtime 由后续的元数据扫描或视口水合补齐。
+///
+/// 这里**不做微优化**：`to_string_lossy()` 调用两次（一次 name、一次 path）
+/// 看着像浪费，但实测 build 阶段 1.9s 里主因是 208k 次堆分配 + `to_ascii_lowercase`，
+/// 省掉一次 Path→OsStr 转换的收益远小于把一个本来就跨平台正确的实现改坏的风险
+/// （曾经试过按 `rfind('/')` 切 name，在 Windows 上直接把整条路径当成 name）。
 fn name_only_entry(path: &Path, is_dir: bool, errors: &mut ScanErrors) -> Option<FileEntry> {
     let name = match path.file_name() {
         Some(n) => n.to_string_lossy().into_owned(),
@@ -431,6 +436,11 @@ fn name_only_entry(path: &Path, is_dir: bool, errors: &mut ScanErrors) -> Option
             return None;
         }
     };
+    // 空名（如根路径）不入索引，与快照解码侧的处理保持一致。
+    if name.is_empty() {
+        errors.no_name += 1;
+        return None;
+    }
     // ASCII 小写化字节长度不变，保证匹配偏移能精确映射回原文件名。
     let name_lower = name.to_ascii_lowercase();
     let kind = if is_dir {
