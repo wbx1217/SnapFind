@@ -98,3 +98,53 @@ CHANGE 会重新渲染数据对应组件」；但同一份《LazyForEach》指�
 | 悬停未回退 | 三行依次悬停，行带像素均值 243 / 255 / 255，只有当前行亮，无拖影 |
 | 纯逻辑护栏 | `bash tools/check.sh` 90 项全绿（新增 15 项：`planListDiff` / `dedupeByPath` / `sameRanges`） |
 | **未验证** | 扫描期增量。本机热扫仅 504ms，无法在滚动中制造出轮询窗口；需在真机大目录（数万文件）上复测「扫描中滚动不跳」 |
+
+---
+
+## 后续演进：迁移到 Repeat，删除 IDataSource（2026-12-05，commit 5fff331 + 本次）
+
+本 ADR 上面的方案建立在 `LazyForEach` + 手写 `IDataSource` 之上。当天晚些时候按官方
+《Repeat：可复用的循环渲染》重新评估，结论是**换掉实现，保留结论**：
+
+- 「结果身份 = path」「内容变化走 @Trace」「主动回顶 / 被动保持」三条决策不变；
+- 「手写 diff + 增量通知」整段作废——Repeat 自己监听状态数组，按索引对齐 + item 比较，
+  框架负责节点更新/复用；
+- `ResultItem` 继续保留，职责从「LazyForEach 的键值身份」变成「Repeat 的 item 身份 +
+  @Trace 高亮载体」。
+
+### 为什么换
+
+1. **官方使用限制直接命中旧结构**：Repeat 文档写明「滚动容器内只能包含一个 Repeat，
+   不建议同时包含 ListItem、ForEach、LazyForEach」。首行让位一直靠一个透明 `ListItem`
+   占位，属于在违规边缘试探。
+2. **能删 235 行最容易出 bug 的代码**：`planListDiff` + `ResultDataSource` 全部删除，
+   只留 `planMerge`（纯字符串、10 项用例含 200 组伪随机）。
+3. **更新语义更明确**：懒加载模式「键值变化或数据变化都会刷新」；全量加载模式
+   「键值相同即使数据变也不刷新」——后者是坑，所以 `.virtualScroll()` 必写。
+
+### 实现要点
+
+- `ResultList`：`Repeat<ResultItem>(vm.hits).each(...).key(path).virtualScroll()`；
+  头部让位改 `List.contentStartOffset(topInset + 16)`，删掉透明占位项。
+- `SearchViewModel.applyHits`：`planMerge` 给出「复用旧数组哪个下标 / 新建 / 丢弃」，
+  复用时只调 `item.update(hit)`（内部先比较，没变就不写 @Trace）。
+- `showDivider` 在去重之后统一重算，仍写进 `ResultItem` 本身。
+
+### 实测
+
+| 验证项 | 结果 |
+| --- | --- |
+| 复用确实发生 | `pdf` 4 条 `new=0 reuse=4`；`df` 13 条 `reuse=13`；`dfx` 8 条 `reuse=8` |
+| 复用对象上高亮仍刷新 | `df`（2 字符）→ `dfx`（3 字符）8 行全部复用，截图显示高亮变 `dfx` |
+| 新增 + 复用混合 | 退格回 `df`：`new=5 reuse=8 = 13`，5 条 pdf 新建、8 条 dfx 复用 |
+| 空结果往返 | `pdfx` → 0 条空态；退格 → 4 条，无残留 |
+| 首行间距 | 占位项删除后首个 `ListItem` 从 y=457 变 y=700；与筛选条间距 13px → 28px，12vp 圆角完整 |
+| 悬停 | 三行 243 / 255 / 255 依次切换 |
+| 护栏 | 85 项全绿（删 15 项 ListDiff、加 10 项 ResultMerge） |
+
+### 新发现：重新扫描必然回顶
+
+手动「重新扫描」时引擎先清空索引（日志 `results new=0 = 0`），扫完再返回 500 条
+（`new=500`）。列表经历 500 → 0 → 500，`maintainVisibleContentPosition` 在这种路径上
+无效——要保住滚动位置，只能让引擎改成增量扫描（保留旧索引、扫完原子替换）。
+属于 V1 已知缺口，不在本轮范围。

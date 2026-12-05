@@ -21,7 +21,7 @@ const SEEDS = [
   'domain/SelectionDiff.ets',
   'domain/TreeState.ets',
   'domain/RootExpansion.ets',
-  'domain/ListDiff.ets',
+  'domain/ResultMerge.ets',
   'common/util/FormatUtils.ets',
   'common/util/HighlightUtils.ets',
 ];

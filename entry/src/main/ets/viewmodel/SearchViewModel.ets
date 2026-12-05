@@ -6,6 +6,7 @@ import { LOG_DOMAIN, LOG_TAG, MAX_RESULTS, PROGRESS_POLL_MS, RESCAN_MIN_INTERVAL
 import { KIND_ALL } from '../common/constants/SearchKinds';
 import { SearchRepository } from '../data/repository/SearchRepository';
 import { ResultItem } from '../data/model/ResultItem';
+import { MERGE_DROP, MERGE_NEW, planMerge } from '../domain/ResultMerge';
 import { ScanConfig } from '../domain/ScanConfig';
 import { ScanRootManager } from '../domain/ScanRootManager';
 import { formatDuration } from '../common/util/FormatUtils';
@@ -278,15 +279,58 @@ export class SearchViewModel {
     );
     // 亚毫秒的搜索会被 Date.now() 抹成 0，抬到 1 才会显示「<1 ms」。
     this.searchCostMs = Math.max(1, Date.now() - startedAt);
-    // 分割线标志随数组一起构造：Repeat 不会因为末尾增删重建前面的行，
-    // 靠行内 index 判断「我在不在末尾」会留下一条悬空的线。
-    this.hits = hits.map((hit: SearchHit, index: number): ResultItem =>
-      new ResultItem(hit, index < hits.length - 1));
-    this.resultCount = this.hits.length;
+    this.applyHits(hits);
     // 用户主动改条件才回顶；扫描推进时保持用户当前的位置。
     if (userInitiated) {
       this.scrollResetToken++;
     }
+  }
+
+  /**
+   * 把一次搜索结果合并进列表状态，同一个 path 复用同一个 ResultItem。
+   *
+   * 复用的意义不只是省对象：ranges 是 @Trace 字段，复用对象、只改字段，
+   * 才能让 Repeat 判定「item 没变、不重建节点」的同时，靠 V2 属性订阅刷新高亮。
+   * 每次新建对象则会退化成「所有可见行都算变化」，白走一遍节点更新。
+   */
+  private applyHits(hits: SearchHit[]): void {
+    const prevPaths: string[] = this.hits.map((item: ResultItem): string => item.path);
+    const nextPaths: string[] = hits.map((hit: SearchHit): string => hit.path);
+    const plan: number[] = planMerge(prevPaths, nextPaths);
+
+    const next: ResultItem[] = [];
+    let created: number = 0;
+    let reused: number = 0;
+    let dropped: number = 0;
+    for (let i = 0; i < hits.length; i++) {
+      const at: number = plan[i];
+      if (at === MERGE_DROP) {
+        dropped++;
+        continue;
+      }
+      if (at === MERGE_NEW) {
+        created++;
+        next.push(new ResultItem(hits[i], false));
+      } else {
+        // 复用旧对象：只有真的变了的内容才会写 @Trace 字段（update 内部先比较）。
+        reused++;
+        const item: ResultItem = this.hits[at];
+        item.update(hits[i]);
+        next.push(item);
+      }
+    }
+
+    // 分割线单独一趟：丢弃重复项之后长度才最终确定，
+    // 而且 Repeat 不会因为末尾增删重建前面的行，标志必须写进对象本身。
+    for (let i = 0; i < next.length; i++) {
+      next[i].showDivider = i < next.length - 1;
+    }
+
+    this.hits = next;
+    this.resultCount = next.length;
+    // 复用率是这条通路的验收指标：扫描期轮询应当全部 reuse、created=0。
+    hilog.info(LOG_DOMAIN, LOG_TAG,
+      `results new=${created} reuse=${reused} drop=${dropped} = ${next.length}`);
   }
 
   /** 提交扫描参数后开始计时；下一次 observeProgress 看到扫描结束就结算。 */
