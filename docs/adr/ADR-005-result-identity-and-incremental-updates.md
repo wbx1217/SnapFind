@@ -83,7 +83,7 @@ CHANGE 会重新渲染数据对应组件」；但同一份《LazyForEach》指�
 - 已知限制：`List` 里同时存在「头部让位用的透明 `ListItem`」和一个 `LazyForEach`
   （官方建议容器内只放一个 `LazyForEach`）。`onDataAdd(index)` 的下标是否会被让位项偏移，
   必须在真机/模拟器上验证——见下方实测项。
-- 未做：`getResultsSlice` 分页（`MAX_RESULTS=500` 全量返回）；`@Reusable` 节点复用。
+- 未做：`getResultsSlice` 分页（`MAX_RESULTS=200` 全量返回）；`@Reusable` 节点复用。
 
 ## 实测（2026-12-05，2in1 模拟器 3120×2080）
 
@@ -96,7 +96,7 @@ CHANGE 会重新渲染数据对应组件」；但同一份《LazyForEach》指�
 | 主动回顶 | 500 项滚到中段后点「文档」：`+15 -500`，回到顶部，首行完整可见 |
 | 空结果往返 | `zzzz` → `+0 -500 = 0` 空态正常；清空 → `+500 -0 = 500` 列表恢复且停在顶部 |
 | 悬停未回退 | 三行依次悬停，行带像素均值 243 / 255 / 255，只有当前行亮，无拖影 |
-| 纯逻辑护栏 | `bash tools/check.sh` 90 项全绿（新增 15 项：`planListDiff` / `dedupeByPath` / `sameRanges`） |
+| 纯逻辑护栏 | `bash tools/check.sh` 90 项全绿（首次落地 `planListDiff` 时；后续迁 Repeat 后为 85 项，见下节） |
 | **未验证** | 扫描期增量。本机热扫仅 504ms，无法在滚动中制造出轮询窗口；需在真机大目录（数万文件）上复测「扫描中滚动不跳」 |
 
 ---
@@ -142,9 +142,79 @@ CHANGE 会重新渲染数据对应组件」；但同一份《LazyForEach》指�
 | 悬停 | 三行 243 / 255 / 255 依次切换 |
 | 护栏 | 85 项全绿（删 15 项 ListDiff、加 10 项 ResultMerge） |
 
-### 新发现：重新扫描必然回顶
+### 当时发现：重新扫描必然回顶（已在本轮后续修复）
 
-手动「重新扫描」时引擎先清空索引（日志 `results new=0 = 0`），扫完再返回 500 条
-（`new=500`）。列表经历 500 → 0 → 500，`maintainVisibleContentPosition` 在这种路径上
-无效——要保住滚动位置，只能让引擎改成增量扫描（保留旧索引、扫完原子替换）。
-属于 V1 已知缺口，不在本轮范围。
+旧实现里 `start_scan()` 第一件事是 `index.clear()`，日志是
+`results new=0 = 0` → 623ms 后 `results new=500`。列表经历 500 → 0 → 500，
+`maintainVisibleContentPosition` 在这种路径上无效，因为列表真的被清空过一次。
+这一条直接促成了下面的「引擎增量扫描」小节：不清空索引、原地合并、删除收尾提交。
+
+---
+
+## 引擎增量扫描（2026-12-05，Rust 侧，未提交）
+
+### 问题
+
+`start_scan()` 第一件事是 `index.clear()`，索引由 500 → 0 → 500。上面的
+`maintainVisibleContentPosition` 对此无效：列表真的被清空过一次，位置没有锚点。
+而且「清空」与「重扫」之间用户完全搜不到东西，这段时间长度正比于目录规模。
+
+### 决策：`FileIndex` 是 generation / scanning / dirty / revision 的唯一真相源
+
+```
+IndexData {
+    list:      Vec<Arc<FileEntry>>,   // 与 seen_gen 严格同长同序
+    by_path:   HashMap<Arc<str>, usize>,
+    seen_gen:  Vec<u64>,              // 每条在最近一次扫描里被见到的代数
+    generation: u64,                  // 当前生效的扫描代
+    scanning:  bool,
+    dirty:     bool,                  // 本代是否有真实新增/更新
+}
+```
+
+四个状态字段与条目数据放在**同一把 `RwLock` 里**，不再分散在 `engine` 的
+`AtomicU64` + `RwLock<bool>` 上。理由：`scanning` / `generation` 必须和
+「谁有权删条目」一起原子变化，两份状态放在两个同步原语里必然能观察到中间态。
+
+### 代际门禁：三个入口全在同一把写锁内
+
+| 入口 | 写锁内做的事 |
+| --- | --- |
+| `begin_generation()` | `generation += 1`；`scanning = true`；返回新代号。**不清 `dirty`**——上一代被打断时的真实变化要在下次成功收尾时补发布 |
+| `upsert_batch(batch, gen)` | 先复核 `gen == generation`，不等则整批丢弃（返回空 stat 并清空调用方的 batch）；否则逐条三态合并并写 `seen_gen[i] = gen` |
+| `commit_generation(gen)` | 复核代际 → `retain_seen_locked` 删除本轮没见到的 → `scanning = false` → `dirty‖removed` 时发布 revision。**返回 `None` 表示已被换代取代，调用方直接退出**，不删任何条目 |
+
+这一条修的是明确的正确性 bug：旧扫描通过「stale 检查」后被换代，若它的
+`retain_seen(old_gen)` 先跑，会把新扫描刚写入 `seen_gen = new_gen` 的条目全部当垃圾删光，
+并把 `scanning` 误置 false —— UI 显示「扫描完成」但索引为空。触发路径真实可达：
+冷启动扫描未完成时进目录页保存配置 → `updateScanRoots` → 第二次 `start_scan`。
+`index::tests::stale_generation_cannot_delete_newer_entries` 用 `Barrier` 确定性地复现此路径。
+
+### revision：`AtomicU32`，只在成功收尾发布一次
+
+- **类型必须是 u32**：`u64` 经 napi-ohos 会变成 JS `BigInt`，ArkTS 侧比较/序列化都要特殊处理。
+  同理 `count` 用 `u32::try_from(..).unwrap_or(u32::MAX)` 饱和，`size` 用字符串。
+- **只在 `commit_generation` 里 `fetch_add(1)`**：扫描过程中逐批推进会让 ArkTS 的
+  500ms 轮询每次都判「有新结果」，等于把抖动请回来。
+- **纯重扫不推进**：内容完全一致时 `dirty == false && removed == 0`，revision 不变。
+  只有「改名这类条目数不变但内容变了」的场景才需要 revision —— 单看 `count` 会漏掉它。
+
+### 查询路径：`Vec<Arc<FileEntry>>` 出锁后匹配
+
+`search()` 在读锁内只做 `list.clone()`（O(n) 次原子自增，不复制任何字符串），
+出锁后交给 `query::search` 做 memmem 匹配。扫描线程因此不会被一次查询长时间挡在写锁外，
+`SearchHit.entry` 也是 `Arc<FileEntry>`，命中结果不复制条目内容。
+
+排序由 `query::by_recency` 定死（mtime 倒序，同 mtime 按 name 升序），
+**不依赖 `Vec` 里的存储位置**：索引支持原地 upsert 与 `swap_remove`，位置会变，
+若顺序跟着位置走，同一个词搜两次可能得到不同顺序。
+
+### 连带简化
+
+- `engine.rs` 删掉 `AtomicU64 generation` / `RwLock<bool> scanning` 与 4 个转发方法，
+  `status()` 只返回 `(IndexSnapshot, Vec<String>)`，快照由索引一次取齐。
+- `scanner.rs` 的 `ScanErrors { walk, metadata, no_name }` 在收尾日志里一并打印，
+  否则用户只看到「条数偏少」却无从排查。
+- NAPI 的 `ProgressEvent` / `registerProgressCallback` / TSFN 通路全工程零调用方
+  （ArkTS 一直走 `getStatus` 轮询），整条删除，避免误导后来者。
+

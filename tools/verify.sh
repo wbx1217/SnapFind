@@ -27,7 +27,8 @@ step "cold start"
 "$HDC" shell aa force-stop "$BUNDLE" >/dev/null 2>&1
 sleep 1
 "$HDC" shell aa start -a "$ABILITY" -b "$BUNDLE"
-sleep 4
+# 冷启动要等约 6s，4s 时还停在启动屏（白底 + 图标），截图会误判成界面空白。
+sleep 7
 
 step "screenshot"
 "$HDC" shell snapshot_display -f "$REMOTE/v1.jpeg"

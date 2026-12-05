@@ -53,11 +53,11 @@ install_so "$DIST_DIR/x86_64/libfilesearch.so" "$PROJECT_ROOT/entry/libs/x86_64/
 
 echo "[3/3] 校验 index.d.ts"
 # 类型声明由手工维护（entry/src/main/cpp/types/libfilesearch/index.d.ts）：
-# 使用 SearchHit/EngineStatus 等短名，并补齐 ohrs 生成版缺失的 ProgressEvent。
+# 使用 SearchHit/EngineStatus 等短名，并修正 ohrs 生成版对 u64 的映射（size 走字符串）。
 # ohrs 生成版存于 dist/index.d.ts，仅作 ABI 签名核对参考，不自动覆盖。
 DTS="$PROJECT_ROOT/entry/src/main/cpp/types/libfilesearch/index.d.ts"
 if [ -f "$DIST_DIR/index.d.ts" ] && [ -f "$DTS" ]; then
-  for fn in initEngine updateScanRoots registerProgressCallback search getStatus notifyProgress; do
+  for fn in initEngine updateScanRoots search getStatus listSubdirs; do
     if ! grep -q "$fn" "$DTS"; then
       echo "  WARN: index.d.ts 缺少导出函数 $fn，请对照 dist/index.d.ts 补全" >&2
     fi
