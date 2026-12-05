@@ -1,4 +1,5 @@
 use crate::blacklist::is_excluded_name;
+use std::collections::BinaryHeap;
 use std::fs;
 use std::path::Path;
 
@@ -10,20 +11,28 @@ pub struct DirNode {
 
 /// 只列一层子目录，供懒加载目录树使用。
 /// 一次 read_dir 即可拿到类型，不需要对每个条目额外 stat。
-/// `limit` 是展示上限，取"排序后的前 limit 条"，保证多次展开顺序稳定。
+///
+/// 用**有界最大堆**保留排序键最小的 `limit` 项：`read_dir` 的顺序不稳定，
+/// 「先按原序截断再排序」会漏掉字典序最靠前的目录；而全量收集又会在超大目录
+/// 上占满内存。堆的内存上界是 `limit + 1`，同时保证结果真的是排序后的前 limit 条。
 pub fn list_subdirs(path: &str, limit: usize, exclude_names: &[String]) -> Vec<DirNode> {
-    let mut nodes: Vec<DirNode> = Vec::new();
-    // 先按 limit 的若干倍收集，再排序截断；避免超大目录一次性占满内存。
-    let collect_cap = limit.saturating_mul(4).max(limit);
     let dir_path = Path::new(path);
     let Ok(entries) = fs::read_dir(dir_path) else {
-        return nodes;
+        return Vec::new();
     };
-    for entry in entries.flatten() {
-        if nodes.len() >= collect_cap {
-            break;
-        }
+    // (排序键, 名字, 是否置灰)：元组按字典序比较，堆顶即「键最大」的那一项。
+    let mut heap: BinaryHeap<(String, String, bool)> = BinaryHeap::with_capacity(limit + 1);
+    let mut read_errors: usize = 0;
+    for entry in entries {
+        let entry = match entry {
+            Ok(e) => e,
+            Err(_) => {
+                read_errors += 1;
+                continue;
+            }
+        };
         let Ok(file_type) = entry.file_type() else {
+            read_errors += 1;
             continue;
         };
         if !file_type.is_dir() {
@@ -35,27 +44,80 @@ pub fn list_subdirs(path: &str, limit: usize, exclude_names: &[String]) -> Vec<D
             continue;
         }
         let blocked = is_excluded_name(&name, exclude_names);
-        nodes.push(DirNode { name, blocked });
+        let key = name.to_lowercase();
+        heap.push((key, name, blocked));
+        if heap.len() > limit {
+            heap.pop(); // 淘汰当前键最大的一项，留下的始终是最靠前的 limit 个
+        }
     }
-    nodes.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
-    nodes.truncate(limit);
-    nodes
+    if read_errors > 0 {
+        println!(
+            "[filesearch] list_subdirs {}: skipped {} unreadable entries",
+            path, read_errors
+        );
+    }
+    // into_sorted_vec 已是按排序键升序，无需再排一次。
+    heap.into_sorted_vec()
+        .into_iter()
+        .map(|(_, name, blocked)| DirNode { name, blocked })
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::fs::create_dir_all;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
 
-    fn temp_root(tag: &str) -> std::path::PathBuf {
-        let root = std::env::temp_dir().join(format!("filesearch_tree_{tag}"));
-        let _ = fs::remove_dir_all(&root);
+    /// 每个用例独占一个目录，测试结束由 `Drop` 清理。
+    ///
+    /// 目录**不放在系统临时目录**：`cargo test` 起的测试进程在本机（以及 CI 沙箱）里
+    /// 常常没有 `%TEMP%` 写权限，`create_dir` 直接 `PermissionDenied`(Os code 5)。
+    /// 改用 cargo 自己的 target 目录——它是构建产物区，测试进程一定有写权限，
+    /// 且 `cargo clean` 会连带清掉。
+    ///
+    /// 名字再叠 pid + 进程内自增序号 + 纳秒，保证并发用例（`cargo test` 默认多线程）
+    /// 与并列运行的多份 cargo（不同 workspace）都不会撞名。
+    struct TempRoot(std::path::PathBuf);
+
+    impl std::ops::Deref for TempRoot {
+        type Target = std::path::PathBuf;
+        fn deref(&self) -> &Self::Target {
+            &self.0
+        }
+    }
+
+    impl Drop for TempRoot {
+        fn drop(&mut self) {
+            // 清理失败不影响断言结论：目录名唯一，残留不会污染下一次运行。
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// 测试专用根目录：`target/test-tmp`，随 cargo 构建产物一起清理。
+    fn test_scratch_dir() -> std::path::PathBuf {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/test-tmp")
+    }
+
+    fn temp_root(tag: &str) -> TempRoot {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = test_scratch_dir().join(format!(
+            "tree_{tag}_{}_{}_{nanos}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        assert!(!root.exists(), "temp dir name collided: {}", root.display());
         create_dir_all(root.join("Album")).unwrap();
         create_dir_all(root.join("build")).unwrap();
         create_dir_all(root.join(".hidden")).unwrap();
         create_dir_all(root.join("notes")).unwrap();
         fs::write(root.join("readme.txt"), b"x").unwrap();
-        root
+        TempRoot(root)
     }
 
     #[test]
@@ -89,6 +151,30 @@ mod tests {
         let nodes = list_subdirs(root.to_str().unwrap(), 2, &[]);
         assert_eq!(nodes.len(), 2);
         assert_eq!(nodes[0].name, "Album");
+        assert_eq!(nodes[1].name, "build");
+    }
+
+    /// A4 回归：字典序最靠前的目录若在 read_dir 里排得很靠后，也必须被选中。
+    /// 旧实现「先按原序收 4*limit 再排序」在这里会漏掉 aaa。
+    #[test]
+    fn early_alphabetical_dir_is_not_lost_when_created_late() {
+        let root = temp_root("late_aaa");
+        for name in [
+            "m", "n", "o", "p", "q", "r", "s", "t", "u", "v", "w", "x", "y", "z",
+        ] {
+            create_dir_all(root.join(name)).unwrap();
+        }
+        // 最后创建，但字典序最小。
+        create_dir_all(root.join("aaa")).unwrap();
+        let nodes = list_subdirs(root.to_str().unwrap(), 3, &[]);
+        let names: Vec<&str> = nodes.iter().map(|n| n.name.as_str()).collect();
+        assert_eq!(names, vec!["aaa", "Album", "build"]);
+    }
+
+    #[test]
+    fn zero_limit_returns_empty() {
+        let root = temp_root("zero_limit");
+        assert!(list_subdirs(root.to_str().unwrap(), 0, &[]).is_empty());
     }
 
     #[test]
