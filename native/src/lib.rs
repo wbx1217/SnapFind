@@ -10,5 +10,6 @@ mod model;
 mod napi_api;
 mod query;
 mod scanner;
+mod snapshot;
 mod text;
 mod tree;

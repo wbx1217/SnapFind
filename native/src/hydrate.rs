@@ -40,6 +40,10 @@ pub fn hydrate(entries: &[Arc<FileEntry>], gen: u64) -> Vec<Hydrated> {
             None => {
                 // stat 失败（文件刚被删、权限不足）：保留原值，标记未确认，
                 // 由 UI 决定显示旧值还是占位符。绝不写 0 覆盖掉可能有效的旧值。
+                //
+                // 但必须推进代际：否则这条会永远留在「未确认」集合里，
+                // UI 每次滚动都把它重新送上来重试（与 scanner::stat_batch 对齐）。
+                entry.meta.mark_failed(gen);
                 let (size, mtime) = entry.meta.load();
                 out.push(Hydrated {
                     entry: Arc::clone(entry),

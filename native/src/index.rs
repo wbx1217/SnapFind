@@ -175,9 +175,11 @@ impl FileIndex {
                     } else {
                         let mut fresh = entry;
                         fresh.path = Arc::clone(&data.list[idx].path);
-                        // 复用旧元数据格，避免把「已验证」状态误清空。
-                        fresh.meta = MetaCell::new(0, 0);
+                        // 保留旧值，但把确认状态重置（走 store(.., 0) 而不是搬运 verified_gen）：
+                        // name/kind 已经变了，说明这条不是「同一个文件」了，
+                        // 上一轮 stat 出来的 size/mtime 不该继续被当作已验证。
                         let (size, mtime) = old.meta.load();
+                        fresh.meta = MetaCell::new(0, 0);
                         fresh.meta.store(size, mtime, 0);
                         data.list[idx] = Arc::new(fresh);
                         stat.updated += 1;
@@ -273,6 +275,36 @@ impl FileIndex {
             i += 1;
         }
         (out, i)
+    }
+
+    /// 把快照恢复的条目灌进索引。
+    ///
+    /// 只在冷启动、索引还空时调用。所有条目的 `verified_gen` 都是 0，
+    /// 因此紧接其后的 `begin_generation` 会让它们全部处于「未确认」状态，
+    /// 由扫描阶段逐条覆盖 —— 快照里的 size/mtime 只是先给 UI 垫着的草稿。
+    ///
+    /// 重复 path 直接跳过（快照损坏时可能出现，不值得为此丢整份缓存）。
+    pub fn restore(&self, entries: Vec<FileEntry>) {
+        let mut guard = self.data.write();
+        let data: &mut IndexData = &mut guard;
+        data.list.reserve(entries.len());
+        data.by_path.reserve(entries.len());
+        data.seen_gen.reserve(entries.len());
+        for entry in entries {
+            if data.by_path.contains_key(entry.path.as_ref()) {
+                continue;
+            }
+            let idx = data.list.len();
+            data.by_path.insert(Arc::clone(&entry.path), idx);
+            data.list.push(Arc::new(entry));
+            // seen_gen = 0：本轮扫描还没见过它们，收尾时若仍为 0 会被删掉。
+            data.seen_gen.push(0);
+        }
+    }
+
+    /// 拷贝一份 `Arc` 列表，供快照序列化使用（排序与写盘都在锁外做）。
+    pub fn snapshot_all(&self) -> Vec<Arc<FileEntry>> {
+        self.data.read().list.clone()
     }
 
     /// 按 path 批量取条目，供视口水合使用。缺失的 path 直接跳过。

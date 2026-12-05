@@ -5,7 +5,12 @@
 ///
 /// 边界编码：domain 用 `LOG_DOMAIN`（0x4F53，与 ArkTS 侧一致），
 /// level 固定 INFO(4)，type 固定 LOG_APP(0)。
-#[cfg(target_os = "linux")]
+///
+/// 用 `target_env = "ohos"` 而不是 `target_os = "linux"`：OHOS 目标的
+/// `cfg(target_os)` 就是 `"linux"`，两者无法区分。若这里用 target_os 判断，
+/// 在真正的 Linux 主机上跑 `cargo test` 会选中带 `OH_LOG_Print` 的分支，
+/// 而 build.rs 只在 `TARGET.ends_with("-ohos")` 时链接 hilog → 链接失败。
+#[cfg(ohos_target)]
 mod platform {
     use std::ffi::CString;
     use std::os::raw::{c_char, c_int};
@@ -65,7 +70,7 @@ mod platform {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(ohos_target))]
 mod platform {
     pub fn info(msg: &str) {
         println!("[filesearch] {msg}");

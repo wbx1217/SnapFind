@@ -25,6 +25,9 @@ pub struct ScanJob {
     exclude_paths: Vec<String>,
     index: Arc<FileIndex>,
     gen: u64,
+    /// 扫描成功收尾后的通知。用于触发快照落盘；
+    /// 用回调而不是直接持有 engine 引用，避免 scanner ↔ engine 模块环。
+    on_done: Option<Box<dyn Fn() + Send + Sync>>,
 }
 
 /// 命名空间阶段被静默降级的错误计数。索引仍照常产出，但收尾日志要留下诊断信号，
@@ -68,7 +71,14 @@ impl ScanJob {
             exclude_paths,
             index,
             gen,
+            on_done: None,
         }
+    }
+
+    /// 设置扫描成功收尾后的回调（用于触发快照落盘）。
+    pub fn with_done_callback(mut self, cb: Box<dyn Fn() + Send + Sync>) -> Self {
+        self.on_done = Some(cb);
+        self
     }
 
     /// 线程创建失败返回 `Err`，绝不 panic：调用链经过 NAPI 的 extern "C" 边界。
@@ -80,9 +90,16 @@ impl ScanJob {
     }
 
     fn run(self) {
+        // 兜底：无论正常返回、提前 return 还是 panic 展开，都保证 scanning 被复位。
+        // 线程是 detached 的，没有 join，一旦中途 panic 而没人复位，
+        // UI 会永远停在「正在校准 45%」且 progress 不再变化。
+        let mut guard = ScanGuard::new(&self.index, self.gen);
+
+        // 把 on_done 提前取出：后面 self 会被部分移动（借用 self.gen 等）。
+        let on_done = self.on_done.as_ref();
         // 阶段 1：只 readdir，建出全部名字。1.5 秒级，体积决定「能不能搜到」。
         let Some(ns) = self.scan_namespace() else {
-            return; // 已被换代，直接退出，不碰任何状态
+            return; // 已被换代或无可遍历根，直接退出，不碰任何状态
         };
         crate::log_info!(
             "namespace gen={} +{} ~{} ={} -{} err(walk={} name={}) => {} in {}ms",
@@ -111,12 +128,54 @@ impl ScanJob {
 
         // 收尾：复位 scanning、发布 revision。代际复核在同一把写锁内完成。
         if self.index.commit_generation(self.gen).is_some() {
+            // commit 已经复位过 scanning，守卫不必再动。
+            guard.finished = true;
             crate::log_info!("scan gen={} done => {} entries", self.gen, self.index.len());
+            // 扫描完全结束才落盘：此时名字与元数据都是本轮真值，
+            // 下次启动读到的草稿最准确。中途落盘会存下半成品。
+            //
+            // 用回调而不是直接调 engine：scanner 与 engine 是互相引用的关系，
+            // 让 scanner 依赖 engine 会形成模块环。
+            if let Some(cb) = on_done {
+                cb();
+            }
         }
     }
+}
 
-    /// 当前代是否已被更新的扫描取代。正确性不依赖它（写锁内有门禁），
-    /// 只用来尽早退出省 I/O，所以只在根目录与批次边界查。
+/// 扫描线程的兜底复位：`scanning` 绝不能永久留在 true。
+///
+/// 正常收尾走 `commit_generation`（它会复位），此时把 `finished` 置位；
+/// 其他任何路径（提前 return、panic 展开）都靠 Drop 调 `abort_generation`。
+/// `abort_generation` 本身有代际检查，旧代不会误清新代的状态。
+struct ScanGuard {
+    index: Arc<FileIndex>,
+    gen: u64,
+    finished: bool,
+}
+
+impl Drop for ScanGuard {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.index.abort_generation(self.gen);
+        }
+    }
+}
+
+/// 允许扫描的 `spawn` 在构造前移动 index。
+impl ScanGuard {
+    fn new(index: &Arc<FileIndex>, gen: u64) -> Self {
+        Self {
+            index: Arc::clone(index),
+            gen,
+            finished: false,
+        }
+    }
+}
+
+/// 当前代是否已被更新的扫描取代。正确性不依赖它（写锁内有门禁），
+/// 只用来尽早退出省 I/O，所以只在根目录与批次边界查。
+impl ScanJob {
     fn is_stale(&self) -> bool {
         self.gen != self.index.generation()
     }
@@ -138,14 +197,18 @@ impl ScanJob {
         let mut t_build = std::time::Duration::ZERO;
         let mut t_upsert = std::time::Duration::ZERO;
 
+        let mut walked_roots = 0usize;
         for root in &self.roots {
             if self.is_stale() {
                 return None;
             }
             let root_path = Path::new(root);
             if !root_path.is_dir() {
+                // 计数而不是静默跳过：日志要能回答「为什么一条都没扫到」。
+                errors.walk += 1;
                 continue;
             }
+            walked_roots += 1;
             let names = Arc::clone(&exclude_names);
             let paths = Arc::clone(&exclude_paths);
             for walk_result in jwalk::WalkDir::new(root_path)
@@ -192,6 +255,22 @@ impl ScanJob {
         let t2 = std::time::Instant::now();
         stat.merge(self.index.upsert_batch(&mut batch, self.gen));
         t_upsert += t2.elapsed();
+
+        // 一个可遍历的根都没有：保留旧索引，绝不提交。
+        //
+        // 否则 commit_namespace 会把所有 seen_gen != 本轮 的条目全删（20 万条），
+        // 接着 on_done 再把空索引写盘 —— 连快照一起毁掉，下次冷启动也救不回来。
+        // 触发场景很现实：SD 卡未挂载、授权被撤销、用户把目录全取消。
+        if walked_roots == 0 {
+            crate::log_info!(
+                "namespace gen={} aborted: no walkable root (skipped={})",
+                self.gen,
+                errors.walk
+            );
+            // 复位 scanning，UI 不会永远转圈；旧索引原样保留。
+            self.index.abort_generation(self.gen);
+            return None;
+        }
 
         // 删除本轮没见到的条目。只删不结束扫描：元数据阶段还要继续跑。
         let removed = self.index.commit_namespace(self.gen)?;

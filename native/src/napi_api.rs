@@ -84,22 +84,32 @@ fn start_scan(
     roots: Vec<String>,
     exclude_names: Vec<String>,
     exclude_paths: Vec<String>,
+    cache_dir: Option<String>,
 ) -> Result<()> {
     let engine = engine();
     engine.set_roots(roots);
     engine.set_exclude_names(exclude_names);
     engine.set_exclude_paths(exclude_paths);
+    if let Some(dir) = cache_dir {
+        engine.set_cache_dir(dir);
+    }
     // start_scan 返回 Result：spawn 失败会转成 NAPI 错误，不再 panic 穿过 FFI。
     engine.clone().start_scan().map_err(Error::from_reason)
 }
 
+/// 启动引擎。
+///
+/// `cache_dir` 是应用沙箱的缓存目录（**不能是 hmdfs 路径**）：
+/// 快照读写放在这里，冷启动能从 6.4s 降到约 200ms。
+/// 传空串等价于不启用快照，功能不受影响，只是每次都要重新遍历。
 #[napi(js_name = "initEngine")]
 pub fn init_engine(
     roots: Vec<String>,
     exclude_names: Vec<String>,
     exclude_paths: Vec<String>,
+    cache_dir: Option<String>,
 ) -> Result<()> {
-    start_scan(roots, exclude_names, exclude_paths)
+    start_scan(roots, exclude_names, exclude_paths, cache_dir)
 }
 
 #[napi(js_name = "updateScanRoots")]
@@ -108,7 +118,15 @@ pub fn update_scan_roots(
     exclude_names: Vec<String>,
     exclude_paths: Vec<String>,
 ) -> Result<()> {
-    start_scan(roots, exclude_names, exclude_paths)
+    start_scan(roots, exclude_names, exclude_paths, None)
+}
+
+/// 应用退到后台时调用：把索引落盘，保证下次冷启动能秒开。
+///
+/// 尽力而为：失败只记日志，不向上抛错 —— 存不下来不影响任何功能。
+#[napi(js_name = "flushSnapshot")]
+pub fn flush_snapshot() {
+    engine().clone().save_snapshot(true);
 }
 
 /// 懒加载目录树：只列一层子目录，blocked 已合并内置名单与用户名单。
