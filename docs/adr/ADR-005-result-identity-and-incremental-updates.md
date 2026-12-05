@@ -1,0 +1,100 @@
+# ADR-005：结果列表用 path 作身份，改为增量通知
+
+- 状态：Accepted
+- 日期：2026-12-05
+- 关联：ADR-004（V2 状态管理）；`docs/GLOSSARY.md` 的「结果身份」「增量通知」
+
+## 背景
+
+`ResultList` 的 `LazyForEach` 键值是 `` `${hit.path}|${vm.query}|${vm.activeMask}` ``，
+数据源只有一个 `setData()`，每次都调 `onDataReloaded()`。三个后果：
+
+1. **换筛选 = 整表重建**。键值里带 query/mask，任何一次条件变化都会让所有键值失效，
+   `LazyForEach` 全部重新走 `itemGenerator`，滚动位置被顶回顶部。
+2. **扫描期间每 500ms 重建一次**。`SearchViewModel.startProgressPolling()` 每 500ms
+   发现 `indexedCount` 变化就重搜并 `setData`，索引没扫完之前列表根本没法往下翻。
+3. **键值语义被污染**。键值本应回答「这是哪一行」，现在被用来回答「这一行该画什么」，
+   两件事混在一个字符串里，后面想加任何随搜索变化的内容都要继续往键值里拼。
+
+## 决策
+
+### 1. 键值只取 `path`
+
+`LazyForEach(dataSource, item => ..., item => item.path)`。
+
+前提是「同一时刻结果集内 path 唯一」。上游 `最小根集合归一化` 已经保证不会父子同传，
+但身份唯一性是列表的命门，不能只靠上游：`ResultDataSource.apply()` 入口再做一次
+`dedupeByPath`（保留首个）。上游漏一个的后果从「键值冲突、行错乱」降级为「少一条」。
+
+### 2. 内容变化交给 `@ObservedV2` + `@Trace`，不靠键值
+
+新增 `data/model/ResultItem.ets`：`readonly path` + `@Trace hit` + `@Trace ranges`
++ `@Trace showDivider`。同一个 path 的行对象被复用，只更新真的变了的字段。
+
+官方依据（HarmonyOS 官方文档，经鸿蒙知识库 MCP 检索）：
+
+- 《LazyForEach》使用限制原文：「LazyForEach 依赖生成的键值判断是否刷新子组件，**键值不变则不触发刷新**」；
+  键值生成函数说明：「修改数据源中的一个数据项若不影响其生成的键值，则对应组件不会被更新」。
+  → 所以「键值降为 path」必须同时给出另一条刷新通路，否则高亮会静默失效。
+- 《@ObservedV2 装饰器和 @Trace 装饰器》：「@ObservedV2 与 @Trace 配套使用……
+  被 @Trace 装饰的属性变化时，会触发该属性绑定的 UI 组件刷新」。
+- 《@Param 装饰器》示例注释：「允许在子组件中更改对象中属性……当属性被 @Trace 装饰时，
+  可观测到对应 UI 刷新」——@Param 传引用，子组件读到的 `@Trace` 字段变化能驱动自身重绘。
+
+**放弃的备选：保留裸 `SearchHit` + `notifyDataChange` 刷新。**
+官方 FAQ《LazyForEach 懒加载界面不刷新问题定位》给的方案一是「把 RELOAD 换成 CHANGE，
+CHANGE 会重新渲染数据对应组件」；但同一份《LazyForEach》指南的使用限制又写着
+「使用 onDataChange 更新 UI 时，需要生成不同于原来的键值来触发组件刷新」。
+两处表述互相冲突，赌错的表现是「高亮不刷新且没有任何报错」——这个坑本工程已经踩过一次。
+`@Trace` 那条路径有明确的属性级观测定义，不依赖框架对「键值未变时 CHANGE 是否重建」的隐式行为。
+
+### 3. 增量粒度：只做 insert / delete，不做 move
+
+差异计算在 `domain/ListDiff.ets`（纯函数，`planListDiff(prev, next)` 返回可顺序执行的操作），
+数据源只负责 `splice` + 通知。
+
+不实现 `onDataMove` 的理由：唯一会真正改变相对顺序的场景是**空查询下的 mtime 重排**
+（非空查询按扫描插入顺序返回，扫描期间是纯尾部追加）。`onDataMove` 需要正确的 from/to 映射，
+算错一次就是整表错位；用「先删后插」表达同样的结果，代价只是被移动的行重建一次。
+`cases/listdiff.test.ts` 里用 200 组伪随机用例断言「应用操作后的数组 === 目标数组」，
+把下标在连续 splice 中失效这类错误挡在提交前。
+
+操作数 ≥ 120 时退回 `onDataReloaded()`：这个量级意味着结果集几乎全换（用户刚改条件），
+此时回顶本来就是预期行为，逐条通知反而更贵。重载之所以安全，是因为内容已由 `@Trace` 驱动，
+键值相同的老节点即使被复用，显示的也是更新后的 `ranges`。
+
+### 4. 分割线标志由数据源维护
+
+原实现 `dividerVisible: index < resultCount - 1` 由列表 builder 传入。键值降为 path 之后，
+「后面多了一行」不会让前面的行重建，旧行会留着一条悬空的分割线。
+因此 `showDivider` 挪进 `ResultItem`，由 `apply()` 在结构稳定后按位置写一次，只写真的变了的项。
+
+### 5. 回顶是业务判断，放在 ViewModel
+
+`SearchViewModel` 暴露 `@Trace scrollResetToken`：用户主动改关键词/筛选 → +1；
+引擎推进（扫描增量、500ms 轮询）→ 不动。`ResultList` 用 `@Monitor('scrollResetToken')`
+调 `scrollToIndex(0)`。ViewModel 不持有 `Scroller`（渲染层的东西不进 ViewModel）。
+
+## 后果
+
+- 扫描期间可以正常滚动、悬停、看高亮，列表不再每半秒重排。
+- 换关键词/筛选回顶部；扫描增量保持位置。两者都由 `doSearch(userInitiated)` 区分。
+- `ResultItem` 的 `update()` 返回「是否真的变了」，避免扫描期间对整屏行重复赋 `@Trace` 字段。
+- 已知限制：`List` 里同时存在「头部让位用的透明 `ListItem`」和一个 `LazyForEach`
+  （官方建议容器内只放一个 `LazyForEach`）。`onDataAdd(index)` 的下标是否会被让位项偏移，
+  必须在真机/模拟器上验证——见下方实测项。
+- 未做：`getResultsSlice` 分页（`MAX_RESULTS=500` 全量返回）；`@Reusable` 节点复用。
+
+## 实测（2026-12-05，2in1 模拟器 3120×2080）
+
+| 验证项 | 结果 |
+| --- | --- |
+| 键值降为 path 后高亮仍刷新 | 13 项（`df`）→ 追加 `x` 变 `dfx`：日志 `+0 -5 ~8 = 8`，删 5 行、8 行区间由 `df` 变 `dfx`，无残留旧行 |
+| 反向回退（重新插入） | 退格回 `df`：`+5 -0 ~8 = 13`，5 行按原位置插回第 5..9 位，高亮回到 2 字符 |
+| 占位项是否偏移 `onDataAdd` 下标 | 未偏移：插入位置与 Rust 返回顺序一致，没有整体错位一格 |
+| 分割线标志 | 4 项结果时 3 条分割线，最后一行下方无线；`500 → 4` 的整体重载路径同样正确 |
+| 主动回顶 | 500 项滚到中段后点「文档」：`+15 -500`，回到顶部，首行完整可见 |
+| 空结果往返 | `zzzz` → `+0 -500 = 0` 空态正常；清空 → `+500 -0 = 500` 列表恢复且停在顶部 |
+| 悬停未回退 | 三行依次悬停，行带像素均值 243 / 255 / 255，只有当前行亮，无拖影 |
+| 纯逻辑护栏 | `bash tools/check.sh` 90 项全绿（新增 15 项：`planListDiff` / `dedupeByPath` / `sameRanges`） |
+| **未验证** | 扫描期增量。本机热扫仅 504ms，无法在滚动中制造出轮询窗口；需在真机大目录（数万文件）上复测「扫描中滚动不跳」 |

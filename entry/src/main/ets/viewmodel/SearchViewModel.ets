@@ -5,7 +5,7 @@ import { ProgressEvent, SearchHit } from 'libfilesearch.so';
 import { LOG_DOMAIN, LOG_TAG, MAX_RESULTS, PROGRESS_POLL_MS, RESCAN_MIN_INTERVAL_MS, SEARCH_DEBOUNCE_MS } from '../common/constants/AppConfig';
 import { KIND_ALL } from '../common/constants/SearchKinds';
 import { SearchRepository } from '../data/repository/SearchRepository';
-import { ResultDataSource } from '../data/source/ResultDataSource';
+import { ApplyResult, ResultDataSource } from '../data/source/ResultDataSource';
 import { ScanConfig } from '../domain/ScanConfig';
 import { ScanRootManager } from '../domain/ScanRootManager';
 import { formatDuration } from '../common/util/FormatUtils';
@@ -30,7 +30,16 @@ export class SearchViewModel {
   @Trace authorized: boolean = false;
   @Trace authorizedPath: string = '';
   @Trace selectedCount: number = 0;
-  /** 引用恒定，内容变化由 LazyForEach 的 notifyDataReload 驱动，不需要 @Trace。 */
+  /**
+   * 「把列表滚回顶部」的信号。
+   *
+   * ViewModel 不持有 Scroller（那是渲染层的东西），只表达业务判断：
+   * 用户主动改了搜索条件 → 结果集整个换掉，停在原位没有意义 → 令牌 +1；
+   * 引擎推进（扫描增量、轮询重查）→ 令牌不动，列表原地保持。
+   * 具体怎么滚由 ResultList 的 @Monitor 负责。
+   */
+  @Trace scrollResetToken: number = 0;
+  /** 引用恒定，内容变化由 LazyForEach 的增量通知驱动，不需要 @Trace。 */
   readonly dataSource: ResultDataSource = new ResultDataSource();
 
   private rootManager: ScanRootManager | null = null;
@@ -104,7 +113,7 @@ export class SearchViewModel {
 
   onFilterChanged(mask: number): void {
     this.activeMask = mask;
-    this.doSearch();
+    this.doSearch(true);
   }
 
   /**
@@ -255,7 +264,7 @@ export class SearchViewModel {
     }, PROGRESS_POLL_MS) as number;
   }
 
-  private doSearch(): void {
+  private doSearch(userInitiated: boolean = false): void {
     const startedAt: number = Date.now();
     const hits: SearchHit[] = SearchRepository.search(
       this.query.trim(),
@@ -264,8 +273,17 @@ export class SearchViewModel {
     );
     // 亚毫秒的搜索会被 Date.now() 抹成 0，抬到 1 才会显示「<1 ms」。
     this.searchCostMs = Math.max(1, Date.now() - startedAt);
-    this.dataSource.setData(hits);
-    this.resultCount = hits.length;
+    // 增量应用：同一个 path 的行对象被复用，只有真的变了的内容才触发重绘。
+    const applied: ApplyResult = this.dataSource.apply(hits);
+    this.resultCount = applied.total;
+    // 用户主动改条件才回顶；扫描推进时保持用户当前的位置。
+    if (userInitiated) {
+      this.scrollResetToken++;
+    }
+    if (applied.added > 0 || applied.removed > 0) {
+      hilog.info(LOG_DOMAIN, LOG_TAG,
+        `results +${applied.added} -${applied.removed} ~${applied.updated} = ${applied.total}`);
+    }
   }
 
   /** 提交扫描参数后开始计时；下一次 observeProgress 看到扫描结束就结算。 */
@@ -303,7 +321,7 @@ export class SearchViewModel {
       clearTimeout(this.searchTimer);
     }
     this.searchTimer = setTimeout(() => {
-      this.doSearch();
+      this.doSearch(true);
     }, SEARCH_DEBOUNCE_MS) as number;
   }
 }

@@ -1,4 +1,4 @@
-import { SearchHit } from 'libfilesearch.so';
+import { ResultItem } from '../data/model/ResultItem';
 import { KIND_FOLDER } from '../common/constants/SearchKinds';
 import { HighlightSegment } from '../common/model/SearchModels';
 import { AppColor, AppRadius, AppSize, AppSpace, AppText } from '../common/theme/AppTheme';
@@ -23,12 +23,13 @@ const HOVER_FADE_OUT_MS: number = 0;
  * 单独成组件只是为了把悬停状态关在这一行里：@Local 变化只重绘本组件，
  * 不会牵动列表或 ViewModel；写在 @Builder 里就没有这个作用域，
  * 只能退回系统的 hoverEffect（即上面的问题）。
+ *
+ * 入参是 ResultItem 而不是裸 SearchHit：它带着 @Trace，高亮区间变化时
+ * 只重绘这一行，不需要换掉 LazyForEach 的键值（换键值等于整表重建）。
  */
 @ComponentV2
 export struct ResultRow {
-  @Require @Param hit: SearchHit;
-  /** 是否画底部分割线。最后一行不画，否则列表末尾会挂一条悬空的线。 */
-  @Param dividerVisible: boolean = true;
+  @Require @Param item: ResultItem;
 
   @Local hovered: boolean = false;
 
@@ -42,7 +43,7 @@ export struct ResultRow {
         // 图标只用强制弱色（icon_secondary），不按类型上彩色——彩色图标堆在一起
         // 是界面显「俗」最快的办法。
         Stack() {
-          SymbolGlyph(kindSymbol(this.hit.kind))
+          SymbolGlyph(kindSymbol(this.item.hit.kind))
             .fontSize(20)
             .fontColor([AppColor.iconSecondary])
         }
@@ -53,7 +54,7 @@ export struct ResultRow {
 
         Column({ space: 2 }) {
           Text() {
-            ForEach(buildHighlightSegments(this.hit.name, this.hit.ranges),
+            ForEach(buildHighlightSegments(this.item.hit.name, this.item.ranges),
               (segment: HighlightSegment, idx: number) => {
                 Span(segment.text)
                   .fontColor(segment.highlight ? AppColor.textEmphasize : AppColor.textPrimary)
@@ -65,7 +66,7 @@ export struct ResultRow {
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
 
-          Text(this.hit.path)
+          Text(this.item.hit.path)
             .fontSize(AppText.caption)
             .fontColor(AppColor.textSecondary)
             .maxLines(1)
@@ -79,13 +80,13 @@ export struct ResultRow {
         // 目录不显示大小：Rust 侧 size 取的是 metadata.len()，目录拿到的是 inode 大小
         // （4 KB 这类值），对用户是纯误导。时间对目录同样有意义（目录内最后变更时间），保留。
         Column({ space: 2 }) {
-          if ((this.hit.kind & KIND_FOLDER) === 0) {
-            Text(formatSize(this.hit.size))
+          if ((this.item.hit.kind & KIND_FOLDER) === 0) {
+            Text(formatSize(this.item.hit.size))
               .fontSize(AppText.caption)
               .fontColor(AppColor.textTertiary)
           }
-          if (this.hit.mtime > 0) {
-            Text(formatMtime(this.hit.mtime))
+          if (this.item.hit.mtime > 0) {
+            Text(formatMtime(this.item.hit.mtime))
               .fontSize(AppText.caption)
               .fontColor(AppColor.textTertiary)
           }
@@ -104,7 +105,10 @@ export struct ResultRow {
       //
       // 缩进到 gutter 而不是「文字起点」：每行都有前置图标，
       // 线跳过图标会让一行看起来被切成两半（图标下面无线、文字下面有线）。
-      if (this.dividerVisible) {
+      //
+      // 「是不是最后一行」不在这里判断：LazyForEach 的行不会因为后面多了/少了行而重建，
+      // 用 index 判断会留下一条悬空的线。标志由数据源维护。
+      if (this.item.showDivider) {
         Divider()
           .width('100%')
           .strokeWidth(0.5)

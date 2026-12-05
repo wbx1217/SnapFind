@@ -89,7 +89,12 @@ struct Index {
       // 浮层（搜索区 + 筛选条）现在是一整块不透明底：模糊/玻璃版本已撤掉，
       // 等有确定目标视觉再做。标题栏仍走 HDS 的材质策略，二者互不影响。
       Stack({ alignContent: Alignment.Top }) {
-        ResultList({ vm: this.vm, listScroller: this.listScroller, topInset: this.headerHeight })
+        ResultList({
+          vm: this.vm,
+          listScroller: this.listScroller,
+          topInset: this.headerHeight,
+          scrollResetToken: this.vm.scrollResetToken,
+        })
 
         Column() {
           // 不透明区：搜索框连同它的留白，背后不留缝，列表不会从这儿透出来。
