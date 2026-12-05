@@ -37,7 +37,10 @@ mod tests {
 
     #[test]
     fn ignores_partial_and_path_like_input() {
-        assert!(!is_excluded_name("node_modules_backup", &names(&["node_modules"])));
+        assert!(!is_excluded_name(
+            "node_modules_backup",
+            &names(&["node_modules"])
+        ));
         assert!(!is_excluded_name("mybuild", &names(&["build"])));
         assert!(!is_excluded_name("/a/b/build", &names(&["build"])));
     }
