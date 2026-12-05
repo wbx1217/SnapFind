@@ -61,7 +61,8 @@ export interface FileMeta {
   verified: boolean;
 }
 
-export function initEngine(roots: string[], excludeNames: string[], excludePaths: string[]): void;
+export function initEngine(roots: string[], excludeNames: string[], excludePaths: string[], cacheDir: string): void;
+export function flushSnapshot(): void;
 export function updateScanRoots(roots: string[], excludeNames: string[], excludePaths: string[]): void;
 /**
  * 搜索。
@@ -81,7 +82,8 @@ export function getStatus(): EngineStatus;
 export function listSubdirs(path: string, limit: number, excludeNames: string[]): DirNode[];
 
 declare const engine: {
-  initEngine(roots: string[], excludeNames: string[], excludePaths: string[]): void;
+  initEngine(roots: string[], excludeNames: string[], excludePaths: string[], cacheDir: string): void;
+  flushSnapshot(): void;
   updateScanRoots(roots: string[], excludeNames: string[], excludePaths: string[]): void;
   search(
     query: string,

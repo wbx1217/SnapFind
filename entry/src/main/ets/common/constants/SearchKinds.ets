@@ -47,11 +47,17 @@ export class SortOrder {
 
   static decode(raw: string, fallback: SortOrder): SortOrder {
     const parts: string[] = raw.split(':');
-    if (parts.length !== 2) {
+    // 空串必须排除：`Number('') === 0` 恰好等于 SORT_NAME，
+    // 不加这层会让 ":" 解成「名称降序」而不是 fallback。
+    if (parts.length !== 2 || parts[0].length === 0 || parts[1].length === 0) {
       return fallback;
     }
     const field: number = Number(parts[0]);
     if (field !== SORT_NAME && field !== SORT_MTIME && field !== SORT_SIZE) {
+      return fallback;
+    }
+    // 方向只认 '0'/'1'，别把 'true' / ' 1' 之类悄悄当成合法值。
+    if (parts[1] !== '0' && parts[1] !== '1') {
       return fallback;
     }
     return new SortOrder(field, parts[1] === '1');

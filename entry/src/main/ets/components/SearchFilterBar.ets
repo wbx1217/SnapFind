@@ -22,26 +22,20 @@ import { SearchViewModel } from '../viewmodel/SearchViewModel';
 export struct SearchFilterBar {
   @Require @Param vm: SearchViewModel;
 
-  /** 排序菜单是否展开。用 @Local 因为纯属本组件视觉状态。 */
-  @Local sortMenuOpen: boolean = false;
-
   @Builder
   sortMenu() {
     Menu() {
       MenuItem({ content: this.vm.sortOrder.field === SORT_NAME ? '名称  ✓' : '名称' })
         .onClick(() => {
           this.vm.onSortChanged(SORT_NAME);
-          this.sortMenuOpen = false;
         })
       MenuItem({ content: this.vm.sortOrder.field === SORT_MTIME ? '修改时间  ✓' : '修改时间' })
         .onClick(() => {
           this.vm.onSortChanged(SORT_MTIME);
-          this.sortMenuOpen = false;
         })
       MenuItem({ content: this.vm.sortOrder.field === SORT_SIZE ? '大小  ✓' : '大小' })
         .onClick(() => {
           this.vm.onSortChanged(SORT_SIZE);
-          this.sortMenuOpen = false;
         })
     }
   }
@@ -88,14 +82,9 @@ export struct SearchFilterBar {
       .borderRadius(AppRadius.pill)
       .backgroundColor(AppColor.fill)
       .hoverEffect(HoverEffect.Highlight)
-      .onClick(() => {
-        this.sortMenuOpen = true;
-      })
-      .bindMenu(this.sortMenu(), {
-        onDisappear: () => {
-          this.sortMenuOpen = false;
-        }
-      })
+      // 不带状态参数的 bindMenu：展开/收起由框架自己管，
+      // 组件内再存一个 sortMenuOpen 只会是「只写不读」的死状态。
+      .bindMenu(this.sortMenu())
 
       if (this.vm.scanning) {
         Row({ space: AppSpace.xs }) {

@@ -1,6 +1,7 @@
 import { AbilityConstant, ConfigurationConstant, UIAbility, Want } from '@kit.AbilityKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { window } from '@kit.ArkUI';
+import { SearchRepository } from '../data/repository/SearchRepository';
 
 const DOMAIN = 0x4F53;
 const TAG = 'EntryAbility';
@@ -42,5 +43,13 @@ export default class EntryAbility extends UIAbility {
   }
 
   onBackground(): void {
+    // 退到后台时把索引落盘：这是「下次冷启动秒开」最关键的一次保存。
+    // 扫描完成时也会存，但用户可能在扫描没跑完时就切走。
+    try {
+      SearchRepository.flushSnapshot();
+    } catch (err) {
+      // 存不下来不影响任何功能，只是下次启动慢一点。
+      hilog.warn(DOMAIN, TAG, 'flushSnapshot skipped');
+    }
   }
 }

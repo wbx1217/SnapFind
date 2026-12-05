@@ -1,5 +1,6 @@
 import { MatchRange, SearchHit } from 'libfilesearch.so';
 import { sameRanges } from '../../common/util/HighlightUtils';
+import { formatMtime, formatSize } from '../../common/util/FormatUtils';
 
 /**
  * 列表里的一条结果，也是它的「身份」。
@@ -90,5 +91,32 @@ export class ResultItem {
   /** 本条的 size/mtime 是否已是本轮扫描确认过的真值。 */
   get verified(): boolean {
     return this.hit.verified;
+  }
+
+  /**
+   * 展示用的大小文本。
+   *
+   * 未确认且值为 0 时给占位符 `--`，而不是「0 B」：
+   * 扫描期新发现的条目 `MetaCell` 初值是 0/0，直接格式化会显示成「0 B」，
+   * 和真的空文件无法区分 —— 那是可见的错误数据。
+   * 一旦本轮 stat 回来（视口水合或后台扫描），verified 变 true，这里立刻显示真值。
+   */
+  shownSize(): string {
+    if (!this.hit.verified && this.hit.size === '0') {
+      return '--';
+    }
+    return formatSize(this.hit.size);
+  }
+
+  /**
+   * 展示用的修改时间文本。
+   *
+   * 同 shownSize：未确认的 0 不画成 1970-01-01，给占位符。
+   */
+  shownMtime(): string {
+    if (!this.hit.verified && this.hit.mtime <= 0) {
+      return '--';
+    }
+    return formatMtime(this.hit.mtime);
   }
 }

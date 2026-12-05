@@ -52,8 +52,10 @@ export struct ScanStatusPill {
     if (this.phase === ScanPhase.Building) {
       return `正在建立索引 ${this.bucket()}%`;
     }
+    // 排序依赖 size/mtime 时多说一句：此时的顺序依据可能还是旧值，
+    // 后台校准完成后才会完全准确。按名称排序不需要这句——名字永远是准的。
     return this.metaDependent
-      ? `显示的是上次的数据，正在更新 ${this.bucket()}%`
+      ? `显示的是上次的数据，正在更新 ${this.bucket()}%（排序可能微调）`
       : `显示的是上次的数据，正在更新 ${this.bucket()}%`;
   }
 

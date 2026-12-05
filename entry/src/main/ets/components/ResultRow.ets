@@ -3,7 +3,6 @@ import { KIND_FOLDER } from '../common/constants/SearchKinds';
 import { HighlightSegment } from '../common/model/SearchModels';
 import { AppColor, AppRadius, AppSize, AppSpace, AppText } from '../common/theme/AppTheme';
 import { kindSymbol } from '../common/util/FileKindIcon';
-import { formatMtime, formatSize } from '../common/util/FormatUtils';
 import { buildHighlightSegments } from '../common/util/HighlightUtils';
 
 /**
@@ -80,13 +79,16 @@ export struct ResultRow {
         // 目录不显示大小：Rust 侧 size 取的是 metadata.len()，目录拿到的是 inode 大小
         // （4 KB 这类值），对用户是纯误导。时间对目录同样有意义（目录内最后变更时间），保留。
         Column({ space: 2 }) {
+          // 未确认的条目用 shownSize()/shownMtime()：它们会把「值还是 0 且未确认」
+          // 渲染成 `--`，而不是「0 B」/「1970-01-01」——那是可见的错误数据。
           if ((this.item.hit.kind & KIND_FOLDER) === 0) {
-            Text(formatSize(this.item.hit.size))
+            Text(this.item.shownSize())
               .fontSize(AppText.caption)
               .fontColor(AppColor.textTertiary)
           }
-          if (this.item.hit.mtime > 0) {
-            Text(formatMtime(this.item.hit.mtime))
+          // 未确认时不隐藏：显示 `--` 比整列消失更像「马上就来」。
+          if (this.item.hit.mtime > 0 || !this.item.verified) {
+            Text(this.item.shownMtime())
               .fontSize(AppText.caption)
               .fontColor(AppColor.textTertiary)
           }

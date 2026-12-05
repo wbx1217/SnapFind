@@ -1,7 +1,7 @@
 import { common } from '@kit.AbilityKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
-import { FileMeta, SearchHit } from 'libfilesearch.so';
+import { EngineStatus, FileMeta, SearchHit } from 'libfilesearch.so';
 import { LOG_DOMAIN, LOG_TAG, HYDRATE_BUFFER, HYDRATE_MAX, MAX_RESULTS, PROGRESS_POLL_MS, RESCAN_MIN_INTERVAL_MS, SEARCH_DEBOUNCE_MS, UPDATED_HOLD_MS } from '../common/constants/AppConfig';
 import { KIND_ALL, SORT_NAME, SortOrder } from '../common/constants/SearchKinds';
 import { ScanPhase } from '../common/model/ScanPhase';
@@ -73,6 +73,8 @@ export class SearchViewModel {
   private rootManager: ScanRootManager | null = null;
   private destroyed: boolean = false;
   private engineStarted: boolean = false;
+  /** 应用沙箱缓存目录，供 Rust 侧读写索引快照。空串表示禁用快照。 */
+  private cacheDir: string = '';
   /** 上次真正提交给引擎的扫描参数，用于判断本次是否需要重扫。 */
   private appliedConfig: ScanConfig | null = null;
   private lastIndexedCount: number = -1;
@@ -91,6 +93,9 @@ export class SearchViewModel {
   private doneTimer: number = -2;
 
   async initialize(context: common.UIAbilityContext): Promise<void> {
+    // 快照固定放沙箱 cacheDir：它是「可重建数据」，系统空间紧张时允许清理，
+    // 清掉也只是下次启动慢一点，语义正好对得上。
+    this.cacheDir = context.cacheDir;
     this.rootManager = new ScanRootManager(context);
     await this.rootManager.initialize();
     if (this.destroyed || this.rootManager === null) {
@@ -245,7 +250,12 @@ export class SearchViewModel {
       return;
     }
     const next: ScanConfig = this.rootManager.getScanConfig();
-    if (next.isEmpty()) {
+    // 未启动引擎且没有范围：保持现状，等用户授权后再拉起。
+    // 但【已启动后清空范围】必须真的提交下去：用户把目录全取消是合法操作，
+    // 若在这里 return，引擎会继续持有旧 roots，列表仍显示已取消目录里的文件。
+    // 提交空 roots 后扫描无根可遍历，Rust 侧会走「无可遍历根」保护：
+    // 保留旧索引、不提交删除，UI 至少不会看到假结果。
+    if (next.isEmpty() && !this.engineStarted) {
       return;
     }
     const applied: ScanConfig | null = this.appliedConfig;
@@ -257,7 +267,14 @@ export class SearchViewModel {
       if (this.engineStarted) {
         SearchRepository.updateRoots(next.roots, next.excludeNames, next.excludePaths);
       } else {
-        SearchRepository.init(next.roots, next.excludeNames, next.excludePaths);
+        // cacheDir 只在首次 init 时给：快照就知道该写哪儿了。
+        // 用沙箱 cacheDir 而不是 hmdfs 路径 —— 后者单次 I/O 走 FUSE，慢两个数量级。
+        SearchRepository.init(
+          next.roots,
+          next.excludeNames,
+          next.excludePaths,
+          this.cacheDir
+        );
         this.engineStarted = true;
         this.startProgressPolling();
         // 启动即查一次，边扫边出结果。
@@ -294,7 +311,7 @@ export class SearchViewModel {
         return;
       }
       const status = SearchRepository.status();
-      this.observeProgress(status.scanning, status.count, status.progress);
+      this.observeProgress(status);
     }, PROGRESS_POLL_MS) as number;
   }
 
@@ -436,10 +453,23 @@ export class SearchViewModel {
       `results new=${created} reuse=${reused} drop=${dropped} = ${next.length}`);
   }
 
+  /**
+   * 本轮扫描开始前索引里是否已有条目。
+   *
+   * 决定进度 pill 说「正在建立索引」（没有旧数据）还是
+   * 「显示的是上次的数据」（有旧数据）。不能在扫描中途看当前 count ——
+   * 首次安装时命名空间阶段很快就建出条目，那样会把 Building 误判成 Refreshing。
+   */
+  private hadEntriesBeforeScan: boolean = false;
+
   /** 提交扫描参数后开始计时；下一次 observeProgress 看到扫描结束就结算。 */
   private markScanStart(): void {
     this.scanStartedAt = Date.now();
     this.scanCostRecorded = false;
+    // 基线必须现场问一次引擎，不能只看 lastIndexedCount：
+    // 有快照时 Rust 在 initEngine 里就恢复了 20 万条，而首次轮询还没跑过，
+    // lastIndexedCount 仍是初始值 -1，会把「有旧数据」误判成「首次建立」。
+    this.hadEntriesBeforeScan = SearchRepository.status().count > 0;
   }
 
   /**
@@ -451,15 +481,20 @@ export class SearchViewModel {
    * 3. 校准完成：进度到 100 时**重新查一次并刷新数据，但不回顶**——
    *    用户要看到「已是最新」，但滚动位置不能动。
    */
-  private observeProgress(scanning: boolean, count: number, progress: number): void {
+  private observeProgress(status: EngineStatus): void {
+    const scanning: boolean = status.scanning;
+    const count: number = status.count;
+    const progress: number = status.progress;
     const wasScanning: boolean = this.scanning;
     this.scanning = scanning;
     this.indexedCount = count;
 
-    // 阶段判定：从未见过条目 = 首次建立；否则是「显示旧数据、正在刷新」。
+    // 阶段判定看「扫描开始前有没有数据」，而不是「现在有几条」：
+    // 首次安装时命名空间阶段很快就有了条目，用当前 count 判会把
+    // 「正在建立索引」误报成「显示的是上次的数据」。
     if (scanning) {
       if (this.scanPhase !== ScanPhase.Building && this.scanPhase !== ScanPhase.Refreshing) {
-        this.scanPhase = count > 0 ? ScanPhase.Refreshing : ScanPhase.Building;
+        this.scanPhase = this.hadEntriesBeforeScan ? ScanPhase.Refreshing : ScanPhase.Building;
       }
     }
 
@@ -472,7 +507,8 @@ export class SearchViewModel {
 
     // 名字集合变了（新增/删除/改名）→ 必须重查，否则列表显示的是旧文件列表。
     // revision 是主判据（条目数不变也能发现改名），count 兜底。
-    const status = SearchRepository.status();
+    // 这里只用传入的这份快照，不再二次读取 —— 否则 count 与 revision
+    // 来自不同时刻，会拼出自相矛盾的状态。
     const namesChanged: boolean =
       this.lastRevision >= 0 &&
       (status.revision !== this.lastRevision || count !== this.lastIndexedCount);
@@ -528,6 +564,9 @@ export class SearchViewModel {
       clearTimeout(this.searchTimer);
     }
     this.searchTimer = setTimeout(() => {
+      // 与 progressTimer 一样的复位约定：执行完就把 id 清掉，
+      // 避免后续 clearTimeout 一个已失效的 id。
+      this.searchTimer = -1;
       this.doSearch(true);
     }, SEARCH_DEBOUNCE_MS) as number;
   }

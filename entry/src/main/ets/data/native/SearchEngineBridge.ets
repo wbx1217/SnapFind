@@ -2,16 +2,28 @@ import engine, { DirNode, EngineStatus, FileMeta, SearchResult } from 'libfilese
 
 /** 只做原生调用的薄封装，不做业务判断。 */
 export class SearchEngineBridge {
+  /**
+   * 启动引擎。
+   *
+   * `cacheDir` 是应用沙箱的缓存目录（context.cacheDir）。快照读写放这里，
+   * 冷启动能从数秒降到百毫秒级。传空串等价于禁用快照，功能不受影响。
+   */
   static init(
     roots: string[],
     excludeNames: string[],
-    excludePaths: string[]
+    excludePaths: string[],
+    cacheDir: string
   ): void {
-    engine.initEngine(roots, excludeNames, excludePaths);
+    engine.initEngine(roots, excludeNames, excludePaths, cacheDir);
   }
 
   static updateRoots(roots: string[], excludeNames: string[], excludePaths: string[]): void {
     engine.updateScanRoots(roots, excludeNames, excludePaths);
+  }
+
+  /** 应用退到后台时调用：把索引落盘，保证下次冷启动秒开。 */
+  static flushSnapshot(): void {
+    engine.flushSnapshot();
   }
 
   static search(
