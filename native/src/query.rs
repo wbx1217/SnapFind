@@ -42,43 +42,96 @@ impl SortSpec {
     pub fn by_name_asc() -> Self {
         Self::new(SortField::Name, true)
     }
+}
 
-    /// 结果必须与「全局排序后取前 N」完全一致，否则 `select_nth` 的结果不确定。
-    ///
-    /// 因此每个分支都补了 `path` 作为最终 tie-breaker：同一时刻结果集内 path 唯一，
-    /// 保证比较器是全序（不会出现 a<b 且 b<a）。
-    fn compare(&self, a: &FileEntry, b: &FileEntry) -> Ordering {
-        let ord = match self.field {
-            SortField::Name => a.name_lower.cmp(&b.name_lower),
-            SortField::Mtime => {
-                let (_, ma) = a.meta.load();
-                let (_, mb) = b.meta.load();
-                ma.cmp(&mb)
-            }
-            SortField::Size => {
-                let (sa, _) = a.meta.load();
-                let (sb, _) = b.meta.load();
-                sa.cmp(&sb)
-            }
+/// 排序键：一次比较所需的全部值在**排序之前**取好，比较过程完全不碰共享状态。
+///
+/// 为什么不能直接比较 `FileEntry`：`size`/`mtime` 存在 `MetaCell` 里，
+/// 而元数据扫描（par=2）与视口水合会**并发** `store` 它们 —— 这是刻意的无锁设计。
+/// 若比较器在排序中途读到不同值，`a<b && b<c && c<a` 可以同时成立，
+/// `select_nth_unstable_by` / `sort_unstable_by` 的全序前提被破坏，
+/// Rust 核心会在 `smallsort` 里直接 panic（已实测复现）。
+///
+/// 所以先把键固化成纯值（`&str` + `i128`），之后任何并发写入都不影响本次排序。
+/// `i128` 是因为 size 是 u64、mtime 是 i64，转成同一宽度才能放进一个字段比。
+#[derive(Clone, Copy)]
+struct SortKey<'a> {
+    /// 名称排序时用；数值排序时为 None。
+    name: Option<&'a str>,
+    /// 数值排序时用（size 或 mtime）；名称排序时无意义。
+    num: i128,
+    /// 最终 tie-breaker，恒升序。path 在结果集内唯一 ⇒ 保证是全序。
+    path: &'a str,
+    asc: bool,
+}
+
+impl<'a> SortKey<'a> {
+    fn of(entry: &'a FileEntry, spec: SortSpec) -> Self {
+        // 整个排序过程中唯一一次读原子量。
+        let (size, mtime) = entry.meta.load();
+        let (name, num) = match spec.field {
+            SortField::Name => (Some(entry.name_lower.as_str()), 0i128),
+            SortField::Mtime => (None, mtime as i128),
+            SortField::Size => (None, size as i128),
         };
-        let ordered = if self.asc { ord } else { ord.reverse() };
-        // tie-breaker 用 path 而非 name：name 相同（不同目录同名文件）时仍能定序。
-        ordered.then_with(|| a.path.cmp(&b.path))
+        Self {
+            name,
+            num,
+            path: entry.path.as_ref(),
+            asc: spec.asc,
+        }
     }
 }
 
+impl Ord for SortKey<'_> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        let primary = match (self.name, other.name) {
+            (Some(a), Some(b)) => a.cmp(b),
+            _ => self.num.cmp(&other.num),
+        };
+        let ordered = if self.asc { primary } else { primary.reverse() };
+        // tie-breaker 不参与方向反转：否则同 size 的两条在升/降序下顺序不一致，
+        // 且「取前 N」的结果会随 limit 漂移。path 唯一 ⇒ 全序成立。
+        ordered.then_with(|| self.path.cmp(other.path))
+    }
+}
+
+impl PartialOrd for SortKey<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for SortKey<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for SortKey<'_> {}
+
 /// 从候选下标里挑出最优先的 `limit` 个并按同一规则排好。
 ///
-/// 用 `select_nth_unstable_by` 先做 O(n) 分区、再对前 limit 局部排序：
-/// 10 万条命中时比整体排序快数倍，结果与整体排序一致（依赖比较器是全序）。
+/// 先把所有候选的排序键固化成 `SortKey`，再排序 —— 这样即使元数据在并发更新，
+/// 本次排序用到的值也不会变，全序得以保证。
+/// 复杂度仍是 O(n) 分区 + O(k log k) 局部排序，与原先一致。
 fn pick_top(candidates: &mut Vec<usize>, limit: usize, entries: &[Arc<FileEntry>], spec: SortSpec) {
-    if candidates.len() > limit {
-        candidates.select_nth_unstable_by(limit, |a: &usize, b: &usize| {
-            spec.compare(&entries[*a], &entries[*b])
-        });
-        candidates.truncate(limit);
+    // 关键：先把所有候选的排序键固化成 SortKey，再进行分区/排序。
+    // 若在比较器里现读 MetaCell，元数据被并发改写时比较器就不再是全序，
+    // sort_unstable_by 会在 core 的 smallsort 里 panic（见回归测试）。
+    let mut keyed: Vec<(SortKey<'_>, usize)> = candidates
+        .iter()
+        .map(|&i| (SortKey::of(&entries[i], spec), i))
+        .collect();
+
+    if keyed.len() > limit {
+        keyed.select_nth_unstable_by(limit, |a, b| a.0.cmp(&b.0));
+        keyed.truncate(limit);
     }
-    candidates.sort_unstable_by(|a: &usize, b: &usize| spec.compare(&entries[*a], &entries[*b]));
+    keyed.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+
+    candidates.clear();
+    candidates.extend(keyed.into_iter().map(|(_, i)| i));
 }
 
 /// 合并重叠或相邻的高亮区间。
@@ -455,5 +508,70 @@ mod tests {
         let r = search(&entries, "", KIND_DOCUMENT, 10, SortSpec::by_name_asc());
         assert_eq!(r.total_matched, 2);
         assert!(r.hits.iter().all(|h| h.entry.kind == KIND_DOCUMENT));
+    }
+
+    /// 回归：元数据被并发改写时，排序键必须先固化，否则比较器不再是全序，
+    /// `sort_unstable_by` 会在 core 的 smallsort 里 panic。
+    ///
+    /// 这个测试用「边排序边改 size」来逼近真实场景（后台元数据扫描 par=2 +
+    /// 视口水合），若排序键没有固化，会以很短的间隔反复触发 panic。
+    #[test]
+    fn sort_is_stable_under_concurrent_meta_writes() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc as StdArc;
+
+        let entries: Vec<Arc<FileEntry>> = (0..20000)
+            .map(|i| entry(&format!("f{:04}.pdf", i), i as i64, i as u64))
+            .collect();
+        let stop = StdArc::new(AtomicBool::new(false));
+
+        // 后台线程不停改 size，模拟元数据阶段与视口水合的并发写入。
+        let writer = {
+            let entries = entries.clone();
+            let stop = StdArc::clone(&stop);
+            std::thread::spawn(move || {
+                let mut round = 0u64;
+                // 每轮把所有条目的 size 全部改一遍：让「同一批候选在排序中途
+                // 读到不同值」的概率足够高，否则测试会假阴性。
+                while !stop.load(Ordering::Relaxed) {
+                    for e in entries.iter() {
+                        e.meta.store(round % 1000, round as i64, 1);
+                    }
+                    round = round.wrapping_add(1);
+                }
+            })
+        };
+
+        // 反复按 size 排序：全序被破坏时这里会 panic。
+        for _ in 0..200 {
+            let r = search(
+                &entries,
+                "pdf",
+                KIND_ALL,
+                20000,
+                SortSpec::new(SortField::Size, false),
+            );
+            assert!(!r.hits.is_empty());
+        }
+        stop.store(true, Ordering::Relaxed);
+        writer.join().unwrap();
+    }
+
+    /// 排序结果必须与「先完整排序再取前 N」一致，不受 limit 影响。
+    #[test]
+    fn top_n_matches_full_sort() {
+        let entries: Vec<Arc<FileEntry>> = (0..500)
+            .map(|i| entry(&format!("x{:03}.pdf", i), 0, (i * 37 % 500) as u64))
+            .collect();
+        let spec = SortSpec::new(SortField::Size, false);
+
+        let top5 = search(&entries, "pdf", KIND_ALL, 5, spec);
+        let all = search(&entries, "pdf", KIND_ALL, 500, spec);
+        let top_names: Vec<&str> = top5.hits.iter().map(|h| h.entry.name.as_str()).collect();
+        let expect: Vec<&str> = all.hits[..5]
+            .iter()
+            .map(|h| h.entry.name.as_str())
+            .collect();
+        assert_eq!(top_names, expect, "取前 N 必须等于完整排序的前 N");
     }
 }
