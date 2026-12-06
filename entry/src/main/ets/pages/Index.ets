@@ -38,6 +38,7 @@ struct Index {
   @Local scopeInitialSetup: boolean = false;
   @Local scopeCloseToken: number = 0;
   private listScroller: Scroller = new Scroller();
+  private searchController: SearchController = new SearchController();
   private userToggledPanes: boolean = false;
   private searchInputFocused: boolean = false;
   private customExtFocused: boolean = false;
@@ -96,15 +97,24 @@ struct Index {
 
   /**
    * 将系统焦点平滑移交至工作台隐形锚点：
-   * - 让搜索框 / 自定义后缀输入框立刻失焦（消除点击结果行后光标仍滞留输入框的问题）；
-   * - 保持焦点链落在主 Stack 内，确保后续 ↑/↓、Space 预览、Enter 打开、Esc、Ctrl+F 100% 可响应；
-   * - 锚点尺寸为 0×0，不会在界面上绘制多余的默认蓝色焦点框。
+   * - 先调用 searchController.stopEditing() 强制退出搜索框编辑态、熄灭光标；
+   * - 再将焦点请求到具备真实非零尺寸（1×1，opacity=0，HitTestMode.None）的锚点节点
+   *   （ArkUI FocusManager 会静默拒绝 0×0 节点的 requestFocus），确保焦点链稳稳落在主 Stack 内，
+   *   后续 ↑/↓、Space 预览、Enter 打开、Esc、Ctrl+F 100% 可响应且界面无多余蓝框。
    */
   private focusWorkspace(): void {
     try {
-      this.getUIContext().getFocusController().requestFocus(WORKSPACE_FOCUS_ID);
+      this.searchController.stopEditing();
     } catch (_err) {
-      // ignore focus error
+      // ignore
+    }
+    this.searchInputFocused = false;
+    this.customExtFocused = false;
+    try {
+      this.getUIContext().getFocusController().requestFocus(WORKSPACE_FOCUS_ID);
+    } catch (err) {
+      const e = err as BusinessError;
+      hilog.warn(LOG_DOMAIN, LOG_TAG, `focusWorkspace requestFocus failed: ${e.code} ${e.message}`);
     }
   }
 
@@ -183,8 +193,61 @@ struct Index {
   }
 
   /**
+   * 搜索框前置按键拦截（优先于输入法与 Search 内部处理）：
+   * ArkUI Search 获焦时会吞掉 ↑/↓（用于光标移动），导致外层 Stack.onKeyEvent 收不到。
+   * 在这里提前拦截 ↑/↓、Esc 与 Ctrl+Shift+C，其余打字/选词/左右键一律放行（返回 false）。
+   */
+  private handleSearchPreImeKey(event: KeyEvent): boolean {
+    if (event.type !== KeyType.Down || this.showScopeSheet) {
+      return false;
+    }
+
+    let ctrlPressed: boolean = false;
+    let shiftPressed: boolean = false;
+    try {
+      ctrlPressed = event.getModifierKeyState !== undefined && event.getModifierKeyState(['Ctrl']);
+      shiftPressed = event.getModifierKeyState !== undefined && event.getModifierKeyState(['Shift']);
+    } catch (_err) {
+      ctrlPressed = false;
+      shiftPressed = false;
+    }
+
+    if (ctrlPressed && shiftPressed && event.keyCode === KeyCode.KEYCODE_C) {
+      const target: ResultItem | null = this.vm.selectedItem;
+      if (target !== null) {
+        this.copySelectedPathByKey(target);
+        return true;
+      }
+      return false;
+    }
+
+    if (event.keyCode === KeyCode.KEYCODE_DPAD_DOWN || event.keyCode === KeyCode.KEYCODE_DPAD_UP) {
+      const delta: number = event.keyCode === KeyCode.KEYCODE_DPAD_DOWN ? 1 : -1;
+      const idx: number = this.vm.moveSelection(delta);
+      if (idx >= 0) {
+        this.focusWorkspace();
+        this.scrollSelectionIntoView(idx);
+        return true;
+      }
+      return false;
+    }
+
+    if (event.keyCode === KeyCode.KEYCODE_ESCAPE) {
+      if (this.vm.query.length > 0) {
+        this.vm.onQueryChanged('');
+      } else {
+        this.focusWorkspace();
+      }
+      return true;
+    }
+
+    return false;
+  }
+
+  /**
    * 桌面端键盘快捷键：
    * - Ctrl + F：聚焦搜索框
+   * - Ctrl + Shift + C：复制当前选中搜索结果的完整文件路径
    * - Esc：半模态开着时关闭半模态；焦点在自定义后缀框时失焦；有搜索词时清空搜索词；否则让搜索框失焦
    * - ↑ / ↓：切换选中结果并滚动至视口内（若焦点仍在搜索框则自动移交至工作台，紧接着可直接 Space 预览 / Enter 打开）
    * - Enter：用默认应用打开当前选中文件/目录（搜索框内由 onSubmit 承接，自定义后缀框内让给提交后缀，互不重复）
@@ -204,13 +267,25 @@ struct Index {
     }
 
     let ctrlPressed: boolean = false;
+    let shiftPressed: boolean = false;
     try {
       ctrlPressed = event.getModifierKeyState !== undefined && event.getModifierKeyState(['Ctrl']);
+      shiftPressed = event.getModifierKeyState !== undefined && event.getModifierKeyState(['Shift']);
     } catch (_err) {
       ctrlPressed = false;
+      shiftPressed = false;
     }
 
-    if (ctrlPressed && event.keyCode === KeyCode.KEYCODE_F) {
+    if (ctrlPressed && shiftPressed && event.keyCode === KeyCode.KEYCODE_C) {
+      const target: ResultItem | null = this.vm.selectedItem;
+      if (target !== null) {
+        this.copySelectedPathByKey(target);
+        event.stopPropagation();
+      }
+      return;
+    }
+
+    if (ctrlPressed && !shiftPressed && event.keyCode === KeyCode.KEYCODE_F) {
       try {
         this.getUIContext().getFocusController().requestFocus(MAIN_SEARCH_ID);
       } catch (_err) {
@@ -308,6 +383,18 @@ struct Index {
     }
   }
 
+  private async copySelectedPathByKey(item: ResultItem): Promise<void> {
+    const ok: boolean = await FileActionService.copyPath(item.path);
+    try {
+      this.getUIContext().getPromptAction().showToast({
+        message: ok ? '已复制文件路径' : '复制路径失败',
+        duration: 1400,
+      });
+    } catch (_err) {
+      // ignore
+    }
+  }
+
   private async openSelectedByKey(item: ResultItem): Promise<void> {
     const context: common.UIAbilityContext = this.getUIContext().getHostContext() as common.UIAbilityContext;
     const isFolder: boolean = (item.hit.kind & KIND_FOLDER) !== 0;
@@ -341,12 +428,14 @@ struct Index {
 
   build() {
     Stack({ alignContent: Alignment.End }) {
-        // 0×0 隐形焦点承接锚点：点击结果行/侧栏/筛选区时接收焦点，不绘制蓝框且保持快捷键链不断裂
-        Row()
-          .id(WORKSPACE_FOCUS_ID)
-          .width(0)
-          .height(0)
-          .focusable(true)
+      // 1×1 透明且不拦截点击的焦点承接锚点（必须非零尺寸，ArkUI 才允许 requestFocus 成功）
+      Row()
+        .id(WORKSPACE_FOCUS_ID)
+        .width(1)
+        .height(1)
+        .opacity(0)
+        .hitTestBehavior(HitTestMode.None)
+        .focusable(true)
 
         Column() {
         // 顶部 2in1 一体化搜索与状态栏
@@ -399,7 +488,11 @@ struct Index {
 
           // 中间：居中自适应胶囊搜索框
           Row() {
-            Search({ value: this.vm.query, placeholder: '搜索文件名，空格分隔多词（如：鸿蒙 pdf）…' })
+            Search({
+              value: this.vm.query,
+              placeholder: '搜索文件名，空格分隔多词（如：鸿蒙 pdf）…',
+              controller: this.searchController,
+            })
               .id(MAIN_SEARCH_ID)
               .width('100%')
               .constraintSize({ maxWidth: this.searchMaxWidth() })
@@ -422,6 +515,7 @@ struct Index {
               .onSubmit(() => {
                 this.openCurrentSelection();
               })
+              .onKeyPreIme((event: KeyEvent): boolean => this.handleSearchPreImeKey(event))
           }
           .layoutWeight(1)
           .justifyContent(FlexAlign.Center)

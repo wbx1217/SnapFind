@@ -1,15 +1,15 @@
 import { AppColor, AppText } from '../common/theme/AppTheme';
 
-/** 最短完整视觉刷新周期（ms）：即便真实扫描仅耗时 1ms，也保证完整顺滑地转满一圈，避免闪烁。 */
-const SPIN_CYCLE_MS: number = 720;
+/** 最短完整视觉刷新周期（ms）：即便真实扫描仅耗时 1ms，也保证完整从容地转满一圈，避免闪烁。 */
+const SPIN_CYCLE_MS: number = 1000;
 /** 扫描完成态停留时长（ms）：左侧「扫描完成」与右侧绿色打勾同步展示并同步退场。 */
 const DONE_FLASH_MS: number = 1000;
 
 /**
  * 顶栏一体化索引状态胶囊 + 内嵌动态刷新按钮：
- * - 忙碌态（至少转满一圈 720ms）：左「扫描中 / 校验中」+ 右刷新图标顺时针旋转；
- * - 完成态（严格同步停留 800ms）：左「扫描完成」+ 右平滑切换为绿色对号打勾；
- * - 就绪态：左「共 N 项」+ 右刷新图标可点击重扫。
+ * - 忙碌态（至少转满一圈 1000ms）：左「扫描中 / 校验中」+ 右刷新图标顺时针旋转，胶囊宽度稳定无抖动；
+ * - 完成态（严格同步停留 1000ms）：左「扫描完成」+ 右平滑切换为绿色对号打勾并触发提示音；
+ * - 结束恢复：1000ms 到点后通过阻尼动画平滑将胶囊长度恢复至「共 N 项」的自然宽度。
  */
 @ComponentV2
 export struct IndexStatusPill {
@@ -25,7 +25,7 @@ export struct IndexStatusPill {
   @Local spinAngle: number = 0;
   /** 展示层最短忙碌保底态，确保极快扫描也能呈现完整一圈旋转。 */
   @Local visualHold: boolean = false;
-  /** 扫描完成瞬态（800ms）：左侧「扫描完成」与右侧打勾严格同步出现和消失。 */
+  /** 扫描完成瞬态（1000ms）：左侧「扫描完成」与右侧打勾严格同步出现和消失。 */
   @Local doneFlash: boolean = false;
 
   private busyStartedAt: number = 0;
@@ -89,17 +89,22 @@ export struct IndexStatusPill {
     }, remaining) as number;
   }
 
-  /** 忙碌周期完整结束后，同步切入 800ms 的「扫描完成 + 绿色打勾」反馈态并触发完成提示音。 */
+  /** 忙碌周期完整结束后，平滑过渡切入 1000ms 的「扫描完成 + 绿色打勾」反馈态并触发完成提示音。 */
   private finishCycleToDone(): void {
     this.stopSpinLoop();
-    this.visualHold = false;
-    this.spinAngle = 0;
-    this.doneFlash = true;
     this.onDoneReveal();
+    this.getUIContext().animateTo({ duration: 260, curve: Curve.EaseOut }, () => {
+      this.visualHold = false;
+      this.doneFlash = true;
+    });
+    this.spinAngle = 0;
     this.clearDoneTimer();
     this.doneTimer = setTimeout((): void => {
       this.doneTimer = -1;
-      this.doneFlash = false;
+      // 1000ms 完成态结束后，用柔和阻尼动画把胶囊长度平滑恢复为「共 N 项」的合适宽度。
+      this.getUIContext().animateTo({ duration: 280, curve: Curve.Friction }, () => {
+        this.doneFlash = false;
+      });
     }, DONE_FLASH_MS) as number;
   }
 
@@ -169,43 +174,47 @@ export struct IndexStatusPill {
     Row({ space: 6 }) {
       if (this.calibrating) {
         Text('校验中')
+          .constraintSize({ minWidth: 50 })
+          .textAlign(TextAlign.Center)
           .fontSize(AppText.caption)
           .fontWeight(FontWeight.Medium)
           .fontColor(AppColor.textEmphasize)
           .transition(
             TransitionEffect.OPACITY
-              .combine(TransitionEffect.translate({ y: 4 }))
-              .animation({ duration: 180, curve: Curve.Smooth })
+              .animation({ duration: 200, curve: Curve.EaseOut })
           )
       } else if (this.isVisualBusy()) {
         Text('扫描中')
+          .constraintSize({ minWidth: 50 })
+          .textAlign(TextAlign.Center)
           .fontSize(AppText.caption)
           .fontWeight(FontWeight.Medium)
           .fontColor(AppColor.textEmphasize)
           .transition(
             TransitionEffect.OPACITY
-              .combine(TransitionEffect.translate({ y: 4 }))
-              .animation({ duration: 180, curve: Curve.Smooth })
+              .animation({ duration: 200, curve: Curve.EaseOut })
           )
       } else if (this.doneFlash) {
         Text('扫描完成')
+          .constraintSize({ minWidth: 50 })
+          .textAlign(TextAlign.Center)
           .fontSize(AppText.caption)
           .fontWeight(FontWeight.Medium)
           .fontColor('#16A34A')
           .transition(
             TransitionEffect.OPACITY
-              .combine(TransitionEffect.translate({ y: 4 }))
-              .animation({ duration: 180, curve: Curve.Smooth })
+              .combine(TransitionEffect.translate({ y: 3 }))
+              .animation({ duration: 240, curve: Curve.EaseOut })
           )
       } else {
         Text(`共 ${this.indexedCount} 项`)
           .fontSize(AppText.caption)
           .fontWeight(FontWeight.Medium)
           .fontColor(AppColor.textSecondary)
+          .maxLines(1)
           .transition(
             TransitionEffect.OPACITY
-              .combine(TransitionEffect.translate({ y: 4 }))
-              .animation({ duration: 200, curve: Curve.Smooth })
+              .animation({ duration: 220, curve: Curve.Smooth })
           )
       }
 
@@ -215,17 +224,28 @@ export struct IndexStatusPill {
         .strokeWidth(0.5)
         .color(AppColor.cardBorder)
 
-      // 容器右侧：内嵌刷新按钮（忙碌态顺时针旋转，完成态同步变为绿色打勾停留 800ms，随后恢复刷新图标）
+      // 容器右侧：内嵌刷新按钮（旋转图标淡出缩隐 → 绿色打勾缩放弹现，1000ms 后平滑切回）
       Stack() {
-        SymbolGlyph(this.doneFlash ? $r('sys.symbol.checkmark') : $r('sys.symbol.arrow_clockwise'))
-          .fontSize(14)
-          .fontColor([
-            this.doneFlash
-              ? '#16A34A'
-              : (this.isVisualBusy() ? AppColor.textEmphasize : AppColor.iconPrimary),
-          ])
-          .rotate({ angle: this.doneFlash ? 0 : this.spinAngle })
-          .symbolEffect(new ReplaceSymbolEffect(EffectScope.WHOLE), this.doneFlash ? 1 : 0)
+        if (this.doneFlash) {
+          SymbolGlyph($r('sys.symbol.checkmark'))
+            .fontSize(14)
+            .fontColor(['#16A34A'])
+            .transition(
+              TransitionEffect.OPACITY
+                .combine(TransitionEffect.scale({ x: 0.5, y: 0.5 }))
+                .animation({ duration: 260, curve: Curve.EaseOut })
+            )
+        } else {
+          SymbolGlyph($r('sys.symbol.arrow_clockwise'))
+            .fontSize(14)
+            .fontColor([this.isVisualBusy() ? AppColor.textEmphasize : AppColor.iconPrimary])
+            .rotate({ angle: this.spinAngle })
+            .transition(
+              TransitionEffect.OPACITY
+                .combine(TransitionEffect.scale({ x: 0.65, y: 0.65 }))
+                .animation({ duration: 220, curve: Curve.EaseOut })
+            )
+        }
       }
       .width(24)
       .height(24)
