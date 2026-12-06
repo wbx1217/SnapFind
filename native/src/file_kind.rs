@@ -19,7 +19,7 @@ const IMAGE_EXTS: &[&str] = &[
     "jpg", "jpeg", "png", "gif", "bmp", "webp", "svg", "heic", "heif", "tiff", "ico", "raw",
 ];
 const VIDEO_EXTS: &[&str] = &[
-    "mp4", "mkv", "avi", "mov", "wmv", "flv", "webm", "m4v", "mpg", "mpeg", "ts", "rmvb",
+    "mp4", "mkv", "avi", "mov", "wmv", "flv", "webm", "m4v", "mpg", "mpeg", "rmvb",
 ];
 const AUDIO_EXTS: &[&str] = &[
     "mp3", "wav", "flac", "aac", "ogg", "m4a", "wma", "ape", "mid", "midi",
@@ -89,5 +89,25 @@ mod tests {
     fn unknown_extension_is_other() {
         assert_eq!(classify_lower("file.unknown"), KIND_OTHER);
         assert_eq!(classify_lower("README"), KIND_OTHER);
+    }
+
+    #[test]
+    fn no_duplicate_extensions_across_categories() {
+        let mut seen = HashMap::new();
+        for (exts, kind) in [
+            (DOCUMENT_EXTS, KIND_DOCUMENT),
+            (IMAGE_EXTS, KIND_IMAGE),
+            (VIDEO_EXTS, KIND_VIDEO),
+            (AUDIO_EXTS, KIND_AUDIO),
+            (ARCHIVE_EXTS, KIND_ARCHIVE),
+            (CODE_EXTS, KIND_CODE),
+        ] {
+            for ext in exts {
+                assert!(
+                    seen.insert(*ext, kind).is_none(),
+                    "duplicate extension `{ext}` across categories"
+                );
+            }
+        }
     }
 }

@@ -177,10 +177,12 @@ impl FileIndex {
         }
     }
 
-    /// 无锁累加本代已完成校准的条目数。
+    /// 累加本代已完成校准的条目数：持共享读锁检查代数，避免旧代 worker
+    /// 在 `begin_generation()` 重置 `meta_done` 后误污染新一代进度。
     #[inline]
     pub fn advance_calibration(&self, gen: u64, done: usize) {
-        if self.generation() == gen {
+        let guard = self.data.read();
+        if guard.generation == gen {
             self.meta_done.fetch_add(done, Ordering::Relaxed);
         }
     }
@@ -196,15 +198,24 @@ impl FileIndex {
         true
     }
 
-    /// 冷启动从快照恢复条目。所有条目的 `verified_gen` 为 0（草稿态）。
-    pub fn restore(&self, entries: Vec<RawEntry>) {
+    /// 冷启动从快照恢复条目。所有条目的 `state` 为 0（草稿态）。
+    /// 仅当索引仍处于初始空态（未开始扫描/校准且未建立过索引）时才写入，
+    /// 防止并发 `start_scan` 时慢速磁盘恢复覆盖已提交的新索引。
+    pub fn restore(&self, entries: Vec<RawEntry>) -> bool {
         let mut builder = IndexBuilder::with_capacity(entries.len());
         for e in entries {
             builder.push_path(&e.path, e.kind, e.size, e.mtime);
         }
         let store = Arc::new(builder.finish());
         let mut guard = self.data.write();
+        if !guard.store.is_empty() || guard.scanning || guard.calibrating || guard.generation != 0 {
+            return false;
+        }
+        guard.meta_total = store.len();
+        self.meta_done.store(0, Ordering::Relaxed);
         guard.store = store;
+        self.bump_revision();
+        true
     }
 
     /// O(1) 取快照后锁外执行搜索：彻底消除 20 万次 `Arc::clone` 与写锁阻塞。

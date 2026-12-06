@@ -41,14 +41,15 @@ pub fn byte_offset_to_utf16(s: &str, byte_offset: usize) -> usize {
 #[inline]
 pub fn byte_span_to_utf16(s: &str, start_byte: usize, end_byte: usize) -> (usize, usize) {
     let sb = start_byte.min(s.len());
-    let eb = end_byte.min(s.len());
+    let eb = end_byte.min(s.len()).max(sb);
     if s.is_ascii() {
         return (sb, eb);
     }
     let mut units: usize = 0;
     let mut start_u16: Option<usize> = None;
     for (offset, ch) in s.char_indices() {
-        if start_u16.is_none() && offset >= sb {
+        // 与 byte_offset_to_utf16 对齐：非字符边界向下取整到当前字符起点。
+        if start_u16.is_none() && offset + ch.len_utf8() > sb {
             start_u16 = Some(units);
         }
         if offset + ch.len_utf8() > eb {
@@ -56,7 +57,8 @@ pub fn byte_span_to_utf16(s: &str, start_byte: usize, end_byte: usize) -> (usize
         }
         units += ch.len_utf16();
     }
-    (start_u16.unwrap_or(units), units)
+    let end_u16 = units;
+    (start_u16.unwrap_or(end_u16).min(end_u16), end_u16)
 }
 
 #[cfg(test)]
@@ -107,6 +109,15 @@ mod tests {
         // "年" 占 3 字节；byte_offset=1 落在字符中间，必须安全降级而不是 panic。
         assert_eq!(byte_offset_to_utf16("年度", 1), 0);
         assert_eq!(byte_offset_to_utf16("年度", 3), 1);
+    }
+
+    #[test]
+    fn byte_span_matches_offset_semantics() {
+        let name = "2026年度鸿蒙架构方案设计.pdf";
+        assert_eq!(byte_span_to_utf16(name, 4, 10), (4, 6));
+        assert_eq!(byte_span_to_utf16("年度", 1, 3), (0, 1));
+        assert_eq!(byte_span_to_utf16("abcd", 3, 1), (3, 3));
+        assert_eq!(byte_span_to_utf16("abcd", 1, 999), (1, 4));
     }
 
     #[test]

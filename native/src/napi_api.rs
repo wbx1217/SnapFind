@@ -101,12 +101,7 @@ fn start_scan(
     cache_dir: Option<String>,
 ) -> Result<()> {
     let engine = engine();
-    engine.set_roots(roots);
-    engine.set_exclude_names(exclude_names);
-    engine.set_exclude_paths(exclude_paths);
-    if let Some(dir) = cache_dir {
-        engine.set_cache_dir(dir);
-    }
+    engine.set_scan_config(roots, exclude_names, exclude_paths, cache_dir);
     // start_scan 返回 Result：spawn 失败会转成 NAPI 错误，不再 panic 穿过 FFI。
     engine.clone().start_scan().map_err(Error::from_reason)
 }
@@ -140,7 +135,7 @@ pub fn update_scan_roots(
 /// 尽力而为：失败只记日志，不向上抛错 —— 存不下来不影响任何功能。
 #[napi(js_name = "flushSnapshot")]
 pub fn flush_snapshot() {
-    engine().clone().save_snapshot(true);
+    engine().flush_snapshot_sync();
 }
 
 /// 懒加载目录树：只列一层子目录，blocked 已合并内置名单与用户名单。

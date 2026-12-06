@@ -131,8 +131,8 @@ enum TopK<'a> {
 }
 
 impl<'a> TopK<'a> {
-    fn new(spec: SortSpec, limit: usize) -> Self {
-        let cap = limit.saturating_add(1);
+    fn new(spec: SortSpec, limit: usize, max_entries: usize) -> Self {
+        let cap = limit.min(max_entries).saturating_add(1);
         match spec.field {
             SortField::Name => TopK::Name(BinaryHeap::with_capacity(cap)),
             SortField::Mtime => TopK::Mtime(BinaryHeap::with_capacity(cap)),
@@ -285,8 +285,9 @@ pub fn search(
     tokens.sort_by_key(|a| std::cmp::Reverse(a.len()));
 
     let n = store.len();
+    let limit = limit.min(n);
     let mut total_matched = 0usize;
-    let mut top = TopK::new(spec, limit);
+    let mut top = TopK::new(spec, limit, n);
 
     if tokens.is_empty() {
         for idx in 0..n {

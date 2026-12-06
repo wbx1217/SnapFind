@@ -16,12 +16,17 @@ pub struct DirNode {
 /// 「先按原序截断再排序」会漏掉字典序最靠前的目录；而全量收集又会在超大目录
 /// 上占满内存。堆的内存上界是 `limit + 1`，同时保证结果真的是排序后的前 limit 条。
 pub fn list_subdirs(path: &str, limit: usize, exclude_names: &[String]) -> Vec<DirNode> {
+    if limit == 0 {
+        return Vec::new();
+    }
     let dir_path = Path::new(path);
     let Ok(entries) = fs::read_dir(dir_path) else {
         return Vec::new();
     };
     // (排序键, 名字, 是否置灰)：元组按字典序比较，堆顶即「键最大」的那一项。
-    let mut heap: BinaryHeap<(String, String, bool)> = BinaryHeap::with_capacity(limit + 1);
+    // 预分配容量封顶 4096，避免来自 FFI 的异常大 limit 触发溢出或 OOM abort。
+    let initial_cap = limit.min(4096).saturating_add(1);
+    let mut heap: BinaryHeap<(String, String, bool)> = BinaryHeap::with_capacity(initial_cap);
     let mut read_errors: usize = 0;
     for entry in entries {
         let entry = match entry {

@@ -3,82 +3,131 @@ use std::cmp::Ordering as CmpOrdering;
 use std::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 
-/// 把 `u64` 扫描代压到 `u32` 存储，节省每条 8 字节内存。
-/// 0 是「未确认」哨兵；非零代数永远映射到非零 `u32`（42 亿次扫描不撞车）。
+/// 把 `u64` 扫描代压到 31 位非零整数，最高位留给 failed 标记。
+/// 0 是「未确认」哨兵；非零代数永远映射到 `[1, 0x7FFF_FFFF]`（21 亿次扫描不撞车）。
+const GEN_MASK: u32 = 0x7FFF_FFFF;
+const FAILED_BIT: u32 = 0x8000_0000;
+
 #[inline]
 fn pack_gen(gen: u64) -> u32 {
     if gen == 0 {
         return 0;
     }
-    let lo = (gen & 0xFFFF_FFFF) as u32;
+    let lo = (gen as u32) & GEN_MASK;
     if lo == 0 { 1 } else { lo }
 }
 
-/// 元数据格：`size` / `mtime` 用原子量承载，使校准与水合可以「锁外 stat、无锁写」。
+/// 元数据格：`size` / `mtime` 用 seqlock + 原子状态位承载，使校准与水合可以
+/// 「锁外 stat、无撕裂读、verified 与 failed 严格互斥」。
 ///
-/// 布局为 24 字节（原 32 字节），20 万条省 1.6MB 且更贴合 64B 缓存行。
+/// 布局保持 24 字节，20 万条仍仅占 4.8MB 且贴合 64B 缓存行。
 #[derive(Debug)]
 pub struct MetaCell {
     size: AtomicU64,
     mtime: AtomicI64,
-    /// 最后一次成功 stat 所属的扫描代（0 表示从未确认）。
-    verified_gen: AtomicU32,
-    /// 最后一次尝试 stat 但失败所属的扫描代（与 `verified_gen` 互斥）。
-    failed_gen: AtomicU32,
+    /// 单字同时表达 `verified`（最高位 0）与 `failed`（最高位 1），保证数学上互斥。
+    state: AtomicU32,
+    /// 奇数为写进行中、偶数为稳定态；保证 `load()` 永不读到撕裂的 `(size, mtime)`。
+    seq: AtomicU32,
 }
 
 impl MetaCell {
-    /// 新建。`verified_gen = 0` 表示从未确认过（快照恢复的条目也走这里）。
+    /// 新建。`state = 0` 表示从未确认过（快照恢复的条目也走这里）。
     pub fn new(size: u64, mtime: i64) -> Self {
         Self {
             size: AtomicU64::new(size),
             mtime: AtomicI64::new(mtime),
-            verified_gen: AtomicU32::new(0),
-            failed_gen: AtomicU32::new(0),
+            state: AtomicU32::new(0),
+            seq: AtomicU32::new(0),
         }
     }
 
-    /// 无锁写入。先写载荷与清失败位（Relaxed），最后用 Release 写 `verified_gen`，
-    /// 保证读者 Acquire 看到「已确认」时一定看到配套的 size/mtime 且 `failed == false`。
+    /// 原子写入：通过 `seq` 自旋短锁串行化同格极罕见的并发写（校准与水合撞同文件），
+    /// 保证读者看到的 `(size, mtime)` 始终成对一致，且写入后 `state` 为 verified。
     pub fn store(&self, size: u64, mtime: i64, gen: u64) {
+        let mut s = self.seq.load(Ordering::Relaxed);
+        loop {
+            if s & 1 != 0 {
+                std::hint::spin_loop();
+                s = self.seq.load(Ordering::Relaxed);
+                continue;
+            }
+            match self.seq.compare_exchange_weak(
+                s,
+                s.wrapping_add(1),
+                Ordering::Acquire,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(next) => s = next,
+            }
+        }
         self.size.store(size, Ordering::Relaxed);
         self.mtime.store(mtime, Ordering::Relaxed);
-        self.failed_gen.store(0, Ordering::Relaxed);
-        self.verified_gen.store(pack_gen(gen), Ordering::Release);
+        self.state.store(pack_gen(gen), Ordering::Release);
+        self.seq.store(s.wrapping_add(2), Ordering::Release);
     }
 
     /// 标记「本轮已尝试过，但 stat 失败」，保留原有 size/mtime 不清零。
+    /// 若同一代次已被并发路径成功 verify，则成功胜出，不覆盖为 failed。
     pub fn mark_failed(&self, gen: u64) {
-        self.failed_gen.store(pack_gen(gen), Ordering::Release);
+        let g = pack_gen(gen);
+        if g == 0 {
+            return;
+        }
+        let failed = g | FAILED_BIT;
+        let mut cur = self.state.load(Ordering::Acquire);
+        while cur != g {
+            match self.state.compare_exchange_weak(
+                cur,
+                failed,
+                Ordering::Release,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(next) => cur = next,
+            }
+        }
     }
 
-    /// 无锁读取一对值。
+    /// 无锁一致读取一对 `(size, mtime)`，若恰逢写中则自旋重试。
     #[inline]
     pub fn load(&self) -> (u64, i64) {
-        (
-            self.size.load(Ordering::Relaxed),
-            self.mtime.load(Ordering::Relaxed),
-        )
+        loop {
+            let s1 = self.seq.load(Ordering::Acquire);
+            if s1 & 1 != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let size = self.size.load(Ordering::Relaxed);
+            let mtime = self.mtime.load(Ordering::Relaxed);
+            std::sync::atomic::fence(Ordering::Acquire);
+            let s2 = self.seq.load(Ordering::Relaxed);
+            if s1 == s2 {
+                return (size, mtime);
+            }
+        }
     }
 
     /// 该条在本代是否已被 stat 确认过。
     #[inline]
     pub fn is_verified(&self, gen: u64) -> bool {
         let g = pack_gen(gen);
-        g != 0 && self.verified_gen.load(Ordering::Acquire) == g
+        g != 0 && self.state.load(Ordering::Acquire) == g
     }
 
     /// 本代是否已尝试过 stat 但失败。
     #[inline]
     pub fn is_failed(&self, gen: u64) -> bool {
         let g = pack_gen(gen);
-        g != 0 && self.failed_gen.load(Ordering::Acquire) == g
+        g != 0 && self.state.load(Ordering::Acquire) == (g | FAILED_BIT)
     }
 
     /// 本代是否已处理过（成功或失败都算）。
     #[inline]
     pub fn is_attempted(&self, gen: u64) -> bool {
-        self.is_verified(gen) || self.is_failed(gen)
+        let g = pack_gen(gen);
+        g != 0 && (self.state.load(Ordering::Acquire) & GEN_MASK) == g
     }
 }
 

@@ -119,7 +119,7 @@ pub fn save(
             .unwrap_or(0)
     );
     let tmp = path.with_extension(unique);
-    {
+    let write_res: std::io::Result<()> = (|| {
         let file = fs::File::create(&tmp)?;
         let mut w = std::io::BufWriter::with_capacity(256 * 1024, file);
         w.write_all(MAGIC)?;
@@ -134,8 +134,12 @@ pub fn save(
         w.flush()?;
         // 落盘后才 rename：否则断电可能留下「rename 成功但内容在页缓存里丢了」的空文件。
         w.get_ref().sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res.and_then(|()| fs::rename(&tmp, path)) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
     }
-    fs::rename(&tmp, path)?;
     Ok(())
 }
 
