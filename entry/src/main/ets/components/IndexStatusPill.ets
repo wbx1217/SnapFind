@@ -1,11 +1,10 @@
-import { AppMaterial } from '../common/theme/AppMaterial';
-import { AppColor } from '../common/theme/AppTheme';
+import { AppColor, AppText } from '../common/theme/AppTheme';
 
 /**
- * 顶栏 HDS 双行紧凑重扫 / 索引状态按钮：
- * - 上行：「重新扫描」主操作文案（点击直接触发新一轮扫描，无需悬停翻页）；
- * - 下行：小绿点（扫描/校验期呼吸闪烁，就绪期常亮）+ 小字状态（扫描中 → 校验中 → 共 N 项）平滑切换；
- * - 搭配 `pointLight` 鼠标追光与轻盈高光边框。
+ * 顶栏索引状态微胶囊 + 右侧纯图标刷新按钮：
+ * - 左：小绿点（扫描/校验期呼吸闪烁，就绪期常亮）+ 单行状态文案（扫描中 → 校验中 → 共 N 项）平滑切换；
+ * - 右：独立刷新图标按钮（无文字），点击触发重新扫描并持续顺时针旋转，扫描与校验完成后自动停止；
+ * - 扫描或校验期间刷新按钮禁用点击，悬停仅做浅浅过渡并配 `pointLight` 点光源追光。
  */
 @ComponentV2
 export struct IndexStatusPill {
@@ -15,21 +14,23 @@ export struct IndexStatusPill {
   @Param indexedCount: number = 0;
   @Param onRescan: () => void = (): void => {};
 
-  @Local hovered: boolean = false;
+  @Local btnHovered: boolean = false;
   @Local pulseOn: boolean = true;
+  @Local spinAngle: number = 0;
   private pulseTimer: number = -1;
+  private spinTimer: number = -1;
 
   aboutToAppear(): void {
-    this.syncPulseTimer();
+    this.syncBusyAnimations();
   }
 
   aboutToDisappear(): void {
-    this.stopPulseTimer();
+    this.stopAllTimers();
   }
 
   @Monitor('scanning', 'calibrating')
   onBusyChanged(): void {
-    this.syncPulseTimer();
+    this.syncBusyAnimations();
   }
 
   private isBusy(): boolean {
@@ -40,7 +41,7 @@ export struct IndexStatusPill {
     return this.authorized && !this.isBusy();
   }
 
-  private syncPulseTimer(): void {
+  private syncBusyAnimations(): void {
     if (this.isBusy()) {
       if (this.pulseTimer < 0) {
         this.pulseOn = true;
@@ -50,53 +51,62 @@ export struct IndexStatusPill {
           });
         }, 580) as number;
       }
+      if (this.spinTimer < 0) {
+        this.stepSpin();
+        this.spinTimer = setInterval((): void => {
+          this.stepSpin();
+        }, 900) as number;
+      }
     } else {
-      this.stopPulseTimer();
+      this.stopAllTimers();
       this.pulseOn = true;
     }
   }
 
-  private stopPulseTimer(): void {
+  private stepSpin(): void {
+    this.getUIContext().animateTo({ duration: 900, curve: Curve.Linear }, () => {
+      this.spinAngle += 360;
+    });
+  }
+
+  private stopAllTimers(): void {
     if (this.pulseTimer >= 0) {
       clearInterval(this.pulseTimer);
       this.pulseTimer = -1;
     }
+    if (this.spinTimer >= 0) {
+      clearInterval(this.spinTimer);
+      this.spinTimer = -1;
+    }
   }
 
   build() {
-    Column({ space: 1 }) {
-      // 上行：固定主操作「重新扫描」
-      Text('重新扫描')
-        .fontSize(12)
-        .fontWeight(FontWeight.Medium)
-        .fontColor(this.isBusy() ? AppColor.textTertiary : AppColor.textPrimary)
-        .lineHeight(15)
-
-      // 下行：小绿点 + 状态小字（扫描中 / 校验中 / 共 N 项）
-      Row({ space: 4 }) {
+    // 一体化单胶囊容器：左侧小绿点 + 状态文案，右侧内嵌旋转刷新图标按钮
+    Row({ space: 6 }) {
+      Row({ space: 6 }) {
         Stack() {
           if (this.isBusy()) {
             Circle()
-              .width(10)
-              .height(10)
+              .width(12)
+              .height(12)
               .fill('rgba(34, 197, 94, 0.24)')
               .scale({ x: this.pulseOn ? 1.2 : 0.72, y: this.pulseOn ? 1.2 : 0.72 })
               .opacity(this.pulseOn ? 0.9 : 0.16)
           }
           Circle()
-            .width(5.5)
-            .height(5.5)
+            .width(6.5)
+            .height(6.5)
             .fill('#22C55E')
             .opacity(this.isBusy() ? (this.pulseOn ? 1.0 : 0.4) : 1.0)
         }
-        .width(10)
-        .height(10)
+        .width(12)
+        .height(12)
 
         if (this.scanning) {
           Text('扫描中')
-            .fontSize(10)
+            .fontSize(AppText.caption)
+            .fontWeight(FontWeight.Medium)
             .fontColor(AppColor.textEmphasize)
-            .lineHeight(13)
             .transition(
               TransitionEffect.OPACITY
                 .combine(TransitionEffect.translate({ y: 4 }))
@@ -104,9 +114,9 @@ export struct IndexStatusPill {
             )
         } else if (this.calibrating) {
           Text('校验中')
-            .fontSize(10)
+            .fontSize(AppText.caption)
+            .fontWeight(FontWeight.Medium)
             .fontColor(AppColor.textEmphasize)
-            .lineHeight(13)
             .transition(
               TransitionEffect.OPACITY
                 .combine(TransitionEffect.translate({ y: 4 }))
@@ -114,9 +124,9 @@ export struct IndexStatusPill {
             )
         } else {
           Text(`共 ${this.indexedCount} 项`)
-            .fontSize(10)
-            .fontColor(AppColor.textTertiary)
-            .lineHeight(13)
+            .fontSize(AppText.caption)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(AppColor.textSecondary)
             .transition(
               TransitionEffect.OPACITY
                 .combine(TransitionEffect.translate({ y: 4 }))
@@ -125,30 +135,43 @@ export struct IndexStatusPill {
         }
       }
       .alignItems(VerticalAlign.Center)
-    }
-    .constraintSize({ minWidth: 88 })
-    .height(36)
-    .padding({ left: 12, right: 12 })
-    .justifyContent(FlexAlign.Center)
-    .alignItems(HorizontalAlign.Center)
-    .borderRadius(10)
-    .backgroundColor((this.hovered && this.canClick()) ? AppColor.hover : AppColor.fill)
-    .border({
-      width: 0.6,
-      color: (this.hovered && this.canClick()) ? AppColor.selectBorder : AppColor.cardBorder,
-    })
-    .visualEffect(AppMaterial.lightButton())
-    .opacity(this.canClick() ? 1.0 : 0.62)
-    .enabled(this.canClick())
-    .animation({ duration: 150, curve: Curve.Smooth })
-    .onHover((isHover: boolean) => {
-      this.hovered = isHover;
-    })
-    .onClick(() => {
-      if (!this.canClick()) {
-        return;
+
+      Divider()
+        .vertical(true)
+        .height(13)
+        .strokeWidth(0.5)
+        .color(AppColor.cardBorder)
+
+      // 容器右侧：内嵌刷新图标按钮（扫描/校验期持续顺时针旋转，完成后停止）
+      Stack() {
+        SymbolGlyph($r('sys.symbol.arrow_clockwise'))
+          .fontSize(14)
+          .fontColor([this.isBusy() ? AppColor.textEmphasize : AppColor.iconPrimary])
+          .rotate({ angle: this.spinAngle })
       }
-      this.onRescan();
-    })
+      .width(24)
+      .height(24)
+      .borderRadius(7)
+      .backgroundColor((this.btnHovered && this.canClick()) ? AppColor.hover : Color.Transparent)
+      .opacity(this.canClick() ? 1.0 : 0.55)
+      .enabled(this.canClick())
+      .animation({ duration: 150, curve: Curve.Smooth })
+      .onHover((isHover: boolean) => {
+        this.btnHovered = isHover;
+      })
+      .onClick(() => {
+        if (!this.canClick()) {
+          return;
+        }
+        this.onRescan();
+      })
+    }
+    .height(32)
+    .padding({ left: 10, right: 4 })
+    .borderRadius(10)
+    .backgroundColor(AppColor.surface)
+    .border({ width: 0.6, color: AppColor.cardBorder })
+    .opacity(this.authorized ? 1.0 : 0.45)
+    .alignItems(VerticalAlign.Center)
   }
 }

@@ -1,6 +1,5 @@
 import { common } from '@kit.AbilityKit';
 import { KIND_FOLDER } from '../common/constants/SearchKinds';
-import { AppMaterial } from '../common/theme/AppMaterial';
 import { AppColor, AppRadius, AppSpace, AppText } from '../common/theme/AppTheme';
 import { kindSymbol, kindSymbolColors } from '../common/util/FileKindIcon';
 import { ResultItem } from '../data/model/ResultItem';
@@ -148,14 +147,15 @@ export struct PreviewPane {
               Column({ space: AppSpace.sm }) {
                 Stack() {
                   SymbolGlyph(kindSymbol(this.item.hit.kind))
-                    .fontSize(38)
+                    .fontSize(42)
                     .renderingStrategy(SymbolRenderingStrategy.MULTIPLE_COLOR)
                     .fontColor(kindSymbolColors(this.item.hit.kind))
                 }
-                .width(72)
-                .height(72)
+                .width(74)
+                .height(74)
                 .borderRadius(20)
-                .backgroundColor(AppColor.fill)
+                .backgroundColor(Color.Transparent)
+                .border({ width: 0.8, color: AppColor.cardBorder })
 
                 Text(this.item.hit.name)
                   .fontSize(AppText.body)
@@ -179,7 +179,7 @@ export struct PreviewPane {
 
               Divider()
                 .strokeWidth(0.5)
-                .color(AppColor.divider)
+                .color(AppColor.cardBorder)
 
               // 信息卡片块
               Column({ space: AppSpace.sm }) {
@@ -219,7 +219,8 @@ export struct PreviewPane {
                     .width('100%')
                     .padding(10)
                     .borderRadius(10)
-                    .backgroundColor(AppColor.fill)
+                    .backgroundColor(AppColor.subtleSurface)
+                    .border({ width: 0.6, color: AppColor.cardBorder })
                     .maxLines(4)
                     .textOverflow({ overflow: TextOverflow.Ellipsis })
                 }
@@ -236,7 +237,7 @@ export struct PreviewPane {
 
           // 下部：三层 HDS 质感操作区
           Column({ space: 10 }) {
-            // 第 1 层：主操作「打开文件」（鸿蒙蓝渐变 + 柔和投影 + 弹跳动效）
+            // 第 1 层：主操作「打开文件」（柔和品牌蓝渐变 + 极轻投影 + 弹跳动效）
             Row({ space: 6 }) {
               SymbolGlyph($r('sys.symbol.arrow_up_right'))
                 .fontSize(15)
@@ -253,23 +254,23 @@ export struct PreviewPane {
             .justifyContent(FlexAlign.Center)
             .linearGradient({
               direction: GradientDirection.Bottom,
-              colors: [['#2673FF', 0.0], ['#0A59F7', 1.0]],
+              colors: [['#3B82F6', 0.0], ['#2563EB', 1.0]],
             })
-            .shadow({ radius: 12, color: 'rgba(10, 89, 247, 0.22)', offsetY: 4 })
-            .visualEffect(AppMaterial.lightButton())
+            .shadow({ radius: 6, color: 'rgba(37, 99, 235, 0.12)', offsetY: 2 })
+            .hoverEffect(HoverEffect.Highlight)
             .onClick(() => {
               if (this.item !== null) {
                 this.handleOpen(this.item);
               }
             })
 
-            // 第 2 层：次主操作「快速预览」（HDS 磨砂玻璃 + 双色 eye + PreviewKit）
+            // 第 2 层：次主操作「快速预览」（柔和轻边框 + 双色 eye + PreviewKit）
             Row() {
               Row({ space: 8 }) {
                 SymbolGlyph($r('sys.symbol.eye'))
                   .fontSize(16)
                   .renderingStrategy(SymbolRenderingStrategy.MULTIPLE_COLOR)
-                  .fontColor(['#0A59F7', '#60A5FA'])
+                  .fontColor(['#3B82F6', '#93C5FD'])
                   .symbolEffect(new BounceSymbolEffect(EffectScope.WHOLE, EffectDirection.UP), this.previewBounce)
                 Text('快速预览')
                   .fontSize(AppText.body)
@@ -282,15 +283,16 @@ export struct PreviewPane {
                 .fontColor(AppColor.textTertiary)
                 .padding({ left: 6, right: 6, top: 2, bottom: 2 })
                 .borderRadius(6)
-                .backgroundColor(AppColor.fill)
+                .backgroundColor(AppColor.surface)
+                .border({ width: 0.5, color: AppColor.cardBorder })
             }
             .width('100%')
             .height(38)
             .padding({ left: 14, right: 12 })
             .borderRadius(19)
-            .backgroundBlurStyle(BlurStyle.COMPONENT_THIN)
-            .border({ width: 0.7, color: AppColor.selectBorder })
-            .visualEffect(AppMaterial.lightButton())
+            .backgroundColor(AppColor.subtleSurface)
+            .border({ width: 0.6, color: AppColor.cardBorder })
+            .hoverEffect(HoverEffect.Highlight)
             .opacity((this.item.hit.kind & KIND_FOLDER) !== 0 ? 0.42 : 1.0)
             .enabled((this.item.hit.kind & KIND_FOLDER) === 0)
             .onClick(() => {
@@ -299,14 +301,14 @@ export struct PreviewPane {
               }
             })
 
-            // 第 3 层：3 列语义多色 Symbol 辅助动作格
+            // 第 3 层：3 列柔和语义多色 Symbol 辅助动作格（轻柔底色 + 细腻边框）
             Row({ space: 6 }) {
               // 位置
               Column({ space: 4 }) {
                 SymbolGlyph($r('sys.symbol.folder'))
                   .fontSize(17)
                   .renderingStrategy(SymbolRenderingStrategy.MULTIPLE_COLOR)
-                  .fontColor(['#D97706', '#F59E0B'])
+                  .fontColor(['#E09F3E', '#F3C677'])
                   .symbolEffect(new BounceSymbolEffect(EffectScope.WHOLE, EffectDirection.UP), this.locateBounce)
                 Text('位置')
                   .fontSize(11)
@@ -315,8 +317,9 @@ export struct PreviewPane {
               .layoutWeight(1)
               .padding({ top: 8, bottom: 8 })
               .borderRadius(AppRadius.card)
-              .backgroundColor(AppColor.fill)
-              .visualEffect(AppMaterial.lightButton())
+              .backgroundColor(AppColor.subtleSurface)
+              .border({ width: 0.6, color: AppColor.cardBorder })
+              .hoverEffect(HoverEffect.Highlight)
               .onClick(() => {
                 if (this.item !== null) {
                   this.handleLocate(this.item);
@@ -328,17 +331,18 @@ export struct PreviewPane {
                 SymbolGlyph(this.copied ? $r('sys.symbol.checkmark') : $r('sys.symbol.doc_text_on_doc_text'))
                   .fontSize(17)
                   .renderingStrategy(SymbolRenderingStrategy.MULTIPLE_COLOR)
-                  .fontColor(this.copied ? ['#16A34A'] : ['#0284C7', '#38BDF8'])
+                  .fontColor(this.copied ? ['#22C55E'] : ['#3B82F6', '#93C5FD'])
                   .symbolEffect(new ReplaceSymbolEffect(EffectScope.WHOLE), this.copied ? 1 : 0)
                 Text(this.copied ? '已复制' : '复制路径')
                   .fontSize(11)
-                  .fontColor(this.copied ? '#16A34A' : AppColor.textSecondary)
+                  .fontColor(this.copied ? '#22C55E' : AppColor.textSecondary)
               }
               .layoutWeight(1)
               .padding({ top: 8, bottom: 8 })
               .borderRadius(AppRadius.card)
-              .backgroundColor(AppColor.fill)
-              .visualEffect(AppMaterial.lightButton())
+              .backgroundColor(AppColor.subtleSurface)
+              .border({ width: 0.6, color: AppColor.cardBorder })
+              .hoverEffect(HoverEffect.Highlight)
               .onClick(() => {
                 if (this.item !== null) {
                   this.handleCopy(this.item);
@@ -350,7 +354,7 @@ export struct PreviewPane {
                 SymbolGlyph($r('sys.symbol.share'))
                   .fontSize(17)
                   .renderingStrategy(SymbolRenderingStrategy.MULTIPLE_COLOR)
-                  .fontColor(['#7C3AED', '#A78BFA'])
+                  .fontColor(['#8B5CF6', '#C4B5FD'])
                   .symbolEffect(new BounceSymbolEffect(EffectScope.WHOLE, EffectDirection.UP), this.shareBounce)
                 Text('分享')
                   .fontSize(11)
@@ -359,8 +363,9 @@ export struct PreviewPane {
               .layoutWeight(1)
               .padding({ top: 8, bottom: 8 })
               .borderRadius(AppRadius.card)
-              .backgroundColor(AppColor.fill)
-              .visualEffect(AppMaterial.lightButton())
+              .backgroundColor(AppColor.subtleSurface)
+              .border({ width: 0.6, color: AppColor.cardBorder })
+              .hoverEffect(HoverEffect.Highlight)
               .opacity((this.item.hit.kind & KIND_FOLDER) !== 0 ? 0.42 : 1.0)
               .onClick(() => {
                 if (this.item !== null) {
@@ -383,7 +388,6 @@ export struct PreviewPane {
     .borderRadius(16)
     .backgroundColor(AppColor.surface)
     .border({ width: 0.6, color: AppColor.cardBorder })
-    .shadow({ radius: 14, color: AppColor.cardShadow, offsetY: 3 })
-    .visualEffect(AppMaterial.lightCard())
+    .shadow({ radius: 6, color: AppColor.cardShadow, offsetY: 1 })
   }
 }

@@ -1,7 +1,7 @@
 import { common } from '@kit.AbilityKit';
 import { KIND_FOLDER } from '../common/constants/SearchKinds';
 import { HighlightSegment } from '../common/model/SearchModels';
-import { AppColor, AppRadius, AppSize, AppSpace, AppText } from '../common/theme/AppTheme';
+import { AppColor, AppSize, AppSpace, AppText } from '../common/theme/AppTheme';
 import { kindSymbol, kindSymbolColors } from '../common/util/FileKindIcon';
 import { buildHighlightSegments } from '../common/util/HighlightUtils';
 import { ResultItem } from '../data/model/ResultItem';
@@ -111,14 +111,12 @@ export struct ResultRow {
       Row({ space: AppSpace.md }) {
         Stack() {
           SymbolGlyph(kindSymbol(this.item.hit.kind))
-            .fontSize(19)
+            .fontSize(25)
             .renderingStrategy(SymbolRenderingStrategy.MULTIPLE_COLOR)
             .fontColor(kindSymbolColors(this.item.hit.kind))
         }
         .width(AppSize.iconHolder)
         .height(AppSize.iconHolder)
-        .borderRadius(AppRadius.iconHolder)
-        .backgroundColor(AppColor.fill)
 
         Column({ space: 2 }) {
           Text() {
@@ -144,11 +142,10 @@ export struct ResultRow {
         .alignItems(HorizontalAlign.Start)
 
         Column({ space: 2 }) {
-          if ((this.item.hit.kind & KIND_FOLDER) === 0) {
-            Text(this.item.shownSize())
-              .fontSize(AppText.caption)
-              .fontColor(AppColor.textSecondary)
-          }
+          // 目录无大小，保留等高空白占位，使下方修改时间始终与普通文件行严格对齐
+          Text((this.item.hit.kind & KIND_FOLDER) === 0 ? this.item.shownSize() : ' ')
+            .fontSize(AppText.caption)
+            .fontColor(AppColor.textSecondary)
           if (this.item.failed || this.item.hit.mtime > 0 || !this.item.verified) {
             Text(this.item.shownMtime())
               .fontSize(11)
@@ -181,7 +178,7 @@ export struct ResultRow {
       }
     }
     .width('100%')
-    .padding({ left: 6, right: 6 })
+    .padding({ left: 8, right: 16 })
     .scale({ x: this.enterScale, y: this.enterScale })
     .opacity(this.enterOpacity)
     .translate({ y: this.enterOffsetY })

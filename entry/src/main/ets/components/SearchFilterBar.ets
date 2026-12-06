@@ -1,6 +1,5 @@
 import { DISPLAY_COUNT_OPTIONS } from '../common/constants/AppConfig';
 import { KIND_FOLDER, SORT_MTIME, SORT_NAME, SORT_SIZE } from '../common/constants/SearchKinds';
-import { AppMaterial } from '../common/theme/AppMaterial';
 import { AppColor, AppRadius, AppSpace, AppText } from '../common/theme/AppTheme';
 import { KIND_CATEGORIES, KindCategorySpec } from '../common/util/FileKindIcon';
 import { SearchViewModel } from '../viewmodel/SearchViewModel';
@@ -14,6 +13,7 @@ import { SearchViewModel } from '../viewmodel/SearchViewModel';
 export struct SearchFilterBar {
   @Require @Param vm: SearchViewModel;
   @Param onCustomFocusChange: (focused: boolean) => void = (_focused: boolean): void => {};
+  @Param onInteract: () => void = (): void => {};
   @Local customInput: string = '';
 
   private currentPresets(): string[] {
@@ -139,8 +139,13 @@ export struct SearchFilterBar {
                 .fontColor(this.vm.extFilter.length === 0 ? AppColor.textEmphasize : AppColor.textSecondary)
                 .padding({ left: 10, right: 10, top: 5, bottom: 5 })
                 .borderRadius(AppRadius.pill)
-                .backgroundColor(this.vm.extFilter.length === 0 ? AppColor.select : AppColor.fill)
+                .backgroundColor(this.vm.extFilter.length === 0 ? AppColor.select : AppColor.surface)
+                .border({
+                  width: 0.6,
+                  color: this.vm.extFilter.length === 0 ? AppColor.selectBorder : AppColor.cardBorder,
+                })
                 .onClick(() => {
+                  this.onInteract();
                   this.vm.clearExts();
                 })
 
@@ -163,8 +168,13 @@ export struct SearchFilterBar {
                 }
                 .padding({ left: 10, right: this.vm.customExts.includes(ext) ? 8 : 10, top: 5, bottom: 5 })
                 .borderRadius(AppRadius.pill)
-                .backgroundColor(this.vm.extFilter.includes(ext) ? AppColor.select : AppColor.fill)
+                .backgroundColor(this.vm.extFilter.includes(ext) ? AppColor.select : AppColor.surface)
+                .border({
+                  width: 0.6,
+                  color: this.vm.extFilter.includes(ext) ? AppColor.selectBorder : AppColor.cardBorder,
+                })
                 .onClick(() => {
+                  this.onInteract();
                   this.vm.toggleExt(ext);
                 })
               }, (ext: string): string => ext)
@@ -242,7 +252,6 @@ export struct SearchFilterBar {
         .borderRadius(9)
         .backgroundColor(AppColor.surface)
         .border({ width: 0.5, color: AppColor.cardBorder })
-        .visualEffect(AppMaterial.lightButton())
         .hoverEffect(HoverEffect.Highlight)
         .bindMenu(this.sortMenu)
 
@@ -258,7 +267,6 @@ export struct SearchFilterBar {
         .borderRadius(9)
         .backgroundColor(AppColor.surface)
         .border({ width: 0.5, color: AppColor.cardBorder })
-        .visualEffect(AppMaterial.lightButton())
         .hoverEffect(HoverEffect.Highlight)
         .bindMenu(this.countMenu)
       }

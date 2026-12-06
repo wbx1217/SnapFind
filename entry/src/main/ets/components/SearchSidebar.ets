@@ -1,4 +1,3 @@
-import { AppMaterial } from '../common/theme/AppMaterial';
 import { AppColor, AppSpace, AppText } from '../common/theme/AppTheme';
 import {
   KIND_CATEGORIES, KindCategorySpec, scanRootColors, scanRootLabel, scanRootSymbol,
@@ -8,13 +7,13 @@ import { SearchViewModel } from '../viewmodel/SearchViewModel';
 /**
  * 左侧鸿蒙 PC 毛玻璃侧边栏：
  * 1. 智能分类（语义多色 SymbolGlyph + 选中缩放动效，「文件夹」排在最后）；
- * 2. 索引目录（桌面/文档/下载独立语义图标，其余自选目录统一文件夹图标 + 一键管理）。
+ * 2. 索引目录（桌面/文档/下载独立语义图标，其余自选目录统一文件夹图标）。
  */
 @ComponentV2
 export struct SearchSidebar {
   @Require @Param vm: SearchViewModel;
   @Param sidebarWidth: number = 216;
-  @Param onManageDirs: () => void = (): void => {};
+  @Param onInteract: () => void = (): void => {};
 
   @Local hoveredMask: number = -1;
 
@@ -43,24 +42,12 @@ export struct SearchSidebar {
 
           // 区块 2：索引目录
           Column({ space: 4 }) {
-            Row() {
-              Text('索引目录')
-                .fontSize(AppText.caption)
-                .fontWeight(FontWeight.Medium)
-                .fontColor(AppColor.textTertiary)
-              Blank()
-              Text('管理')
-                .fontSize(AppText.caption)
-                .fontWeight(FontWeight.Medium)
-                .fontColor(AppColor.textEmphasize)
-                .padding({ left: AppSpace.xs, right: AppSpace.xs, top: 2, bottom: 2 })
-                .borderRadius(6)
-                .onClick(() => {
-                  this.onManageDirs();
-                })
-            }
-            .width('100%')
-            .padding({ left: AppSpace.sm, right: AppSpace.xs, bottom: 2 })
+            Text('索引目录')
+              .fontSize(AppText.caption)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(AppColor.textTertiary)
+              .width('100%')
+              .padding({ left: AppSpace.sm, bottom: 2 })
 
             if (this.vm.scanRoots.length === 0) {
               Text(this.vm.authorized ? '未勾选任何目录' : '尚未授权个人目录')
@@ -139,11 +126,11 @@ export struct SearchSidebar {
       width: this.vm.activeMask === cat.mask ? 0.6 : 0,
       color: AppColor.selectBorder,
     })
-    .visualEffect(AppMaterial.lightPill())
     .onHover((isHover: boolean) => {
       this.hoveredMask = isHover ? cat.mask : -1;
     })
     .onClick(() => {
+      this.onInteract();
       this.vm.onFilterChanged(cat.mask);
     })
   }

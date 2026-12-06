@@ -44,6 +44,8 @@ export class SearchViewModel {
   /** 上次扫描耗时（毫秒）。0 表示还没完成过一次扫描。 */
   @Trace scanCostMs: number = 0;
   @Trace authorized: boolean = false;
+  /** 冷启动初始化（含持久化授权检查）是否已完成，避免已授权用户冷启动瞬间闪现「未授权」。 */
+  @Trace initialized: boolean = false;
   @Trace authorizedPath: string = '';
   @Trace selectedCount: number = 0;
   /**
@@ -156,6 +158,7 @@ export class SearchViewModel {
       return false;
     }
     this.syncSelection();
+    this.initialized = true;
     if (!this.authorized) {
       return false;
     }

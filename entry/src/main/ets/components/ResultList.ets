@@ -1,7 +1,6 @@
 import { BusinessError } from '@kit.BasicServicesKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { LOG_DOMAIN, LOG_TAG } from '../common/constants/AppConfig';
-import { AppMaterial } from '../common/theme/AppMaterial';
 import { AppColor, AppSpace, AppText } from '../common/theme/AppTheme';
 import { ResultItem } from '../data/model/ResultItem';
 import { SearchViewModel } from '../viewmodel/SearchViewModel';
@@ -21,6 +20,7 @@ export struct ResultList {
   @Require @Param listScroller: Scroller;
   @Param scrollResetToken: number = 0;
   @Param onRequestAuth: () => void = (): void => {};
+  @Param onRowInteract: () => void = (): void => {};
 
   @Monitor('scrollResetToken')
   onScrollReset(): void {
@@ -34,19 +34,32 @@ export struct ResultList {
 
   build() {
     Column() {
-      // 表头：精简只展示「匹配 n 项」（无底色、无右侧冗余列标题）
+      // 表头：精简只展示「匹配 n 项」，去掉底部分割线让列表自然衔接
       Row() {
         Text(`匹配 ${this.vm.totalMatched} 项`)
-          .fontSize(13)
+          .fontSize(12)
           .fontWeight(FontWeight.Medium)
-          .fontColor(AppColor.textSecondary)
+          .fontColor(AppColor.textTertiary)
       }
       .width('100%')
-      .height(38)
-      .padding({ left: AppSpace.lg, right: AppSpace.lg })
-      .border({ width: { bottom: 0.5 }, color: { bottom: AppColor.divider } })
+      .height(32)
+      .padding({ left: AppSpace.lg, right: AppSpace.lg, top: 4 })
 
-      if (!this.vm.authorized) {
+      if (!this.vm.initialized) {
+        // 冷启动检查持久化授权的极短间隙，只给轻柔准备态，绝不闪现「未授权」。
+        Column({ space: AppSpace.sm }) {
+          LoadingProgress()
+            .width(28)
+            .height(28)
+            .color(AppColor.brand)
+          Text('正在准备索引…')
+            .fontSize(AppText.caption)
+            .fontColor(AppColor.textSecondary)
+        }
+        .width('100%')
+        .layoutWeight(1)
+        .justifyContent(FlexAlign.Center)
+      } else if (!this.vm.authorized) {
         Column({ space: AppSpace.sm }) {
           Stack() {
             SymbolGlyph($r('sys.symbol.folder'))
@@ -94,6 +107,26 @@ export struct ResultList {
         .width('100%')
         .layoutWeight(1)
         .justifyContent(FlexAlign.Center)
+      } else if (this.vm.scanning && this.vm.resultCount === 0) {
+        Column({ space: AppSpace.sm }) {
+          LoadingProgress()
+            .width(30)
+            .height(30)
+            .color(AppColor.brand)
+
+          Text('正在扫描文件…')
+            .fontSize(AppText.section)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(AppColor.textPrimary)
+            .margin({ top: AppSpace.xs })
+
+          Text('扫描完成后将自动呈现结果')
+            .fontSize(AppText.caption)
+            .fontColor(AppColor.textSecondary)
+        }
+        .width('100%')
+        .layoutWeight(1)
+        .justifyContent(FlexAlign.Center)
       } else if (this.vm.resultCount === 0) {
         Column({ space: AppSpace.sm }) {
           Stack() {
@@ -113,7 +146,7 @@ export struct ResultList {
             .margin({ top: AppSpace.xs })
 
           Text(this.vm.query.length === 0
-            ? '可在左侧「索引目录 → 管理」中调整要搜索的个人目录'
+            ? '可在右上角「范围」中调整要搜索的个人目录'
             : '试试减少关键词，或清除后缀筛选')
             .fontSize(AppText.caption)
             .fontColor(AppColor.textSecondary)
@@ -132,6 +165,7 @@ export struct ResultList {
                   rowIndex: ri.index,
                   animBatch: this.vm.animBatch,
                   onSelect: () => {
+                    this.onRowInteract();
                     this.vm.selectItem(ri.item);
                   },
                 })
@@ -155,10 +189,8 @@ export struct ResultList {
     .width('100%')
     .layoutWeight(1)
     .borderRadius(16)
-    .backgroundColor(AppColor.surface)
+    .backgroundBlurStyle(BlurStyle.COMPONENT_ULTRA_THICK)
     .border({ width: 0.6, color: AppColor.cardBorder })
-    .shadow({ radius: 14, color: AppColor.cardShadow, offsetY: 3 })
-    .visualEffect(AppMaterial.lightCard())
     .clip(true)
   }
 }
