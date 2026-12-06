@@ -23,6 +23,8 @@ export class ScanRootManager {
   private readonly rootRepository: ScanRootRepository = new ScanRootRepository();
   private readonly selection: SelectionModel = new SelectionModel();
   private authorized: AuthorizedRoot | null = null;
+  /** 本次冷启动是否为首次自动授权（用于首次授权后引导用户确认个人目录下的索引范围）。 */
+  private freshlyAuthorized: boolean = false;
   private customExcludeNames: string[] = [];
   private disabledDefaults: string[] = [];
 
@@ -32,13 +34,28 @@ export class ScanRootManager {
     this.authService = new RootAuthService(context);
   }
 
-  /** 冷启动：读授权 → 激活 → 读勾选（首次回落到默认三目录）。 */
+  /**
+   * 冷启动：
+   * 1. 已有持久化授权 → 静默 `activatePermission`，零弹窗直接进入搜索；
+   * 2. 无授权或持久化权限失效 → 保持未授权状态（`authorized = null`），
+   *    由上层先展示 HDS 授权引导小弹窗向用户说明原因，待用户点击「前往授权」再拉起 Picker。
+   */
   async initialize(): Promise<void> {
+    this.freshlyAuthorized = false;
     this.authorized = await this.authStore.load();
     if (this.authorized !== null) {
-      await this.authService.activate(this.authorized.uri);
+      const activated: boolean = await this.authService.activate(this.authorized.uri);
+      if (!activated) {
+        hilog.warn(LOG_DOMAIN, LOG_TAG, 'persisted root permission expired, require re-auth');
+        this.authorized = null;
+      }
     }
     await this.reloadSelection();
+  }
+
+  /** 是否在本次冷启动刚刚完成首次授权。 */
+  isFreshlyAuthorized(): boolean {
+    return this.freshlyAuthorized;
   }
 
   /** 目录页保存后重新加载勾选结果与名单开关。 */

@@ -5,9 +5,14 @@ import { hilog } from '@kit.PerformanceAnalysisKit';
 import { LOG_DOMAIN, LOG_TAG } from '../../common/constants/AppConfig';
 import { AuthorizedRoot } from '../model/AuthorizedRoot';
 
+/** 鸿蒙 PC「个人」目录固定 URI：授权后即可访问个人下的全部子目录（不限于桌面/文档/下载）。 */
+export const PERSONAL_ROOT_URI: string = 'file://docs/storage/Users/currentUser/';
+
 /**
- * 目录授权能力：Picker 选目录 → 持久化授权 → URI 转沙箱路径。
- * 只负责授权本身，不关心要索引哪些子目录。
+ * 目录授权能力：
+ * 使用鸿蒙 2in1 专属 `DocumentSelectOptions.authMode = true` + 固定 `defaultFilePathUri`（个人目录），
+ * 冷启动直接弹出单次授权确认弹窗，无需用户手动进文件选择器翻找目录；
+ * 随后通过 `fileShare.persistPermission` 持久化授权，后续启动静默 `activatePermission`。
  */
 export class RootAuthService {
   private context: common.UIAbilityContext;
@@ -24,12 +29,23 @@ export class RootAuthService {
     return policy;
   }
 
-  /** 用户取消返回 null；授权失败抛异常由上层决定是否提示。 */
+  /**
+   * 固定授权「个人」目录（`authMode = true` + `file://docs/storage/Users/currentUser/`）：
+   * - 末尾斜杠可避免系统报 `forbidden default file path uri` / 「不存在“home”」；
+   * - `authMode = true` 由系统锁定只能授权「个人」目录并展示系统提示条，防止用户误选其他目录；
+   * - 授权后通过 `fileShare.persistPermission` 持久化，后续启动全程静默激活。
+   * 用户取消返回 null。
+   */
   async pickRoot(): Promise<AuthorizedRoot | null> {
     const documentPicker = new picker.DocumentViewPicker(this.context);
     const options = new picker.DocumentSelectOptions();
     options.selectMode = picker.DocumentSelectMode.FOLDER;
+    options.defaultFilePathUri = PERSONAL_ROOT_URI;
+    options.authMode = true;
+    hilog.info(LOG_DOMAIN, LOG_TAG, `pickRoot authMode=true uri=${PERSONAL_ROOT_URI}`);
     const uris: string[] = await documentPicker.select(options);
+    hilog.info(LOG_DOMAIN, LOG_TAG, `pickRoot returned count=${uris.length}`);
+
     if (uris.length === 0) {
       return null;
     }
@@ -45,7 +61,7 @@ export class RootAuthService {
     return root;
   }
 
-  /** 冷启动激活已持久化的授权；失败不致命，读不到目录时上层会提示重新授权。 */
+  /** 冷启动激活已持久化的授权；失败返回 false，上层可按需重新发起授权。 */
   async activate(uri: string): Promise<boolean> {
     try {
       await fileShare.activatePermission([RootAuthService.policyOf(uri)]);
