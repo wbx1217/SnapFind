@@ -41,7 +41,7 @@ export class FileActionService {
     return '';
   }
 
-  /** 调用系统默认应用打开文件（携带精确 MIME Type 路由至 WPS 等已安装应用），或在文件管理器中打开目录。 */
+  /** 调用系统默认应用打开文件（携带精确 MIME Type 路由至已安装应用），或在文件管理器中打开目录。 */
   static async openFile(context: common.UIAbilityContext, path: string, isFolder: boolean): Promise<boolean> {
     const cleanPath: string = FileActionService.normalizePath(path);
     if (isFolder) {
@@ -50,34 +50,34 @@ export class FileActionService {
     const uri: string = fileUri.getUriFromPath(cleanPath);
     const mimeType: string = FileActionService.resolveMimeType(cleanPath);
 
-    // 优先带精确 MIME Type + 读写权限（WPS 等办公应用优先响应编辑/打开）；
-    // 若仅持有只读目录权限导致写标志被拒，自动降级为精确 MIME Type + 只读权限。
-    const rwWant: Want = {
+    // 关键：本应用通过 Picker 持久化持有的是 READ_MODE，因此跨应用临时授权 flags 必须严格使用
+    // FLAG_AUTH_READ_URI_PERMISSION（若附加 WRITE 标志，UPMS 会因调用方无写权限而整条拒绝授权，
+    // 导致目标应用拉起后读不到文件、停在主页或提示「该文件可能已移动或重命名」）。
+    const want: Want = {
       action: 'ohos.want.action.viewData',
       uri: uri,
-      flags: wantConstant.Flags.FLAG_AUTH_READ_URI_PERMISSION | wantConstant.Flags.FLAG_AUTH_WRITE_URI_PERMISSION,
+      flags: wantConstant.Flags.FLAG_AUTH_READ_URI_PERMISSION,
     };
     if (mimeType.length > 0) {
-      rwWant.type = mimeType;
+      want.type = mimeType;
     }
     try {
-      hilog.info(LOG_DOMAIN, LOG_TAG, `openFile start(rw): type=${mimeType} uri=${uri}`);
-      await context.startAbility(rwWant);
+      hilog.info(LOG_DOMAIN, LOG_TAG, `openFile start: type=${mimeType} uri=${uri}`);
+      await context.startAbility(want);
       return true;
     } catch (err) {
       const e = err as BusinessError;
-      hilog.warn(LOG_DOMAIN, LOG_TAG, `openFile(rw) failed (${e.code}): ${e.message}, fallback read-only`);
+      hilog.warn(LOG_DOMAIN, LOG_TAG, `openFile with type failed (${e.code}): ${e.message}, retry without type`);
+      if (mimeType.length === 0) {
+        return false;
+      }
       try {
-        const roWant: Want = {
+        const fallbackWant: Want = {
           action: 'ohos.want.action.viewData',
           uri: uri,
           flags: wantConstant.Flags.FLAG_AUTH_READ_URI_PERMISSION,
         };
-        if (mimeType.length > 0) {
-          roWant.type = mimeType;
-        }
-        hilog.info(LOG_DOMAIN, LOG_TAG, `openFile start(ro): type=${mimeType} uri=${uri}`);
-        await context.startAbility(roWant);
+        await context.startAbility(fallbackWant);
         return true;
       } catch (err2) {
         const e2 = err2 as BusinessError;
