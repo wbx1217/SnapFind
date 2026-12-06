@@ -6,6 +6,7 @@ import { DEFAULT_DISPLAY_COUNT, LOG_DOMAIN, LOG_TAG, HYDRATE_BUFFER, HYDRATE_MAX
 import { KIND_ALL, SORT_NAME, SortOrder } from '../common/constants/SearchKinds';
 import { PreferenceStore } from '../data/repository/PreferenceStore';
 import { SearchRepository } from '../data/repository/SearchRepository';
+import { SoundFeedbackService } from '../data/service/SoundFeedbackService';
 import { ResultItem } from '../data/model/ResultItem';
 import { normalizeExtInput } from '../domain/ExtFilter';
 import { extsMatchMask } from '../domain/ExtTable';
@@ -127,6 +128,8 @@ export class SearchViewModel {
   private lastRescanAt: number = 0;
   /** 偏好持久化（显示数量、排序方式）。初始化前为 null。 */
   private prefs: PreferenceStore | null = null;
+  /** 扫描完成时的轻柔提示音服务。 */
+  private soundFeedback: SoundFeedbackService | null = null;
 
   /**
    * 冷启动初始化：返回 `true` 表示刚刚完成首次「个人」目录授权，
@@ -136,6 +139,7 @@ export class SearchViewModel {
     // 快照固定放沙箱 cacheDir：它是「可重建数据」，系统空间紧张时允许清理，
     // 清掉也只是下次启动慢一点，语义正好对得上。
     this.cacheDir = context.cacheDir;
+    this.soundFeedback = new SoundFeedbackService(context);
 
     // 先恢复用户偏好，再启动引擎：否则第一次查询会用错排序/数量，
     // 用户会看到列表闪一下再变。
@@ -196,6 +200,10 @@ export class SearchViewModel {
     if (this.searchTimer >= 0) {
       clearTimeout(this.searchTimer);
       this.searchTimer = -1;
+    }
+    if (this.soundFeedback !== null) {
+      this.soundFeedback.release();
+      this.soundFeedback = null;
     }
   }
 
@@ -715,6 +723,9 @@ export class SearchViewModel {
       }
       hilog.info(LOG_DOMAIN, LOG_TAG,
         `phase1 namespace scan finished in ${this.scanCostMs}ms, files=${count}`);
+      if (this.soundFeedback !== null) {
+        this.soundFeedback.playScanDone();
+      }
     } else if (!wasCalibrating && calibrating && this.calibrationStartedAt === 0) {
       this.calibrationStartedAt = Date.now();
     }
