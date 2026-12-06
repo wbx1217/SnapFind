@@ -96,6 +96,13 @@ export class SearchViewModel {
   /** 当前生效的索引目录列表（供左侧边栏展示）。 */
   @Trace scanRoots: string[] = [];
 
+  /**
+   * 列表首屏入场动效批次令牌：
+   * - 仅在「空结果 → 首次出现结果」或「用户主动变更查询/分类/后缀/排序」时递增；
+   * - 扫描期轮询增量更新不递增，避免列表每 500ms 重复闪烁。
+   */
+  @Trace animBatch: number = 0;
+
   /** 上次后台校准耗时（ms），用于 hilog 诊断。 */
   @Trace calibrationCostMs: number = 0;
 
@@ -148,9 +155,12 @@ export class SearchViewModel {
     if (!this.authorized) {
       return false;
     }
-    // 立刻按默认三目录在后台开扫，不浪费用户浏览目录选择页的时间。
+    if (this.rootManager.isFreshlyAuthorized()) {
+      // 首次授权完成后不提前开扫，先由调用方打开目录选择页，待用户点击「保存并返回」后再正式启动扫描。
+      return true;
+    }
     this.applyScanConfig(false);
-    return this.rootManager.isFreshlyAuthorized();
+    return false;
   }
 
   /** 把当前偏好写回磁盘。失败静默：下次启动回到默认值，不影响本会话。 */
@@ -276,6 +286,34 @@ export class SearchViewModel {
     this.selectedItem = item;
   }
 
+  /**
+   * 键盘上下方向键移动选中行（步长 delta = -1 / +1），返回新选中下标；无结果返回 -1。
+   * 供页面同步滚动列表使选中行保持在视口内。
+   */
+  moveSelection(delta: number): number {
+    const len: number = this.hits.length;
+    if (len === 0) {
+      return -1;
+    }
+    let cur: number = -1;
+    for (let i = 0; i < len; i++) {
+      if (this.hits[i].path === this.selectedPath) {
+        cur = i;
+        break;
+      }
+    }
+    let nextIdx: number;
+    if (cur < 0) {
+      nextIdx = delta >= 0 ? 0 : len - 1;
+    } else {
+      nextIdx = Math.max(0, Math.min(len - 1, cur + delta));
+    }
+    const target: ResultItem = this.hits[nextIdx];
+    this.selectedPath = target.path;
+    this.selectedItem = target;
+    return nextIdx;
+  }
+
   toggleSidebar(): void {
     this.showSidebar = !this.showSidebar;
   }
@@ -311,7 +349,7 @@ export class SearchViewModel {
     this.persistPrefs();
   }
 
-  /** 拉起 Picker 授权目录；成功后按默认范围扫描。返回是否已获得授权。 */
+  /** 拉起系统 Picker 授权目录；返回是否已获得授权（不提前开扫，等目录页保存后再扫）。 */
   async authorizeRoot(): Promise<boolean> {
     if (this.rootManager === null) {
       return false;
@@ -321,11 +359,7 @@ export class SearchViewModel {
       return false;
     }
     this.syncSelection();
-    if (!ok) {
-      return false;
-    }
-    this.applyScanConfig(false);
-    return true;
+    return ok;
   }
 
   /**
@@ -476,7 +510,11 @@ export class SearchViewModel {
     this.totalMatched = result.totalMatched;
     // 截到用户选择的显示数量。注意 resultCount 反映的是**渲染规模**，
     // totalMatched 才是命中总数 —— 状态栏两个都显示，用户能看出被截了。
+    const wasEmpty: boolean = this.hits.length === 0;
     const visible: SearchHit[] = result.hits.slice(0, this.displayCount);
+    if (visible.length > 0 && (userInitiated || wasEmpty)) {
+      this.animBatch++;
+    }
     this.applyHits(visible);
     // 用户主动改条件才回顶；扫描推进时保持用户当前的位置。
     if (userInitiated) {

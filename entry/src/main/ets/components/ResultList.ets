@@ -128,6 +128,8 @@ export struct ResultList {
                 ResultRow({
                   item: ri.item,
                   selected: ri.item.path === this.vm.selectedPath,
+                  rowIndex: ri.index,
+                  animBatch: this.vm.animBatch,
                   onSelect: () => {
                     this.vm.selectItem(ri.item);
                   },

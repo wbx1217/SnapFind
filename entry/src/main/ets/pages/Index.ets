@@ -1,17 +1,22 @@
 import { common } from '@kit.AbilityKit';
 import { BusinessError } from '@kit.BasicServicesKit';
+import { KeyCode } from '@kit.InputKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { HdsNavigation } from '@kit.UIDesignKit';
 import { LOG_DOMAIN, LOG_TAG } from '../common/constants/AppConfig';
 import { ROUTE_DIRECTORY_TREE } from '../common/constants/Routes';
+import { KIND_FOLDER } from '../common/constants/SearchKinds';
 import { DirectoryNavParam } from '../common/model/NavParams';
 import { AppColor, AppRadius, AppSpace, AppText } from '../common/theme/AppTheme';
-import { AuthGuideModal } from '../components/AuthGuideModal';
 import { PreviewPane } from '../components/PreviewPane';
 import { ResultList } from '../components/ResultList';
 import { SearchFilterBar } from '../components/SearchFilterBar';
 import { SearchSidebar } from '../components/SearchSidebar';
+import { ResultItem } from '../data/model/ResultItem';
+import { FileActionService } from '../data/service/FileActionService';
 import { SearchViewModel } from '../viewmodel/SearchViewModel';
+
+const MAIN_SEARCH_ID: string = 'main_search_input';
 
 /** 响应式断点（鸿蒙 2in1 宽窗最佳实践）：窄窗自动收起副栏、全屏宽窗适度加宽栏宽与搜索框。 */
 const BP_COMPACT: number = 820;
@@ -31,11 +36,10 @@ struct Index {
   @Provider('pageInfos') pageStack: NavPathStack = new NavPathStack();
   @Local windowWidth: number = 1080;
   @Local rescanBounce: number = 0;
-  @Local showAuthGuide: boolean = false;
-  @Local authCancelledOnce: boolean = false;
-  @Local authorizing: boolean = false;
   private listScroller: Scroller = new Scroller();
   private userToggledPanes: boolean = false;
+  private searchInputFocused: boolean = false;
+  private customExtFocused: boolean = false;
 
   @Provider('onDirectorySaved') onDirectorySaved: () => void = (): void => {
     hilog.info(LOG_DOMAIN, LOG_TAG, 'onDirectorySaved callback triggered');
@@ -61,52 +65,32 @@ struct Index {
   private async initApp(): Promise<void> {
     const started: number = Date.now();
     hilog.info(LOG_DOMAIN, LOG_TAG, 'Index initApp start');
-    await this.vm.initialize(
+    const freshlyAuthorized: boolean = await this.vm.initialize(
       this.getUIContext().getHostContext() as common.UIAbilityContext
     );
-    if (!this.vm.authorized) {
-      this.showAuthGuide = true;
-    }
     hilog.info(LOG_DOMAIN, LOG_TAG,
-      `Index initApp done in ${Date.now() - started}ms, authorized=${this.vm.authorized}`);
-  }
-
-  private async handleConfirmAuth(): Promise<void> {
-    if (this.authorizing) {
-      return;
-    }
-    this.authorizing = true;
-    hilog.info(LOG_DOMAIN, LOG_TAG, 'AuthGuideModal confirmed, opening system picker');
-    const ok: boolean = await this.vm.authorizeRoot();
-    this.authorizing = false;
-    if (ok) {
-      this.authCancelledOnce = false;
-      this.showAuthGuide = false;
-      hilog.info(LOG_DOMAIN, LOG_TAG, 'AuthGuideModal authorization succeeded, opening directory tree');
+      `Index initApp done in ${Date.now() - started}ms, authorized=${this.vm.authorized}, freshly=${freshlyAuthorized}`);
+    if (freshlyAuthorized) {
       this.pageStack.pushPathByName(ROUTE_DIRECTORY_TREE, new DirectoryNavParam(true));
-    } else {
-      this.authCancelledOnce = true;
-      hilog.warn(LOG_DOMAIN, LOG_TAG, 'AuthGuideModal authorization cancelled by user');
     }
   }
 
-  private dismissAuthGuide(): void {
-    hilog.info(LOG_DOMAIN, LOG_TAG, 'AuthGuideModal dismissed, entering app unauthorized');
-    this.showAuthGuide = false;
-  }
-
-  private promptAuthGuide(): void {
-    this.authCancelledOnce = false;
-    this.showAuthGuide = true;
+  private async requestAuthorize(): Promise<void> {
+    hilog.info(LOG_DOMAIN, LOG_TAG, 'requestAuthorize start');
+    const ok: boolean = await this.vm.authorizeRoot();
+    if (ok) {
+      this.pageStack.pushPathByName(ROUTE_DIRECTORY_TREE, new DirectoryNavParam(true));
+    }
   }
 
   private async openDirectory(): Promise<void> {
     try {
+      const wasAuthorized: boolean = this.vm.authorized;
       const ok: boolean = await this.vm.ensureAuthorized();
       if (!ok) {
         return;
       }
-      this.pageStack.pushPathByName(ROUTE_DIRECTORY_TREE, new DirectoryNavParam(false));
+      this.pageStack.pushPathByName(ROUTE_DIRECTORY_TREE, new DirectoryNavParam(!wasAuthorized));
       hilog.info(LOG_DOMAIN, LOG_TAG, `directory opened, stack=${this.pageStack.size()}`);
     } catch (err) {
       const e = err as BusinessError;
@@ -151,9 +135,126 @@ struct Index {
     }
   }
 
+  /**
+   * 桌面端键盘快捷键：
+   * - Ctrl + F：聚焦搜索框
+   * - Esc：清空搜索词
+   * - ↑ / ↓：切换选中结果并滚动至视口内，实时联动右侧预览
+   * - Enter：用默认应用打开当前选中文件/目录（自定义后缀输入时让给提交后缀）
+   * - Space：非文本输入态下调用系统 PreviewKit 快速预览当前选中文件
+   */
+  private handleKeyEvent(event: KeyEvent): void {
+    if (event.type !== KeyType.Down) {
+      return;
+    }
+    // 仅在主页处于栈顶时响应，避免在目录管理页误触。
+    if (this.pageStack.size() > 0) {
+      return;
+    }
+
+    let ctrlPressed: boolean = false;
+    try {
+      ctrlPressed = event.getModifierKeyState !== undefined && event.getModifierKeyState(['Ctrl']);
+    } catch (_err) {
+      ctrlPressed = false;
+    }
+
+    if (ctrlPressed && event.keyCode === KeyCode.KEYCODE_F) {
+      try {
+        this.getUIContext().getFocusController().requestFocus(MAIN_SEARCH_ID);
+      } catch (_err) {
+        // ignore focus error
+      }
+      event.stopPropagation();
+      return;
+    }
+
+    if (event.keyCode === KeyCode.KEYCODE_ESCAPE) {
+      if (this.vm.query.length > 0) {
+        this.vm.onQueryChanged('');
+        event.stopPropagation();
+      }
+      return;
+    }
+
+    if (event.keyCode === KeyCode.KEYCODE_DPAD_DOWN) {
+      const idx: number = this.vm.moveSelection(1);
+      if (idx >= 0) {
+        this.scrollSelectionIntoView(idx);
+        event.stopPropagation();
+      }
+      return;
+    }
+
+    if (event.keyCode === KeyCode.KEYCODE_DPAD_UP) {
+      const idx: number = this.vm.moveSelection(-1);
+      if (idx >= 0) {
+        this.scrollSelectionIntoView(idx);
+        event.stopPropagation();
+      }
+      return;
+    }
+
+    if ((event.keyCode === KeyCode.KEYCODE_ENTER || event.keyCode === KeyCode.KEYCODE_NUMPAD_ENTER)
+      && !this.customExtFocused) {
+      const target: ResultItem | null = this.vm.selectedItem;
+      if (target !== null) {
+        this.openSelectedByKey(target);
+        event.stopPropagation();
+      }
+      return;
+    }
+
+    if (event.keyCode === KeyCode.KEYCODE_SPACE && !this.searchInputFocused && !this.customExtFocused) {
+      const target: ResultItem | null = this.vm.selectedItem;
+      if (target !== null && (target.hit.kind & KIND_FOLDER) === 0) {
+        this.previewSelectedByKey(target);
+        event.stopPropagation();
+      }
+    }
+  }
+
+  private scrollSelectionIntoView(index: number): void {
+    try {
+      this.listScroller.scrollToIndex(index, true, ScrollAlign.AUTO);
+    } catch (_err) {
+      // ignore scroll error
+    }
+  }
+
+  private async openSelectedByKey(item: ResultItem): Promise<void> {
+    const context: common.UIAbilityContext = this.getUIContext().getHostContext() as common.UIAbilityContext;
+    const isFolder: boolean = (item.hit.kind & KIND_FOLDER) !== 0;
+    const ok: boolean = await FileActionService.openFile(context, item.path, isFolder);
+    if (!ok) {
+      try {
+        this.getUIContext().getPromptAction().showToast({
+          message: '未找到可打开此文件的应用',
+          duration: 1600,
+        });
+      } catch (_err) {
+        // ignore
+      }
+    }
+  }
+
+  private async previewSelectedByKey(item: ResultItem): Promise<void> {
+    const context: common.UIAbilityContext = this.getUIContext().getHostContext() as common.UIAbilityContext;
+    const ok: boolean = await FileActionService.previewFile(context, item.path, item.hit.name);
+    if (!ok) {
+      try {
+        this.getUIContext().getPromptAction().showToast({
+          message: '该文件类型暂不支持系统快速预览',
+          duration: 1600,
+        });
+      } catch (_err) {
+        // ignore
+      }
+    }
+  }
+
   build() {
-    Stack() {
-      HdsNavigation(this.pageStack) {
+    HdsNavigation(this.pageStack) {
       Column() {
         // 顶部 2in1 一体化搜索与状态栏
         Row({ space: AppSpace.md }) {
@@ -192,7 +293,7 @@ struct Index {
               .borderRadius(12)
               .backgroundColor(AppColor.fill)
               .onClick(() => {
-                this.promptAuthGuide();
+                this.requestAuthorize();
               })
             } else {
               Row({ space: 6 }) {
@@ -223,6 +324,7 @@ struct Index {
           // 中间：居中自适应胶囊搜索框
           Row() {
             Search({ value: this.vm.query, placeholder: '搜索文件名，空格分隔多词（如：鸿蒙 pdf）…' })
+              .id(MAIN_SEARCH_ID)
               .width('100%')
               .constraintSize({ maxWidth: this.searchMaxWidth() })
               .height(38)
@@ -231,6 +333,12 @@ struct Index {
               .placeholderColor(AppColor.textTertiary)
               .placeholderFont({ size: AppText.body })
               .textFont({ size: AppText.body })
+              .onFocus(() => {
+                this.searchInputFocused = true;
+              })
+              .onBlur(() => {
+                this.searchInputFocused = false;
+              })
               .onChange((value: string) => {
                 this.vm.onQueryChanged(value);
               })
@@ -323,13 +431,18 @@ struct Index {
 
           // 中间：后缀筛选条 + 卡片式结果表
           Column({ space: AppSpace.sm }) {
-            SearchFilterBar({ vm: this.vm })
+            SearchFilterBar({
+              vm: this.vm,
+              onCustomFocusChange: (focused: boolean) => {
+                this.customExtFocused = focused;
+              },
+            })
             ResultList({
               vm: this.vm,
               listScroller: this.listScroller,
               scrollResetToken: this.vm.scrollResetToken,
               onRequestAuth: () => {
-                this.promptAuthGuide();
+                this.requestAuthorize();
               },
             })
           }
@@ -360,26 +473,13 @@ struct Index {
       .onAreaChange((_oldVal: Area, newVal: Area) => {
         this.handleWindowResize(Number(newVal.width));
       })
+      .onKeyEvent((event: KeyEvent) => {
+        this.handleKeyEvent(event);
+      })
     }
     .width('100%')
     .height('100%')
     .hideTitleBar(true)
     .mode(NavigationMode.Stack)
-
-      if (this.showAuthGuide && !this.vm.authorized) {
-        AuthGuideModal({
-          cancelledOnce: this.authCancelledOnce,
-          authorizing: this.authorizing,
-          onConfirm: () => {
-            this.handleConfirmAuth();
-          },
-          onDismiss: () => {
-            this.dismissAuthGuide();
-          },
-        })
-      }
-    }
-    .width('100%')
-    .height('100%')
   }
 }

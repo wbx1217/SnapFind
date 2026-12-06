@@ -6,12 +6,13 @@ import { SearchViewModel } from '../viewmodel/SearchViewModel';
 
 /**
  * 紧凑筛选与排序工具条：
- * - 左侧：随智能分类动态切换的快捷后缀胶囊（支持多选 OR）+ 内联「+ 自定义后缀」输入框；
- * - 右侧：排序切换菜单 + 显示数量菜单。
+ * - 左侧：独立裁剪（clip）的可横向滚动后缀胶囊区（窄窗自动在胶囊区内横向滚动，永不与右侧图标重叠）；
+ * - 右侧：固定不收缩的纯语义图标按钮（排序 = 语义图标 + 升降序箭头；显示数量 = 列表图标），点击弹出中文菜单。
  */
 @ComponentV2
 export struct SearchFilterBar {
   @Require @Param vm: SearchViewModel;
+  @Param onCustomFocusChange: (focused: boolean) => void = (_focused: boolean): void => {};
   @Local customInput: string = '';
 
   private currentPresets(): string[] {
@@ -37,21 +38,60 @@ export struct SearchFilterBar {
     this.customInput = '';
   }
 
+  private sortFieldSymbol(): Resource {
+    if (this.vm.sortOrder.field === SORT_NAME) {
+      return $r('sys.symbol.textformat');
+    }
+    if (this.vm.sortOrder.field === SORT_SIZE) {
+      return $r('sys.symbol.externaldrive');
+    }
+    return $r('sys.symbol.clock');
+  }
+
+  private sortFieldColors(): ResourceColor[] {
+    if (this.vm.sortOrder.field === SORT_NAME) {
+      return ['#7C3AED', '#A78BFA'];
+    }
+    if (this.vm.sortOrder.field === SORT_SIZE) {
+      return ['#D97706', '#F59E0B'];
+    }
+    return ['#0A59F7', '#60A5FA'];
+  }
+
+  private sortDirectionSymbol(): Resource {
+    return this.vm.sortOrder.asc ? $r('sys.symbol.arrow_up') : $r('sys.symbol.arrow_down');
+  }
+
   @Builder
   private sortMenu() {
     Menu() {
-      MenuItem({ content: '修改时间（最近 / 最早）' })
+      MenuItem({
+        content: this.vm.sortOrder.field === SORT_MTIME
+          ? (this.vm.sortOrder.asc ? '修改时间（最早优先）' : '修改时间（最近优先）')
+          : '修改时间',
+      })
         .selected(this.vm.sortOrder.field === SORT_MTIME)
+        .contentFontColor(this.vm.sortOrder.field === SORT_MTIME ? AppColor.textEmphasize : AppColor.textPrimary)
         .onClick(() => {
           this.vm.onSortChanged(SORT_MTIME);
         })
-      MenuItem({ content: '名称（A→Z / Z→A）' })
+      MenuItem({
+        content: this.vm.sortOrder.field === SORT_NAME
+          ? (this.vm.sortOrder.asc ? '名称（A → Z）' : '名称（Z → A）')
+          : '名称',
+      })
         .selected(this.vm.sortOrder.field === SORT_NAME)
+        .contentFontColor(this.vm.sortOrder.field === SORT_NAME ? AppColor.textEmphasize : AppColor.textPrimary)
         .onClick(() => {
           this.vm.onSortChanged(SORT_NAME);
         })
-      MenuItem({ content: '大小（最大 / 最小）' })
+      MenuItem({
+        content: this.vm.sortOrder.field === SORT_SIZE
+          ? (this.vm.sortOrder.asc ? '大小（最小优先）' : '大小（最大优先）')
+          : '大小',
+      })
         .selected(this.vm.sortOrder.field === SORT_SIZE)
+        .contentFontColor(this.vm.sortOrder.field === SORT_SIZE ? AppColor.textEmphasize : AppColor.textPrimary)
         .onClick(() => {
           this.vm.onSortChanged(SORT_SIZE);
         })
@@ -61,137 +101,169 @@ export struct SearchFilterBar {
   @Builder
   private countMenu() {
     Menu() {
-      ForEach(DISPLAY_COUNT_OPTIONS, (n: number) => {
-        MenuItem({ content: `最多 ${n} 项` })
-          .selected(this.vm.displayCount === n)
-          .onClick(() => {
-            this.vm.onDisplayCountChanged(n);
-          })
-      }, (n: number): string => `${n}`)
+      MenuItemGroup({ header: '显示数量' }) {
+        ForEach(DISPLAY_COUNT_OPTIONS, (n: number) => {
+          MenuItem({ content: `${n}` })
+            .selected(this.vm.displayCount === n)
+            .contentFontColor(this.vm.displayCount === n ? AppColor.textEmphasize : AppColor.textPrimary)
+            .onClick(() => {
+              this.vm.onDisplayCountChanged(n);
+            })
+        }, (n: number): string => `${n}`)
+      }
     }
   }
 
   build() {
     Row({ space: AppSpace.sm }) {
-      // 左侧：后缀胶囊条（可横向滚动避免窄窗折行）
-      Scroll() {
-        Row({ space: 6 }) {
-          Text('后缀:')
-            .fontSize(AppText.caption)
-            .fontColor(AppColor.textTertiary)
+      // 固定标签「后缀:」不随横向滚动移出视野
+      Text('后缀:')
+        .fontSize(AppText.caption)
+        .fontColor(AppColor.textTertiary)
+        .flexShrink(0)
 
-          if (this.vm.activeMask === KIND_FOLDER) {
-            Text('文件夹分类不使用后缀筛选')
-              .fontSize(AppText.caption)
-              .fontColor(AppColor.textTertiary)
-          } else {
-            // 「全部」复位胶囊
-            Text('全部')
-              .fontSize(AppText.caption)
-              .fontWeight(this.vm.extFilter.length === 0 ? FontWeight.Medium : FontWeight.Regular)
-              .fontColor(this.vm.extFilter.length === 0 ? AppColor.textEmphasize : AppColor.textSecondary)
-              .padding({ left: 10, right: 10, top: 5, bottom: 5 })
-              .borderRadius(AppRadius.pill)
-              .backgroundColor(this.vm.extFilter.length === 0 ? AppColor.select : AppColor.fill)
-              .onClick(() => {
-                this.vm.clearExts();
-              })
+      // 左侧独立可横向滚动胶囊容器：严格 clip(true) 防止内容溢出遮挡右侧图标按钮
+      Row() {
+        Scroll() {
+          Row({ space: 6 }) {
+            if (this.vm.activeMask === KIND_FOLDER) {
+              Text('文件夹分类不使用后缀筛选')
+                .fontSize(AppText.caption)
+                .fontColor(AppColor.textTertiary)
+            } else {
+              // 「全部」复位胶囊
+              Text('全部')
+                .fontSize(AppText.caption)
+                .fontWeight(this.vm.extFilter.length === 0 ? FontWeight.Medium : FontWeight.Regular)
+                .fontColor(this.vm.extFilter.length === 0 ? AppColor.textEmphasize : AppColor.textSecondary)
+                .padding({ left: 10, right: 10, top: 5, bottom: 5 })
+                .borderRadius(AppRadius.pill)
+                .backgroundColor(this.vm.extFilter.length === 0 ? AppColor.select : AppColor.fill)
+                .onClick(() => {
+                  this.vm.clearExts();
+                })
 
-            // 动态推荐 + 用户自定义胶囊
-            ForEach(this.currentPresets(), (ext: string) => {
-              Row({ space: 4 }) {
-                Text(`.${ext}`)
-                  .fontSize(AppText.caption)
-                  .fontWeight(this.vm.extFilter.includes(ext) ? FontWeight.Medium : FontWeight.Regular)
-                  .fontColor(this.vm.extFilter.includes(ext) ? AppColor.textEmphasize : AppColor.textSecondary)
+              // 动态推荐 + 用户自定义胶囊
+              ForEach(this.currentPresets(), (ext: string) => {
+                Row({ space: 4 }) {
+                  Text(`.${ext}`)
+                    .fontSize(AppText.caption)
+                    .fontWeight(this.vm.extFilter.includes(ext) ? FontWeight.Medium : FontWeight.Regular)
+                    .fontColor(this.vm.extFilter.includes(ext) ? AppColor.textEmphasize : AppColor.textSecondary)
 
-                if (this.vm.customExts.includes(ext)) {
-                  SymbolGlyph($r('sys.symbol.xmark'))
-                    .fontSize(10)
-                    .fontColor([this.vm.extFilter.includes(ext) ? AppColor.textEmphasize : AppColor.textTertiary])
-                    .onClick(() => {
-                      this.vm.removeCustomExt(ext);
-                    })
+                  if (this.vm.customExts.includes(ext)) {
+                    SymbolGlyph($r('sys.symbol.xmark'))
+                      .fontSize(10)
+                      .fontColor([this.vm.extFilter.includes(ext) ? AppColor.textEmphasize : AppColor.textTertiary])
+                      .onClick(() => {
+                        this.vm.removeCustomExt(ext);
+                      })
+                  }
                 }
+                .padding({ left: 10, right: this.vm.customExts.includes(ext) ? 8 : 10, top: 5, bottom: 5 })
+                .borderRadius(AppRadius.pill)
+                .backgroundColor(this.vm.extFilter.includes(ext) ? AppColor.select : AppColor.fill)
+                .onClick(() => {
+                  this.vm.toggleExt(ext);
+                })
+              }, (ext: string): string => ext)
+
+              // 内联「+ 自定义后缀」输入框
+              Row({ space: 4 }) {
+                SymbolGlyph($r('sys.symbol.plus'))
+                  .fontSize(11)
+                  .fontColor([AppColor.textTertiary])
+                TextInput({ text: this.customInput, placeholder: '自定义后缀 回车' })
+                  .width(104)
+                  .height(24)
+                  .padding(0)
+                  .fontSize(11)
+                  .placeholderFont({ size: 11 })
+                  .placeholderColor(AppColor.textTertiary)
+                  .fontColor(AppColor.textPrimary)
+                  .backgroundColor(Color.Transparent)
+                  .enterKeyType(EnterKeyType.Done)
+                  .onChange((val: string) => {
+                    this.customInput = val;
+                  })
+                  .onSubmit(() => {
+                    this.submitCustom();
+                  })
+                  .onFocus(() => {
+                    this.onCustomFocusChange(true);
+                  })
+                  .onBlur(() => {
+                    this.onCustomFocusChange(false);
+                  })
               }
-              .padding({ left: 10, right: this.vm.customExts.includes(ext) ? 8 : 10, top: 5, bottom: 5 })
-              .borderRadius(AppRadius.pill)
-              .backgroundColor(this.vm.extFilter.includes(ext) ? AppColor.select : AppColor.fill)
-              .onClick(() => {
-                this.vm.toggleExt(ext);
-              })
-            }, (ext: string): string => ext)
-
-            // 内联「+ 自定义后缀」输入框
-            Row({ space: 4 }) {
-              SymbolGlyph($r('sys.symbol.plus'))
-                .fontSize(11)
-                .fontColor([AppColor.textTertiary])
-              TextInput({ text: this.customInput, placeholder: '自定义后缀 回车' })
-                .width(104)
-                .height(24)
-                .padding(0)
-                .fontSize(11)
-                .placeholderFont({ size: 11 })
-                .placeholderColor(AppColor.textTertiary)
-                .fontColor(AppColor.textPrimary)
-                .backgroundColor(Color.Transparent)
-                .enterKeyType(EnterKeyType.Done)
-                .onChange((val: string) => {
-                  this.customInput = val;
-                })
-                .onSubmit(() => {
-                  this.submitCustom();
-                })
+              .height(26)
+              .padding({ left: 8, right: 8 })
+              .borderRadius(13)
+              .backgroundColor(AppColor.surface)
+              .border({ width: 0.8, color: AppColor.divider, style: BorderStyle.Dashed })
             }
-            .height(26)
-            .padding({ left: 8, right: 8 })
-            .borderRadius(13)
-            .backgroundColor(AppColor.surface)
-            .border({ width: 0.8, color: AppColor.divider, style: BorderStyle.Dashed })
           }
+          .padding({ right: 6 })
         }
+        .width('100%')
+        .height('100%')
+        .scrollable(ScrollDirection.Horizontal)
+        .align(Alignment.Start)
+        .scrollBar(BarState.Off)
       }
-      .scrollable(ScrollDirection.Horizontal)
-      .align(Alignment.Start)
-      .scrollBar(BarState.Off)
       .layoutWeight(1)
+      .height(34)
+      .clip(true)
 
-      // 右侧：排序 + 显示数量
+      Divider()
+        .vertical(true)
+        .height(16)
+        .strokeWidth(0.5)
+        .color(AppColor.divider)
+        .flexShrink(0)
+
+      // 右侧固定图标区（全窗口尺寸统一纯语义图标，不收缩、不与左侧重叠）
       Row({ space: 6 }) {
-        Row({ space: 4 }) {
-          Text(this.vm.sortOrder.label())
-            .fontSize(AppText.caption)
-            .fontColor(AppColor.textPrimary)
-          SymbolGlyph($r('sys.symbol.chevron_down'))
-            .fontSize(11)
+        // 排序按钮：语义主图标（时钟/文字/容量）+ 升降序箭头（上/下）
+        Row({ space: 3 }) {
+          SymbolGlyph(this.sortFieldSymbol())
+            .fontSize(15)
+            .renderingStrategy(SymbolRenderingStrategy.MULTIPLE_COLOR)
+            .fontColor(this.sortFieldColors())
+            .symbolEffect(new ReplaceSymbolEffect(EffectScope.WHOLE), this.vm.sortOrder.field)
+          SymbolGlyph(this.sortDirectionSymbol())
+            .fontSize(12)
             .fontColor([AppColor.iconSecondary])
+            .symbolEffect(new ReplaceSymbolEffect(EffectScope.WHOLE), this.vm.sortOrder.asc ? 1 : 0)
         }
-        .height(28)
-        .padding({ left: 10, right: 8 })
-        .borderRadius(8)
+        .height(30)
+        .padding({ left: 9, right: 8 })
+        .borderRadius(9)
         .backgroundColor(AppColor.surface)
         .border({ width: 0.5, color: AppColor.divider })
+        .hoverEffect(HoverEffect.Highlight)
         .bindMenu(this.sortMenu)
 
-        Row({ space: 4 }) {
-          Text(`${this.vm.displayCount}项`)
-            .fontSize(AppText.caption)
-            .fontColor(AppColor.textSecondary)
-          SymbolGlyph($r('sys.symbol.chevron_down'))
-            .fontSize(11)
-            .fontColor([AppColor.iconSecondary])
+        // 显示数量按钮：语义列表图标，点击弹出中文数量选择菜单
+        Stack() {
+          SymbolGlyph($r('sys.symbol.list_bullet'))
+            .fontSize(15)
+            .renderingStrategy(SymbolRenderingStrategy.MULTIPLE_COLOR)
+            .fontColor(['#0284C7', '#38BDF8'])
         }
-        .height(28)
-        .padding({ left: 8, right: 8 })
-        .borderRadius(8)
+        .width(30)
+        .height(30)
+        .borderRadius(9)
         .backgroundColor(AppColor.surface)
         .border({ width: 0.5, color: AppColor.divider })
+        .hoverEffect(HoverEffect.Highlight)
         .bindMenu(this.countMenu)
       }
+      .flexShrink(0)
     }
     .width('100%')
     .height(38)
     .padding({ left: 4, right: 4 })
+    .alignItems(VerticalAlign.Center)
   }
 }
