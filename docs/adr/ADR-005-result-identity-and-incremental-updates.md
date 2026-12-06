@@ -218,3 +218,13 @@ IndexData {
 - NAPI 的 `ProgressEvent` / `registerProgressCallback` / TSFN 通路全工程零调用方
   （ArkTS 一直走 `getStatus` 轮询），整条删除，避免误导后来者。
 
+---
+
+## 引擎紧凑存储与两阶段扫描演进（2026-12-06）
+
+- **存储结构**：`FileIndex` 由可变 `Vec<Arc<FileEntry>>` 升级为不可变 `Arc<IndexStore>`（16B `CompactEntry` + 双字节池 + CSR 目录索引）与 24B 无锁 `MetaCell`（seqlock + 单字原子 `state`，保证无撕裂读且 `verified`/`failed` 严格互斥）。
+- **两阶段扫描**：
+  1. 阶段一（命名空间）：`commit_namespace` 原子发布新 `IndexStore`，立刻置 `scanning = false`、`calibrating = true` 并递增 `revision`，列表瞬间可搜；
+  2. 阶段二（元数据校准）：后台按目录 `fstatat` 校准 `size`/`mtime`，首批热目录完成后通过 `notify_hot_calibrated` 触发一次轻量 `revision` 刷新，让默认按修改时间排序的前 200 条尽早就位；全部完成后 `finish_calibration` 置 `calibrating = false`。
+- **快照与并发保护**：`SearchEngine` 用单把 `RwLock<EngineConfig>` 原子读写扫描配置，用 `Mutex` + 单调序号串行化快照落盘，`flushSnapshot` 同步写盘，防止冷启动恢复或退后台落盘产生乱序覆盖。
+

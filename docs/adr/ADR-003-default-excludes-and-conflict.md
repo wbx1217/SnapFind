@@ -70,3 +70,8 @@ ADR-002 的"根自身豁免黑名单"保留（用户显式勾 `node_modules` 仍
 | 点击灰节点（自定义来源） | 同一弹窗正确识别为「自定义排除名单」 |
 | 确认"关闭排除并纳入" | 名单项移除、节点恢复勾选、`生效` 计数回落 |
 | 三态与扫描一致性 | 只勾 `Documents` → `已索引 8`，结果全部位于 `.../currentUser/Documents` 下 |
+
+## 后续演进（2026-12-06）
+
+- **分组精简**：移除「构建产物」默认关闭分组（用户可直接通过自定义排除添加 `build`/`dist` 等，减少界面噪音）；「系统与回收站」（`Trash`/`Recent`/`appdata`）收紧为 `SYSTEM_ALWAYS_EXCLUDES` 固定排除，不提供界面关闭开关，点击时以 Toast 说明。
+- **内存态重算**：`DirectoryTreeViewModel.applyBlocked` 改为直接调用 `ExcludePolicy.blockSource()` 在内存中重算已加载节点的 `blocked`，不再在 UI 线程同步调用 NAPI `listDirs`。

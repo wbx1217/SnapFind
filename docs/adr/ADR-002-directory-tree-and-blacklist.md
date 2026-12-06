@@ -50,3 +50,10 @@
 
 实现期发现的渲染缺陷：`ForEach` 的 key 只含 `path|expanded|state`，名单变化后 `blocked` 改变但 key 不变，ArkUI 复用旧节点导致灰态不刷新。key 补上 `blocked` 后修复——与 V1 高亮残留属同类问题：**key 必须覆盖所有影响渲染的字段**。
 
+## 后续演进（2026-12-06）
+
+- **形态演进**：由独立路由页演进为右侧滑出抽屉 `DirectoryScopeSheet`；右侧精简为「排除规则」卡片（已选目录在主界面左侧边栏与抽屉顶栏计数中展示）。
+- **根节点不可勾选**：个人根目录（`depth === 0`）改为固定容器行不可折叠/勾选；历史数据若勾选了根，由 `RootExpansion.ts` 自动展开为默认子目录。
+- **深度与截断**：目录树浏览无深度硬上限，拉取 `PAGE_LIMIT + 1`（501）以准确判断严格超过 500 项时才提示截断；扫描引擎为防异常目录循环设定 `MAX_SCAN_DEPTH = 32`。
+- **列表身份回归**：`TreeNode` 已升级为 `@ObservedV2`（`@Trace blocked/expanded/loaded`）并配合 `selectionVersion`，`ForEach` 重新收敛为纯路径 `node.path` 作 key，同时恢复展开箭头的平滑旋转动画。
+
