@@ -28,37 +28,49 @@ pub struct JsSearchHit {
     pub mtime: i64,
     /// 本代是否已 stat 确认过。false 表示 size/mtime 可能来自快照或尚未读取。
     pub verified: bool,
+    /// 本代尝试过 stat 但失败（文件已删、权限不足）。
+    ///
+    /// 与 `verified` 的关系：两者互斥。`verified=true` 才有可信的 size/mtime；
+    /// `failed=true` 时 size/mtime 是**上次的旧值**，UI 应显示占位符而不是当成真值
+    /// （否则会把「读不到」渲染成「0 B」）。
+    pub failed: bool,
     pub ranges: Vec<JsMatchRange>,
 }
 
 /// 一次搜索的完整结果。
 ///
-/// 单独包一层而不是直接返回数组，是为了把「命中总数」「是否被截断」「扫描进度」
-/// 一起带出去 —— 否则 UI 只能显示「300 项」，用户不知道后面还有多少。
+/// 单独包一层而不是直接返回数组，是为了把「命中总数」「是否被截断」一起带出去
+/// —— 否则 UI 只能显示「200 项」，用户不知道后面还有多少。
 #[napi(object)]
 pub struct JsSearchResult {
     pub hits: Vec<JsSearchHit>,
     /// 命中总数，不受 limit 截断。
     pub total_matched: u32,
-    /// total_matched > hits.len()，UI 据此显示「300 项（共 1247 项）」。
+    /// total_matched > hits.len()，UI 据此显示「匹配 1247 个」。
     pub truncated: bool,
     /// 索引里的条目总数。
     pub count: u32,
-    /// 元数据已确认的比例 0~100。100 表示 size/mtime 全部是最新的。
-    pub progress: u32,
     /// 是否仍在扫描。
     pub scanning: bool,
 }
 
 #[napi(object)]
 pub struct JsEngineStatus {
+    /// 命名空间阶段是否仍在跑（readdir 建名字）。false 即代表名字已全、索引可搜。
     pub scanning: bool,
+    /// 元数据阶段是否仍在后台跑（逐条 stat 补 size/mtime）。
+    ///
+    /// 与 `scanning` 分开对外：命名空间 1.5~6.4 秒就结束，元数据要 18~38 秒。
+    /// 合成一个标志会让「重新扫描」在这 30 多秒里被禁用、快照也落不了盘。
+    pub calibrating: bool,
+    /// 本代已 stat 过的条目数。
+    pub meta_done: u32,
+    /// 本代元数据阶段的工作量上界。
+    pub meta_total: u32,
     pub count: u32,
     /// 索引内容版本号：内容有真实变化才 +1，条目数不变时也能触发重搜。
     /// Rust 侧就是 u32，与 JS number 一一对应，不做跨语言截断。
     pub revision: u32,
-    /// 元数据已确认比例 0~100。
-    pub progress: u32,
     pub roots: Vec<String>,
 }
 
@@ -78,6 +90,8 @@ pub struct JsFileMeta {
     pub mtime: i64,
     /// false 表示这次 stat 失败（文件刚被删等），UI 应保留原值。
     pub verified: bool,
+    /// 本代尝试过但失败（与 `verified` 互斥）；UI 据此显示占位符而非旧值。
+    pub failed: bool,
 }
 
 fn start_scan(
@@ -141,9 +155,46 @@ pub fn list_subdirs(path: String, limit: u32, exclude_names: Vec<String>) -> Vec
         .collect()
 }
 
+/// 后缀白名单归一化。**放在跨语言边界上，不依赖调用方守约。**
+///
+/// 规则（刻意收紧，不兼容各种输入习惯）：
+/// - 只接受**纯后缀**：`jpg` / `pdf` / `docx`
+/// - **不带点、不带任何符号**（`.pdf`、`*.pdf` 都不算合法输入，会被剥掉符号后再判）
+/// - 每个后缀用**空格**分隔（也接受逗号/分号，纯属容错；不主动宣传）
+/// - 前后空格必然被去掉
+/// - **空内容不生效**（返回空列表 = 不过滤）
+/// - **大小写不敏感**（统一转小写）
+///
+/// 为什么还要剥 `.` / `*`：用户从文件管理器看到 `报告.pdf`，直觉上会带点。
+/// 拒绝它等于让用户困惑，而清洗成本是零。清洗后如果只剩空串就丢弃。
+fn normalize_exts(exts: Vec<String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::with_capacity(exts.len());
+    for raw in exts {
+        // 逐段拆：允许调用方传 `["pdf jpg"]` 或 `["pdf", "jpg"]` 两种形态。
+        for piece in raw.split(|c: char| c.is_whitespace() || c == ',' || c == ';') {
+            let s = piece
+                .trim()
+                .to_ascii_lowercase()
+                .trim_start_matches(['*', '.'])
+                .trim_end_matches('.')
+                .to_string();
+            if s.is_empty() {
+                continue;
+            }
+            if !out.iter().any(|e| e == &s) {
+                out.push(s);
+            }
+        }
+    }
+    out
+}
+
 /// 搜索。
 ///
-/// `sort_field`：0=名称 1=修改时间 2=大小；`sort_asc` 仅对语义有意义（数值排序也可用）。
+/// `sort_field`：0=名称 1=修改时间 2=大小。
+/// `exts`：后缀白名单。空/缺省 = 不过滤；畸形值在边界处被归一化。
+///
+/// 后缀过滤只在「找文件」时生效：目录一律不参与（`kind == KIND_FOLDER` 直接排除）。
 #[napi(js_name = "search")]
 pub fn search(
     query: String,
@@ -151,43 +202,44 @@ pub fn search(
     limit: u32,
     sort_field: u32,
     sort_asc: bool,
+    exts: Option<Vec<String>>,
 ) -> JsSearchResult {
     let spec = SortSpec::new(SortField::from_u32(sort_field), sort_asc);
-    let result = engine().search(&query, type_mask, limit as usize, spec);
-    let (verified, total) = engine().meta_progress();
+    // Option 是防御：ArkTS 传 undefined / 旧版本调用方少传参数时不该抛 ArrayExpected。
+    let exts: Vec<String> = normalize_exts(exts.unwrap_or_default());
+    // 结果与代数出自同一次读锁，`verified` 的判定口径才和这批命中一致。
+    let (result, _gen) = engine().search(&query, type_mask, limit as usize, spec, &exts);
     let hits: Vec<JsSearchHit> = result
         .hits
         .into_iter()
-        .map(|hit| {
-            let (size, mtime) = hit.entry.meta.load();
-            let gen = engine().generation();
-            JsSearchHit {
-                name: hit.entry.name.clone(),
-                // 跨语言边界必须复制一次；索引内部那份 Arc<str> 不跨出去。
-                path: hit.entry.path.as_ref().to_string(),
-                kind: hit.entry.kind,
-                size: size.to_string(),
-                mtime,
-                verified: hit.entry.meta.is_verified(gen),
-                ranges: hit
-                    .ranges
-                    .into_iter()
-                    .map(|r: MatchRange| JsMatchRange {
-                        start: r.start as u32,
-                        end: r.end as u32,
-                    })
-                    .collect(),
-            }
+        .map(|hit| JsSearchHit {
+            name: hit.name,
+            path: hit.path,
+            kind: hit.kind,
+            size: hit.size.to_string(),
+            mtime: hit.mtime,
+            verified: hit.verified,
+            failed: hit.failed,
+            ranges: hit
+                .ranges
+                .into_iter()
+                .map(|r: MatchRange| JsMatchRange {
+                    start: r.start as u32,
+                    end: r.end as u32,
+                })
+                .collect(),
         })
         .collect();
     let truncated = result.total_matched > hits.len();
-    let snapshot = engine().status().0;
+    // 用 `index.snapshot()` 而不是 `engine().status().0`：后者会连带 clone 一份
+    // `roots: Vec<String>` 然后立刻丢掉（`engine.rs::status` 的返回值第一项），
+    // 而这里只需要 count / scanning 两项。
+    let snapshot = engine().snapshot();
     JsSearchResult {
         hits,
         total_matched: u32::try_from(result.total_matched).unwrap_or(u32::MAX),
         truncated,
-        count: u32::try_from(total).unwrap_or(u32::MAX),
-        progress: percent(verified, total),
+        count: u32::try_from(snapshot.count).unwrap_or(u32::MAX),
         scanning: snapshot.scanning,
     }
 }
@@ -201,50 +253,88 @@ pub fn hydrate_paths(paths: Vec<String>) -> Vec<JsFileMeta> {
     engine()
         .hydrate_paths(&paths)
         .into_iter()
-        .map(|(entry, size, mtime, verified)| JsFileMeta {
-            path: entry.path.as_ref().to_string(),
-            size: size.to_string(),
-            mtime,
-            verified,
+        .map(|h| JsFileMeta {
+            path: h.path,
+            size: h.size.to_string(),
+            mtime: h.mtime,
+            verified: h.verified,
+            failed: h.failed,
         })
         .collect()
 }
 
-/// 状态一次性取齐：scanning / count / revision / progress 来自同一快照。
+/// 状态一次性取齐：scanning / calibrating / 进度 / count / revision 来自同一快照。
 #[napi(js_name = "getStatus")]
 pub fn get_status() -> JsEngineStatus {
     let (snapshot, roots) = engine().status();
-    let (verified, total) = engine().meta_progress();
     JsEngineStatus {
         scanning: snapshot.scanning,
-        count: u32::try_from(total).unwrap_or(u32::MAX),
+        calibrating: snapshot.calibrating,
+        meta_done: u32::try_from(snapshot.meta_done).unwrap_or(u32::MAX),
+        meta_total: u32::try_from(snapshot.meta_total).unwrap_or(u32::MAX),
+        count: u32::try_from(snapshot.count).unwrap_or(u32::MAX),
         revision: snapshot.revision,
-        progress: percent(verified, total),
         roots,
     }
 }
 
-fn percent(part: usize, total: usize) -> u32 {
-    if total == 0 {
-        // 没有条目时视为完成：否则空目录会永远显示「正在校准 0%」。
-        return 100;
-    }
-    let p = part.saturating_mul(100) / total;
-    u32::try_from(p).unwrap_or(100).min(100)
-}
-
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::normalize_exts;
+
+    fn norm(raw: &[&str]) -> Vec<String> {
+        normalize_exts(raw.iter().map(|s| s.to_string()).collect())
+    }
 
     #[test]
-    fn percent_handles_edge_cases() {
-        assert_eq!(percent(0, 0), 100, "空索引视为已完成");
-        assert_eq!(percent(0, 100), 0);
-        assert_eq!(percent(50, 100), 50);
-        assert_eq!(percent(100, 100), 100);
-        assert_eq!(percent(1, 3), 33);
-        // part > total 不应算出 >100（防御性：进度条不会撑出边界）
-        assert_eq!(percent(500, 100), 100);
+    fn pure_exts_pass_through() {
+        assert_eq!(norm(&["jpg"]), vec!["jpg"]);
+        assert_eq!(norm(&["pdf"]), vec!["pdf"]);
+        assert_eq!(norm(&["docx"]), vec!["docx"]);
+    }
+
+    #[test]
+    fn case_is_insensitive() {
+        assert_eq!(norm(&["PDF"]), vec!["pdf"]);
+        assert_eq!(norm(&["Jpg"]), vec!["jpg"]);
+        assert_eq!(norm(&["DOCX"]), vec!["docx"]);
+    }
+
+    #[test]
+    fn surrounding_whitespace_is_trimmed() {
+        assert_eq!(norm(&["  pdf  "]), vec!["pdf"]);
+        assert_eq!(norm(&["\tjpg\n"]), vec!["jpg"]);
+    }
+
+    #[test]
+    fn space_separated_in_one_string() {
+        assert_eq!(norm(&["jpg pdf docx"]), vec!["jpg", "pdf", "docx"]);
+        assert_eq!(norm(&["jpg  pdf"]), vec!["jpg", "pdf"]);
+    }
+
+    #[test]
+    fn symbols_are_stripped_leniently() {
+        // 规则上不带点，但用户习惯带，剥掉比报错好。
+        assert_eq!(norm(&[".pdf"]), vec!["pdf"]);
+        assert_eq!(norm(&["*.pdf"]), vec!["pdf"]);
+        assert_eq!(norm(&["pdf."]), vec!["pdf"]);
+    }
+
+    #[test]
+    fn empty_content_means_no_filter() {
+        assert!(norm(&[]).is_empty());
+        assert!(norm(&[""]).is_empty());
+        assert!(norm(&["   "]).is_empty());
+        assert!(norm(&[".", "*", " , "]).is_empty());
+    }
+
+    #[test]
+    fn duplicates_are_collapsed() {
+        assert_eq!(norm(&["pdf PDF .pdf"]), vec!["pdf"]);
+    }
+
+    #[test]
+    fn order_is_preserved() {
+        assert_eq!(norm(&["docx jpg pdf"]), vec!["docx", "jpg", "pdf"]);
     }
 }

@@ -19,8 +19,12 @@ pub fn tokenize(query: &str) -> Vec<String> {
 /// memmem 的匹配结果必然落在字符边界上；这里仍不直接切片，而是累计字符的
 /// UTF-16 长度——万一将来有非边界输入，也只会得到「向下取整」的偏移，
 /// 不会 panic 穿过 NAPI 的 extern "C" 边界。
+#[cfg(test)]
 pub fn byte_offset_to_utf16(s: &str, byte_offset: usize) -> usize {
     let boundary = byte_offset.min(s.len());
+    if s.is_ascii() {
+        return boundary;
+    }
     let mut units: usize = 0;
     for (offset, ch) in s.char_indices() {
         // 只计入完整落在 boundary 之前的字符，等价于把偏移向下取整到字符边界。
@@ -30,6 +34,29 @@ pub fn byte_offset_to_utf16(s: &str, byte_offset: usize) -> usize {
         units += ch.len_utf16();
     }
     units
+}
+
+/// 一次线性扫描同时把 `[start_byte, end_byte)` 转为 UTF-16 码元区间。
+/// 纯 ASCII 文件名直接 O(1) 返回，零遍历。
+#[inline]
+pub fn byte_span_to_utf16(s: &str, start_byte: usize, end_byte: usize) -> (usize, usize) {
+    let sb = start_byte.min(s.len());
+    let eb = end_byte.min(s.len());
+    if s.is_ascii() {
+        return (sb, eb);
+    }
+    let mut units: usize = 0;
+    let mut start_u16: Option<usize> = None;
+    for (offset, ch) in s.char_indices() {
+        if start_u16.is_none() && offset >= sb {
+            start_u16 = Some(units);
+        }
+        if offset + ch.len_utf8() > eb {
+            break;
+        }
+        units += ch.len_utf16();
+    }
+    (start_u16.unwrap_or(units), units)
 }
 
 #[cfg(test)]

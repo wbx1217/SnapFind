@@ -21,7 +21,6 @@ mod platform {
     const LOG_APP: c_int = 0;
     /// `LogLevel`：DEBUG=3 / INFO=4 / WARN=5 / ERROR=6 / FATAL=7。
     const LEVEL_INFO: c_int = 4;
-    const LEVEL_ERROR: c_int = 6;
 
     extern "C" {
         fn OH_LOG_Print(

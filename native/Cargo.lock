@@ -109,11 +109,13 @@ version = "0.1.0"
 dependencies = [
  "crc32fast",
  "jwalk",
+ "libc",
  "memchr",
  "napi-build-ohos",
  "napi-derive-ohos",
  "napi-ohos",
  "parking_lot",
+ "rustc-hash",
 ]
 
 [[package]]
