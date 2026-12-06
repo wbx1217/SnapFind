@@ -1,6 +1,9 @@
-import { DEFAULT_EXCLUDES, DefaultExclude } from '../common/constants/DefaultExcludes';
+import {
+  DEFAULT_EXCLUDES, DefaultExclude, SYSTEM_ALWAYS_EXCLUDES,
+} from '../common/constants/DefaultExcludes';
 
 /** 名字级排除与勾选冲突时，界面需要知道该关哪一边。 */
+export const BLOCK_SOURCE_SYSTEM: string = 'system';
 export const BLOCK_SOURCE_DEFAULT: string = 'default';
 export const BLOCK_SOURCE_CUSTOM: string = 'custom';
 
@@ -17,10 +20,15 @@ export interface AddExcludeCheck {
  * 避免界面显示与引擎行为分叉。
  */
 export class ExcludePolicy {
-  /** 某个默认项当前是否生效。 */
+  /** 是否为系统托管、始终默认排除的目录名（不暴露界面开关）。 */
+  static isSystemAlwaysExcluded(name: string): boolean {
+    return ExcludePolicy.containsName(SYSTEM_ALWAYS_EXCLUDES, name);
+  }
+
+  /** 某个默认项当前是否生效（同时校验 defaultEnabled 与 disabledDefaults，保证界面与引擎一致）。 */
   static isDefaultEnabled(name: string, disabledDefaults: string[]): boolean {
     const item: DefaultExclude | null = ExcludePolicy.findDefault(name);
-    if (item === null) {
+    if (item === null || !item.defaultEnabled) {
       return false;
     }
     return !ExcludePolicy.containsName(disabledDefaults, item.name);
@@ -36,9 +44,12 @@ export class ExcludePolicy {
     return null;
   }
 
-  /** 生效名单 = 启用中的默认项 + 用户自定义项，去重后返回。 */
+  /** 生效名单 = 系统固定排除 + 启用中的默认项 + 用户自定义项，去重后返回。 */
   static effectiveNames(disabledDefaults: string[], customNames: string[]): string[] {
     const result: string[] = [];
+    for (const sysName of SYSTEM_ALWAYS_EXCLUDES) {
+      ExcludePolicy.pushUnique(result, sysName);
+    }
     for (const item of DEFAULT_EXCLUDES) {
       if (item.defaultEnabled && !ExcludePolicy.containsName(disabledDefaults, item.name)) {
         ExcludePolicy.pushUnique(result, item.name);
@@ -48,6 +59,22 @@ export class ExcludePolicy {
       ExcludePolicy.pushUnique(result, name);
     }
     return result;
+  }
+
+  /** 界面可见的生效排除项数量（不含底层静默排除的系统目录，与右侧展示严格对齐）。 */
+  static visibleEffectiveCount(disabledDefaults: string[], customNames: string[]): number {
+    const visible: string[] = [];
+    for (const item of DEFAULT_EXCLUDES) {
+      if (item.defaultEnabled && !ExcludePolicy.containsName(disabledDefaults, item.name)) {
+        ExcludePolicy.pushUnique(visible, item.name);
+      }
+    }
+    for (const name of customNames) {
+      if (!ExcludePolicy.isSystemAlwaysExcluded(name)) {
+        ExcludePolicy.pushUnique(visible, name);
+      }
+    }
+    return visible.length;
   }
 
   /** 按分组取默认项，供界面分区渲染。 */
@@ -60,6 +87,9 @@ export class ExcludePolicy {
    * 返回空串表示未被任何名单命中。
    */
   static blockSource(name: string, disabledDefaults: string[], customNames: string[]): string {
+    if (ExcludePolicy.isSystemAlwaysExcluded(name)) {
+      return BLOCK_SOURCE_SYSTEM;
+    }
     if (ExcludePolicy.isDefaultEnabled(name, disabledDefaults)) {
       return BLOCK_SOURCE_DEFAULT;
     }
@@ -94,6 +124,12 @@ export class ExcludePolicy {
     }
     if (ExcludePolicy.containsName(customNames, name)) {
       return { ok: false, reason: `「${name}」已在自定义名单中。` };
+    }
+    if (ExcludePolicy.isSystemAlwaysExcluded(name)) {
+      return {
+        ok: false,
+        reason: `「${name}」为系统托管目录，已默认自动排除，无需手动添加。`,
+      };
     }
     if (ExcludePolicy.findDefault(name) !== null) {
       return {

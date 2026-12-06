@@ -206,9 +206,9 @@ export struct DirectoryTreePage {
     });
   }
 
-  /** 「保存并返回」= 提交配置；回到主页后由配置比对决定是否重扫。 */
+  /** 「保存并返回」= 提交配置；首次进入或有修改时均落盘保存，保证界面与持久化严格一致。 */
   private async onSaveAndBack(): Promise<void> {
-    if (!this.vm.dirty) {
+    if (!this.vm.dirty && !this.initialSetup) {
       this.pageStack.pop();
       return;
     }
@@ -289,22 +289,34 @@ export struct DirectoryTreePage {
       .alignItems(VerticalAlign.Center)
       .hoverEffect(HoverEffect.Highlight)
       .onClick(() => {
-        this.onRowClick(node);
+        // 点击目录行本身用于展开/收起子目录；只有精准点击复选框才会切换勾选。
+        this.vm.onExpand(node);
       })
     }
   }
 
   /**
-   * 被名单挡住的目录不静默忽略：弹确认让用户决定"保持排除"还是"关闭该排除并纳入"。
-   * 直接跳过会让用户以为点击失灵；悄悄纳入又会绕过他设的全局规则。
+   * 精准点击复选框才触发勾选/取消：
+   * - 系统托管目录（Trash/Recent/appdata）默认排除，给出提示；
+   * - 被可配置排除项挡住的目录弹确认让用户决定"保持排除"还是"关闭排除并纳入"。
    */
-  private onRowClick(node: TreeNode): void {
-    // 根行不可点：它既不勾选也不折叠，点了没有任何可做的动作。
+  private onCheckboxClick(node: TreeNode): void {
     if (node.depth === 0) {
       return;
     }
     if (!node.blocked) {
       this.vm.onToggle(node);
+      return;
+    }
+    if (this.vm.isBlockedBySystem(node.name)) {
+      try {
+        this.getUIContext().getPromptAction().showToast({
+          message: `「${node.name}」为系统托管目录，默认自动排除`,
+          duration: 1800,
+        });
+      } catch (_err) {
+        // ignore
+      }
       return;
     }
     const source: string = this.vm.isBlockedByDefault(node.name) ? '默认排除项' : '自定义排除名单';
@@ -325,36 +337,39 @@ export struct DirectoryTreePage {
   }
 
   /**
-   * 三态勾选框。
-   *
-   * HDS 的 SuffixCheckbox 只有两态（isCheck），表达不了「部分子目录已选」，
-   * 直接用会把三态退化成两态；所以这里按系统 Checkbox 的规格自绘：
-   * 20 见方、6 圆角、1.5 描边，选中/半选统一填充品牌色、图标反白。
-   * 交互交给整行，勾选框本身不再单独吃点击（避免与行点击冲突）。
+   * 三态勾选框：独立承接点击（ArkUI 子组件点击不向上冒泡，不会触发整行的展开/收起）。
+   * 外层给 28x28 居中热区，既保证精准点击到复选框才打勾，又避免鼠标点偏。
    */
   @Builder
   checkBox(node: TreeNode) {
     Stack() {
-      if (this.vm.stateOf(node) === STATE_CHECKED) {
-        SymbolGlyph($r('sys.symbol.checkmark'))
-          .fontSize(13)
-          .fontColor([AppColor.textOnBrand])
-      } else if (this.vm.stateOf(node) === STATE_PARTIAL) {
-        SymbolGlyph($r('sys.symbol.minus'))
-          .fontSize(13)
-          .fontColor([AppColor.textOnBrand])
+      Stack() {
+        if (this.vm.stateOf(node) === STATE_CHECKED) {
+          SymbolGlyph($r('sys.symbol.checkmark'))
+            .fontSize(13)
+            .fontColor([AppColor.textOnBrand])
+        } else if (this.vm.stateOf(node) === STATE_PARTIAL) {
+          SymbolGlyph($r('sys.symbol.minus'))
+            .fontSize(13)
+            .fontColor([AppColor.textOnBrand])
+        }
       }
+      .width(AppSize.checkBox)
+      .height(AppSize.checkBox)
+      .borderRadius(AppRadius.checkBox)
+      .borderWidth(1.5)
+      .borderColor(this.vm.stateOf(node) === STATE_CHECKED || this.vm.stateOf(node) === STATE_PARTIAL
+        ? AppColor.brand
+        : AppColor.iconSecondary)
+      .backgroundColor(this.vm.stateOf(node) === STATE_CHECKED || this.vm.stateOf(node) === STATE_PARTIAL
+        ? AppColor.brand
+        : Color.Transparent)
     }
-    .width(AppSize.checkBox)
-    .height(AppSize.checkBox)
-    .borderRadius(AppRadius.checkBox)
-    .borderWidth(1.5)
-    .borderColor(this.vm.stateOf(node) === STATE_CHECKED || this.vm.stateOf(node) === STATE_PARTIAL
-      ? AppColor.brand
-      : AppColor.iconSecondary)
-    .backgroundColor(this.vm.stateOf(node) === STATE_CHECKED || this.vm.stateOf(node) === STATE_PARTIAL
-      ? AppColor.brand
-      : Color.Transparent)
+    .width(28)
+    .height(28)
+    .onClick(() => {
+      this.onCheckboxClick(node);
+    })
   }
 
   // —— 右侧：已选范围 ——

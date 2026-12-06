@@ -1,4 +1,6 @@
-import { ExcludePolicy, BLOCK_SOURCE_CUSTOM, BLOCK_SOURCE_DEFAULT } from '../.build/domain/ExcludePolicy.ts';
+import {
+  ExcludePolicy, BLOCK_SOURCE_CUSTOM, BLOCK_SOURCE_DEFAULT, BLOCK_SOURCE_SYSTEM,
+} from '../.build/domain/ExcludePolicy.ts';
 import { describe, it, expect } from '../harness.ts';
 
 describe('ExcludePolicy / 生效名单', () => {
@@ -8,10 +10,19 @@ describe('ExcludePolicy / 生效名单', () => {
     expect(names.includes('oh_modules')).assertTrue();
   });
 
-  it('默认关闭项不出现在生效名单中', () => {
+  it('系统与回收站始终默认排除，且不受 disabledDefaults 影响', () => {
+    const names = ExcludePolicy.effectiveNames(['Trash', 'Recent'], []);
+    expect(names.includes('Trash')).assertTrue();
+    expect(names.includes('Recent')).assertTrue();
+    expect(names.includes('appdata')).assertTrue();
+    expect(ExcludePolicy.blockSource('Trash', [], [])).assertEqual(BLOCK_SOURCE_SYSTEM);
+  });
+
+  it('构建产物默认不排除，且允许用户自定义添加', () => {
     const names = ExcludePolicy.effectiveNames([], []);
     expect(names.includes('build')).assertFalse();
     expect(names.includes('dist')).assertFalse();
+    expect(ExcludePolicy.checkAddCustom([], [], 'build').ok).assertTrue();
   });
 
   it('关掉某个默认项后它被移除', () => {

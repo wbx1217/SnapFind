@@ -9,7 +9,7 @@ import { RootAuthStore } from '../data/repository/RootAuthStore';
 import { ScanRootRepository } from '../data/repository/ScanRootRepository';
 import { SelectionSnapshot, SelectionStore } from '../data/repository/SelectionStore';
 import {
-  AddExcludeCheck, BLOCK_SOURCE_CUSTOM, BLOCK_SOURCE_DEFAULT, ExcludePolicy,
+  AddExcludeCheck, BLOCK_SOURCE_CUSTOM, BLOCK_SOURCE_DEFAULT, BLOCK_SOURCE_SYSTEM, ExcludePolicy,
 } from '../domain/ExcludePolicy';
 import { SelectionModel } from '../domain/SelectionModel';
 import { expandRootInclude } from '../domain/RootExpansion';
@@ -159,6 +159,10 @@ export class DirectoryTreeViewModel {
     return ExcludePolicy.blockSource(name, this.disabledDefaults, this.customExcludeNames);
   }
 
+  isBlockedBySystem(name: string): boolean {
+    return this.blockSourceOf(name) === BLOCK_SOURCE_SYSTEM;
+  }
+
   isBlockedByDefault(name: string): boolean {
     return this.blockSourceOf(name) === BLOCK_SOURCE_DEFAULT;
   }
@@ -249,7 +253,9 @@ export class DirectoryTreeViewModel {
       this.message = check.reason;
       return;
     }
-    this.customExcludeNames.push(this.newExcludeName.trim());
+    const nextCustom: string[] = this.customExcludeNames.slice();
+    nextCustom.push(this.newExcludeName.trim());
+    this.customExcludeNames = nextCustom;
     this.newExcludeName = '';
     this.message = '';
     this.refreshBlocked();
@@ -299,7 +305,7 @@ export class DirectoryTreeViewModel {
     }
     const names: string[] = this.effectiveNames();
     this.applyBlocked(this.root, names);
-    this.effectiveCount = names.length;
+    this.effectiveCount = ExcludePolicy.visibleEffectiveCount(this.disabledDefaults, this.customExcludeNames);
   }
 
   private applyBlocked(node: TreeNode, names: string[]): void {
@@ -329,7 +335,7 @@ export class DirectoryTreeViewModel {
     this.includes = this.model.getIncludes();
     this.excludes = this.model.getExcludes();
     this.checkedCount = this.includes.length;
-    this.effectiveCount = this.effectiveNames().length;
+    this.effectiveCount = ExcludePolicy.visibleEffectiveCount(this.disabledDefaults, this.customExcludeNames);
   }
 
   /**
