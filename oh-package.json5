@@ -1,6 +1,6 @@
 {
   "modelVersion": "26.0.1",
-  "description": "Please describe the basic information.",
+  "description": "闪搜（SnapFind）— HarmonyOS PC 极速本地文件搜索工具（Rust N-API + ArkUI V2）",
   "dependencies": {
   },
   "devDependencies": {

@@ -39,7 +39,7 @@
 
 ```text
 snapfind/
-├── AppScope/                       # 应用级配置与图标资源（com.wbx.snapfind）
+├── AppScope/                       # 应用级配置与图标资源（com.pangyou.snapfind）
 ├── entry/
 │   ├── libs/                       # 预编译的 Rust 引擎 .so（arm64-v8a / x86_64）
 │   └── src/main/
