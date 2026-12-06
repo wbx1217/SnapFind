@@ -83,6 +83,23 @@ export class SearchViewModel {
   /** 当前后缀过滤（已归一化，不含点、全小写）。空数组 = 不过滤。 */
   @Trace extFilter: string[] = [];
 
+  /** 用户手动添加的自定义后缀（显示为可移除胶囊）。 */
+  @Trace customExts: string[] = [];
+
+  /** 当前选中的列表行路径与条目（供右侧快速预览栏联动）。 */
+  @Trace selectedPath: string = '';
+  @Trace selectedItem: ResultItem | null = null;
+
+  /** 三栏布局显隐控制。 */
+  @Trace showSidebar: boolean = true;
+  @Trace showPreview: boolean = true;
+
+  /** 当前生效的索引目录列表（供左侧边栏展示）。 */
+  @Trace scanRoots: string[] = [];
+
+  /** 上次后台校准耗时（ms），用于 hilog 诊断。 */
+  @Trace calibrationCostMs: number = 0;
+
   private rootManager: ScanRootManager | null = null;
   private destroyed: boolean = false;
   private engineStarted: boolean = false;
@@ -98,12 +115,18 @@ export class SearchViewModel {
   /** 本轮扫描的起始时刻；0 表示当前没有计时中的扫描。 */
   private scanStartedAt: number = 0;
   private scanCostRecorded: boolean = false;
+  /** 本轮元数据校准的起始时刻；0 表示当前未在计时。 */
+  private calibrationStartedAt: number = 0;
   /** 上次「重新扫描」的点击时刻，用于节流（0 = 从未点过）。 */
   private lastRescanAt: number = 0;
   /** 偏好持久化（显示数量、排序方式）。初始化前为 null。 */
   private prefs: PreferenceStore | null = null;
 
-  async initialize(context: common.UIAbilityContext): Promise<void> {
+  /**
+   * 冷启动初始化：返回 `true` 表示刚刚完成首次「个人」目录授权，
+   * 调用方应紧接着展示目录范围选择页，让用户确认个人目录下要索引的文件夹（同时后台已先按默认范围开扫）。
+   */
+  async initialize(context: common.UIAbilityContext): Promise<boolean> {
     // 快照固定放沙箱 cacheDir：它是「可重建数据」，系统空间紧张时允许清理，
     // 清掉也只是下次启动慢一点，语义正好对得上。
     this.cacheDir = context.cacheDir;
@@ -120,15 +143,15 @@ export class SearchViewModel {
     this.rootManager = new ScanRootManager(context);
     await this.rootManager.initialize();
     if (this.destroyed || this.rootManager === null) {
-      return;
+      return false;
     }
     this.syncSelection();
     if (!this.authorized) {
-      // 未授权时不启动引擎；用户点顶部「目录」时再由 ensureAuthorized 拉起 Picker。
-      // 不自动弹窗：弹窗盖住界面，用户还得先关掉才能看清应用长什么样。
-      return;
+      return false;
     }
+    // 立刻按默认三目录在后台开扫，不浪费用户浏览目录选择页的时间。
     this.applyScanConfig(false);
+    return this.rootManager.isFreshlyAuthorized();
   }
 
   /** 把当前偏好写回磁盘。失败静默：下次启动回到默认值，不影响本会话。 */
@@ -203,6 +226,79 @@ export class SearchViewModel {
       this.activeMask = KIND_ALL;
     }
     this.doSearch(true);
+  }
+
+  /** 切换单个后缀胶囊的选中状态（支持多选 OR）。 */
+  toggleExt(ext: string): void {
+    const cur: string[] = this.extFilter.slice();
+    const idx: number = cur.indexOf(ext);
+    if (idx >= 0) {
+      cur.splice(idx, 1);
+    } else {
+      cur.push(ext);
+    }
+    this.extFilter = cur;
+    if (cur.length > 0 && !this.maskMatchesAnyExt(cur)) {
+      this.activeMask = KIND_ALL;
+    }
+    this.doSearch(true);
+  }
+
+  /** 清空全部后缀过滤。 */
+  clearExts(): void {
+    if (this.extFilter.length === 0) {
+      return;
+    }
+    this.extFilter = [];
+    this.doSearch(true);
+  }
+
+  /** 添加用户自定义后缀（支持空格/逗号多词）并立即激活过滤。 */
+  addCustomExt(raw: string): void {
+    const parsed: string[] = normalizeExtInput(raw);
+    if (parsed.length === 0) {
+      return;
+    }
+    const nextCustom: string[] = this.customExts.slice();
+    const nextActive: string[] = this.extFilter.slice();
+    for (const ext of parsed) {
+      if (!nextCustom.includes(ext)) {
+        nextCustom.push(ext);
+      }
+      if (!nextActive.includes(ext)) {
+        nextActive.push(ext);
+      }
+    }
+    this.customExts = nextCustom;
+    this.extFilter = nextActive;
+    if (!this.maskMatchesAnyExt(nextActive)) {
+      this.activeMask = KIND_ALL;
+    }
+    hilog.info(LOG_DOMAIN, LOG_TAG, `custom ext added: [${parsed.join(',')}]`);
+    this.doSearch(true);
+  }
+
+  /** 移除用户自定义后缀胶囊。 */
+  removeCustomExt(ext: string): void {
+    this.customExts = this.customExts.filter((e: string): boolean => e !== ext);
+    if (this.extFilter.includes(ext)) {
+      this.extFilter = this.extFilter.filter((e: string): boolean => e !== ext);
+      this.doSearch(true);
+    }
+  }
+
+  /** 选中某一行用于右侧预览栏展示。 */
+  selectItem(item: ResultItem): void {
+    this.selectedPath = item.path;
+    this.selectedItem = item;
+  }
+
+  toggleSidebar(): void {
+    this.showSidebar = !this.showSidebar;
+  }
+
+  togglePreview(): void {
+    this.showPreview = !this.showPreview;
   }
 
   /**
@@ -400,6 +496,7 @@ export class SearchViewModel {
     this.authorized = this.rootManager.isAuthorized();
     this.authorizedPath = this.rootManager.getAuthorizedPath();
     this.selectedCount = this.rootManager.getSelectedCount();
+    this.scanRoots = this.rootManager.getScanRoots().slice();
   }
 
   private startProgressPolling(): void {
@@ -562,6 +659,19 @@ export class SearchViewModel {
 
     this.hits = next;
     this.resultCount = next.length;
+    // 同步右侧预览选中项：优先保持当前路径，不在结果里则自动落在第一条。
+    if (next.length === 0) {
+      this.selectedItem = null;
+      this.selectedPath = '';
+    } else {
+      const kept: ResultItem | undefined = next.find((it: ResultItem): boolean => it.path === this.selectedPath);
+      if (kept !== undefined) {
+        this.selectedItem = kept;
+      } else {
+        this.selectedItem = next[0];
+        this.selectedPath = next[0].path;
+      }
+    }
     // 复用率是这条通路的验收指标：扫描期轮询应当全部 reuse、created=0。
     hilog.info(LOG_DOMAIN, LOG_TAG,
       `results new=${created} reuse=${reused} drop=${dropped} = ${next.length}`);
@@ -571,6 +681,7 @@ export class SearchViewModel {
   private markScanStart(): void {
     this.scanStartedAt = Date.now();
     this.scanCostRecorded = false;
+    this.calibrationStartedAt = 0;
   }
 
   /**
@@ -625,15 +736,24 @@ export class SearchViewModel {
       this.scanCostRecorded = true;
       this.scanStartedAt = 0;
       this.lastScanAtMs = Date.now();
-      hilog.info(LOG_DOMAIN, LOG_TAG, `scan finished in ${this.scanCostMs}ms, files=${count}`);
+      if (calibrating) {
+        this.calibrationStartedAt = Date.now();
+      }
+      hilog.info(LOG_DOMAIN, LOG_TAG,
+        `phase1 namespace scan finished in ${this.scanCostMs}ms, files=${count}`);
+    } else if (!wasCalibrating && calibrating && this.calibrationStartedAt === 0) {
+      this.calibrationStartedAt = Date.now();
     }
 
-    // 校准刚结束：再查一次，让按大小/时间排序的结果换成本轮真值。
-    // 不查的话，列表会一直停在「拿草稿值排出来的顺序」上，直到用户下次改条件。
+    // 校准刚结束：结算校准耗时并写 hilog，同时再查一次让按大小/时间排序换成本轮真值。
     const calibrationDone: boolean = wasCalibrating && !calibrating;
     if (calibrationDone) {
+      this.calibrationCostMs = this.calibrationStartedAt > 0
+        ? Math.max(1, Date.now() - this.calibrationStartedAt)
+        : 0;
+      this.calibrationStartedAt = 0;
       hilog.info(LOG_DOMAIN, LOG_TAG,
-        `calibration finished: ${status.metaDone}/${status.metaTotal}`);
+        `phase2 meta calibration finished in ${this.calibrationCostMs}ms (phase1=${this.scanCostMs}ms, verified=${status.metaDone}/${status.metaTotal})`);
     }
 
     if (wasScanning || namesChanged || calibrationDone) {

@@ -1,46 +1,57 @@
-import { DISPLAY_COUNT_OPTIONS, SCAN_SPINNER_SIZE } from '../common/constants/AppConfig';
-import { SEARCH_FILTERS } from '../common/constants/SearchFilters';
-import { SORT_MTIME, SORT_NAME, SORT_SIZE } from '../common/constants/SearchKinds';
-import { FilterChip } from '../common/model/SearchModels';
+import { DISPLAY_COUNT_OPTIONS } from '../common/constants/AppConfig';
+import { KIND_FOLDER, SORT_MTIME, SORT_NAME, SORT_SIZE } from '../common/constants/SearchKinds';
 import { AppColor, AppRadius, AppSpace, AppText } from '../common/theme/AppTheme';
-import { formatExtInput } from '../domain/ExtFilter';
+import { KIND_CATEGORIES, KindCategorySpec } from '../common/util/FileKindIcon';
 import { SearchViewModel } from '../viewmodel/SearchViewModel';
 
 /**
- * 筛选条：所有「影响列表呈现」的控件都在这里。
- *
- * 四组控件，从左到右按「由粗到细」排：
- * 1. 类型胶囊：8 类粗筛，一键切换；
- * 2. 后缀按钮：精确到扩展名的细筛，点开输入；
- * 3. 显示数量：只影响渲染规模，不影响查询；
- * 4. 排序：名称 / 修改时间 / 大小。
- *
- * 状态类信息（结果数、耗时）不在这里 —— 它们去底部状态栏了。
- * 这里的每一个东西都是可操作的，扫视成本低。
+ * 紧凑筛选与排序工具条：
+ * - 左侧：随智能分类动态切换的快捷后缀胶囊（支持多选 OR）+ 内联「+ 自定义后缀」输入框；
+ * - 右侧：排序切换菜单 + 显示数量菜单。
  */
-
 @ComponentV2
 export struct SearchFilterBar {
   @Require @Param vm: SearchViewModel;
+  @Local customInput: string = '';
 
-  /** 后缀输入框的草稿值。用 @Local 因为关闭面板时不应影响已生效的过滤。 */
-  @Local extDraft: string = '';
+  private currentPresets(): string[] {
+    const found: KindCategorySpec | undefined = KIND_CATEGORIES.find(
+      (c: KindCategorySpec): boolean => c.mask === this.vm.activeMask
+    );
+    const base: string[] = found !== undefined ? found.presetExts : [];
+    const merged: string[] = base.slice();
+    for (const c of this.vm.customExts) {
+      if (!merged.includes(c)) {
+        merged.push(c);
+      }
+    }
+    return merged;
+  }
 
-  /** 后缀面板是否展开。bindPopup 的受控写法需要显式的开合状态。 */
-  @Local extPanelOpen: boolean = false;
+  private submitCustom(): void {
+    const raw: string = this.customInput.trim();
+    if (raw.length === 0) {
+      return;
+    }
+    this.vm.addCustomExt(raw);
+    this.customInput = '';
+  }
 
   @Builder
-  sortMenu() {
+  private sortMenu() {
     Menu() {
-      MenuItem({ content: this.vm.sortOrder.field === SORT_NAME ? '名称  ✓' : '名称' })
-        .onClick(() => {
-          this.vm.onSortChanged(SORT_NAME);
-        })
-      MenuItem({ content: this.vm.sortOrder.field === SORT_MTIME ? '修改时间  ✓' : '修改时间' })
+      MenuItem({ content: '修改时间（最近 / 最早）' })
+        .selected(this.vm.sortOrder.field === SORT_MTIME)
         .onClick(() => {
           this.vm.onSortChanged(SORT_MTIME);
         })
-      MenuItem({ content: this.vm.sortOrder.field === SORT_SIZE ? '大小  ✓' : '大小' })
+      MenuItem({ content: '名称（A→Z / Z→A）' })
+        .selected(this.vm.sortOrder.field === SORT_NAME)
+        .onClick(() => {
+          this.vm.onSortChanged(SORT_NAME);
+        })
+      MenuItem({ content: '大小（最大 / 最小）' })
+        .selected(this.vm.sortOrder.field === SORT_SIZE)
         .onClick(() => {
           this.vm.onSortChanged(SORT_SIZE);
         })
@@ -48,186 +59,139 @@ export struct SearchFilterBar {
   }
 
   @Builder
-  countMenu() {
+  private countMenu() {
     Menu() {
       ForEach(DISPLAY_COUNT_OPTIONS, (n: number) => {
-        MenuItem({ content: this.vm.displayCount === n ? `${n}  ✓` : `${n}` })
+        MenuItem({ content: `最多 ${n} 项` })
+          .selected(this.vm.displayCount === n)
           .onClick(() => {
             this.vm.onDisplayCountChanged(n);
           })
-      }, (n: number) => `${n}`)
+      }, (n: number): string => `${n}`)
     }
-  }
-
-  /**
-   * 后缀输入面板。
-   *
-   * 放在浮层里而不是底部弹层：输 3 个字符的轻量操作，不该占半屏。
-   * 输入即生效（不用点「确定」），但保留一个「清除」用于一键取消。
-   */
-  @Builder
-  extPanel() {
-    Column({ space: AppSpace.sm }) {
-      Text('后缀过滤')
-        .fontSize(AppText.caption)
-        .fontColor(AppColor.textSecondary)
-
-      TextInput({ text: this.extDraft, placeholder: '如 pdf、pdf,jpg' })
-        .width(220)
-        .height(36)
-        .fontSize(AppText.body)
-        .borderRadius(AppRadius.field)
-        .backgroundColor(AppColor.fill)
-        .placeholderColor(AppColor.textTertiary)
-        .onChange((value: string) => {
-          this.extDraft = value;
-        })
-        .onSubmit(() => {
-          this.vm.onExtFilterChanged(this.extDraft);
-        })
-
-      Row({ space: AppSpace.sm }) {
-        Text('应用')
-          .fontSize(AppText.caption)
-          .fontColor(AppColor.textEmphasize)
-          .height(28)
-          .padding({ left: AppSpace.md, right: AppSpace.md })
-          .borderRadius(AppRadius.pill)
-          .backgroundColor(AppColor.select)
-          .onClick(() => {
-            this.vm.onExtFilterChanged(this.extDraft);
-            this.extPanelOpen = false;
-          })
-
-        Text('清除')
-          .fontSize(AppText.caption)
-          .fontColor(AppColor.textSecondary)
-          .height(28)
-          .padding({ left: AppSpace.md, right: AppSpace.md })
-          .borderRadius(AppRadius.pill)
-          .backgroundColor(AppColor.fill)
-          .onClick(() => {
-            this.extDraft = '';
-            this.vm.onExtFilterChanged('');
-            this.extPanelOpen = false;
-          })
-      }
-    }
-    .padding(AppSpace.md)
-    .backgroundColor(AppColor.surface)
-    .borderRadius(AppRadius.card)
   }
 
   build() {
     Row({ space: AppSpace.sm }) {
+      // 左侧：后缀胶囊条（可横向滚动避免窄窗折行）
       Scroll() {
-        Row({ space: AppSpace.sm }) {
-          ForEach(SEARCH_FILTERS, (chip: FilterChip) => {
-            Text(chip.label)
-              .fontSize(AppText.body)
-              .fontColor(this.vm.activeMask === chip.mask ? AppColor.textEmphasize : AppColor.textSecondary)
-              .fontWeight(this.vm.activeMask === chip.mask ? FontWeight.Medium : FontWeight.Normal)
-              .textAlign(TextAlign.Center)
-              .height(32)
-              .padding({ left: AppSpace.md, right: AppSpace.md })
+        Row({ space: 6 }) {
+          Text('后缀:')
+            .fontSize(AppText.caption)
+            .fontColor(AppColor.textTertiary)
+
+          if (this.vm.activeMask === KIND_FOLDER) {
+            Text('文件夹分类不使用后缀筛选')
+              .fontSize(AppText.caption)
+              .fontColor(AppColor.textTertiary)
+          } else {
+            // 「全部」复位胶囊
+            Text('全部')
+              .fontSize(AppText.caption)
+              .fontWeight(this.vm.extFilter.length === 0 ? FontWeight.Medium : FontWeight.Regular)
+              .fontColor(this.vm.extFilter.length === 0 ? AppColor.textEmphasize : AppColor.textSecondary)
+              .padding({ left: 10, right: 10, top: 5, bottom: 5 })
               .borderRadius(AppRadius.pill)
-              .backgroundColor(this.vm.activeMask === chip.mask ? AppColor.select : Color.Transparent)
-              .hoverEffect(HoverEffect.Highlight)
+              .backgroundColor(this.vm.extFilter.length === 0 ? AppColor.select : AppColor.fill)
               .onClick(() => {
-                this.vm.onFilterChanged(chip.mask);
+                this.vm.clearExts();
               })
-          }, (chip: FilterChip) => chip.label)
+
+            // 动态推荐 + 用户自定义胶囊
+            ForEach(this.currentPresets(), (ext: string) => {
+              Row({ space: 4 }) {
+                Text(`.${ext}`)
+                  .fontSize(AppText.caption)
+                  .fontWeight(this.vm.extFilter.includes(ext) ? FontWeight.Medium : FontWeight.Regular)
+                  .fontColor(this.vm.extFilter.includes(ext) ? AppColor.textEmphasize : AppColor.textSecondary)
+
+                if (this.vm.customExts.includes(ext)) {
+                  SymbolGlyph($r('sys.symbol.xmark'))
+                    .fontSize(10)
+                    .fontColor([this.vm.extFilter.includes(ext) ? AppColor.textEmphasize : AppColor.textTertiary])
+                    .onClick(() => {
+                      this.vm.removeCustomExt(ext);
+                    })
+                }
+              }
+              .padding({ left: 10, right: this.vm.customExts.includes(ext) ? 8 : 10, top: 5, bottom: 5 })
+              .borderRadius(AppRadius.pill)
+              .backgroundColor(this.vm.extFilter.includes(ext) ? AppColor.select : AppColor.fill)
+              .onClick(() => {
+                this.vm.toggleExt(ext);
+              })
+            }, (ext: string): string => ext)
+
+            // 内联「+ 自定义后缀」输入框
+            Row({ space: 4 }) {
+              SymbolGlyph($r('sys.symbol.plus'))
+                .fontSize(11)
+                .fontColor([AppColor.textTertiary])
+              TextInput({ text: this.customInput, placeholder: '自定义后缀 回车' })
+                .width(104)
+                .height(24)
+                .padding(0)
+                .fontSize(11)
+                .placeholderFont({ size: 11 })
+                .placeholderColor(AppColor.textTertiary)
+                .fontColor(AppColor.textPrimary)
+                .backgroundColor(Color.Transparent)
+                .enterKeyType(EnterKeyType.Done)
+                .onChange((val: string) => {
+                  this.customInput = val;
+                })
+                .onSubmit(() => {
+                  this.submitCustom();
+                })
+            }
+            .height(26)
+            .padding({ left: 8, right: 8 })
+            .borderRadius(13)
+            .backgroundColor(AppColor.surface)
+            .border({ width: 0.8, color: AppColor.divider, style: BorderStyle.Dashed })
+          }
         }
       }
-      .layoutWeight(1)
       .scrollable(ScrollDirection.Horizontal)
-      .scrollBar(BarState.Off)
       .align(Alignment.Start)
+      .scrollBar(BarState.Off)
+      .layoutWeight(1)
 
-      // 后缀按钮。生效时显示具体值，否则显示「后缀」。
-      Text(this.vm.extFilter.length > 0
-        ? `后缀: ${formatExtInput(this.vm.extFilter)}`
-        : '后缀')
-        .fontSize(AppText.caption)
-        .fontColor(this.vm.extFilter.length > 0 ? AppColor.textEmphasize : AppColor.textSecondary)
-        .maxLines(1)
-        .constraintSize({ maxWidth: 140 })
+      // 右侧：排序 + 显示数量
+      Row({ space: 6 }) {
+        Row({ space: 4 }) {
+          Text(this.vm.sortOrder.label())
+            .fontSize(AppText.caption)
+            .fontColor(AppColor.textPrimary)
+          SymbolGlyph($r('sys.symbol.chevron_down'))
+            .fontSize(11)
+            .fontColor([AppColor.iconSecondary])
+        }
         .height(28)
-        .padding({ left: AppSpace.sm, right: AppSpace.sm })
-        .borderRadius(AppRadius.pill)
-        .backgroundColor(this.vm.extFilter.length > 0 ? AppColor.select : AppColor.fill)
-        .hoverEffect(HoverEffect.Highlight)
-        .onClick(() => {
-          // 打开面板前把当前生效值填进草稿，用户能看到并接着改。
-          this.extDraft = formatExtInput(this.vm.extFilter);
-          this.extPanelOpen = !this.extPanelOpen;
-        })
-        .bindPopup(this.extPanelOpen, {
-          builder: this.extPanel(),
-          placement: Placement.Bottom,
-          // 点面板外自动收起，并把状态同步回来。
-          onStateChange: (event) => {
-            if (!event.isVisible) {
-              this.extPanelOpen = false;
-            }
-          },
-        })
+        .padding({ left: 10, right: 8 })
+        .borderRadius(8)
+        .backgroundColor(AppColor.surface)
+        .border({ width: 0.5, color: AppColor.divider })
+        .bindMenu(this.sortMenu)
 
-      // 显示数量。只影响渲染多少行，不触发重新查询。
-      Row({ space: 2 }) {
-        Text(`${this.vm.displayCount}`)
-          .fontSize(AppText.caption)
-          .fontColor(AppColor.textSecondary)
-        SymbolGlyph($r('sys.symbol.chevron_down'))
-          .fontSize(10)
-          .fontColor([AppColor.textTertiary])
-      }
-      .height(28)
-      .padding({ left: AppSpace.sm, right: 6 })
-      .borderRadius(AppRadius.pill)
-      .backgroundColor(AppColor.fill)
-      .hoverEffect(HoverEffect.Highlight)
-      .bindMenu(this.countMenu())
-
-      // 排序。
-      Row({ space: 2 }) {
-        Text(this.vm.sortOrder.label())
-          .fontSize(AppText.caption)
-          .fontColor(this.vm.sortOrder.dependsOnMeta() ? AppColor.textSecondary : AppColor.textEmphasize)
-          .maxLines(1)
-        SymbolGlyph($r('sys.symbol.chevron_down'))
-          .fontSize(10)
-          .fontColor([AppColor.textTertiary])
-      }
-      .height(28)
-      .padding({ left: AppSpace.sm, right: 6 })
-      .borderRadius(AppRadius.pill)
-      .backgroundColor(AppColor.fill)
-      .hoverEffect(HoverEffect.Highlight)
-      .bindMenu(this.sortMenu())
-
-      // 扫描中仍保留转圈：这是唯一还留在条上的「状态」，因为它在可用性上最重要
-      // （按钮置灰的期间用户需要知道为什么）。
-      //
-      // 后台校准也转圈，但用弱色：它不阻塞任何操作，只是提示「大小/时间还在补」，
-      // 抢过「正在扫描」那种强提示的视觉权重会让用户以为又卡住了。
-      if (this.vm.scanning) {
-        LoadingProgress()
-          .width(SCAN_SPINNER_SIZE)
-          .height(SCAN_SPINNER_SIZE)
-          .color(AppColor.brand)
-      } else if (this.vm.calibrating) {
-        LoadingProgress()
-          .width(SCAN_SPINNER_SIZE)
-          .height(SCAN_SPINNER_SIZE)
-          .color(AppColor.textTertiary)
+        Row({ space: 4 }) {
+          Text(`${this.vm.displayCount}项`)
+            .fontSize(AppText.caption)
+            .fontColor(AppColor.textSecondary)
+          SymbolGlyph($r('sys.symbol.chevron_down'))
+            .fontSize(11)
+            .fontColor([AppColor.iconSecondary])
+        }
+        .height(28)
+        .padding({ left: 8, right: 8 })
+        .borderRadius(8)
+        .backgroundColor(AppColor.surface)
+        .border({ width: 0.5, color: AppColor.divider })
+        .bindMenu(this.countMenu)
       }
     }
     .width('100%')
-    .height(48)
-    .padding({ left: AppSpace.xl, right: AppSpace.xl })
-    // 不透明页面底色：与上方搜索区同色，静止时看不出这是一条独立的条，
-    // 滚动时结果行滚到这儿被干净地截断，不会透过去。
-    .backgroundColor(AppColor.page)
+    .height(38)
+    .padding({ left: 4, right: 4 })
   }
 }
