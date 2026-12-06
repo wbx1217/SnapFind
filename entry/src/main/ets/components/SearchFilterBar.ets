@@ -160,12 +160,15 @@ export struct SearchFilterBar {
                     .fontColor(this.vm.extFilter.includes(ext) ? AppColor.textEmphasize : AppColor.textSecondary)
 
                   if (this.vm.customExts.includes(ext)) {
-                    SymbolGlyph($r('sys.symbol.xmark'))
-                      .fontSize(10)
-                      .fontColor([this.vm.extFilter.includes(ext) ? AppColor.textEmphasize : AppColor.textTertiary])
-                      .onClick(() => {
-                        this.vm.removeCustomExt(ext);
-                      })
+                    Stack() {
+                      SymbolGlyph($r('sys.symbol.xmark'))
+                        .fontSize(10)
+                        .fontColor([this.vm.extFilter.includes(ext) ? AppColor.textEmphasize : AppColor.textTertiary])
+                    }
+                    .padding({ left: 4, right: 2, top: 2, bottom: 2 })
+                    .onClick(() => {
+                      this.vm.removeCustomExt(ext);
+                    })
                   }
                 }
                 .padding({ left: 10, right: this.vm.customExts.includes(ext) ? 8 : 10, top: 5, bottom: 5 })

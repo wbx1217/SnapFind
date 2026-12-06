@@ -29,6 +29,8 @@ export struct DirectoryScopeSheet {
   @Local hoveredTreePath: string = '';
   @Local hoveredGroupId: string = '';
   @Local hoveredExcludeName: string = '';
+  private closeDialogOpen: boolean = false;
+  private saving: boolean = false;
 
   @Monitor('closeRequestToken')
   onExternalCloseRequest(): void {
@@ -177,8 +179,7 @@ export struct DirectoryScopeSheet {
                 ListItem() {
                   this.treeRow(node)
                 }
-              }, (node: TreeNode) =>
-                `${node.path}|${node.expanded}|${this.vm.stateOf(node)}|${node.blocked}`)
+              }, (node: TreeNode) => node.path)
             }
             .width('100%')
             .layoutWeight(1)
@@ -261,12 +262,16 @@ export struct DirectoryScopeSheet {
     .clip(true)
   }
 
-  /** 请求关闭：无改动直接收起，有未保存改动时先二次确认。 */
+  /** 请求关闭：无改动直接收起，有未保存改动时先二次确认（防重复弹窗）。 */
   private requestClose(): void {
     if (!this.vm.dirty) {
       this.onClose();
       return;
     }
+    if (this.closeDialogOpen) {
+      return;
+    }
+    this.closeDialogOpen = true;
     this.getUIContext().getPromptAction().showDialog({
       title: '放弃未保存的修改？',
       message: '本次在目录范围和排除规则上的改动不会生效，原有索引保持不变。',
@@ -275,24 +280,33 @@ export struct DirectoryScopeSheet {
         { text: '放弃修改', color: AppColor.alert },
       ],
     }).then((result: promptAction.ShowDialogSuccessResponse) => {
+      this.closeDialogOpen = false;
       if (result.index === 1) {
         this.onClose();
       }
     }).catch(() => {
-      // ignore
+      this.closeDialogOpen = false;
     });
   }
 
-  /** 提交保存并通知主界面刷新索引范围。 */
+  /** 提交保存并通知主界面刷新索引范围（防双击重入）。 */
   private async onSaveAndClose(): Promise<void> {
+    if (this.saving) {
+      return;
+    }
     if (!this.vm.dirty && !this.initialSetup) {
       this.onClose();
       return;
     }
-    const ok: boolean = await this.vm.save();
-    if (ok) {
-      this.onSaved();
-      this.onClose();
+    this.saving = true;
+    try {
+      const ok: boolean = await this.vm.save();
+      if (ok) {
+        this.onSaved();
+        this.onClose();
+      }
+    } finally {
+      this.saving = false;
     }
   }
 
@@ -485,7 +499,7 @@ export struct DirectoryScopeSheet {
           Flex({ wrap: FlexWrap.Wrap }) {
             ForEach(this.vm.itemsInGroup(group.id), (item: DefaultExclude) => {
               this.excludeChip(item)
-            }, (item: DefaultExclude) => `${group.id}|${item.name}|${this.vm.isDefaultEnabled(item.name)}`)
+            }, (item: DefaultExclude) => `${group.id}|${item.name}`)
           }
           .width('100%')
         }

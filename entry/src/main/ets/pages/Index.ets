@@ -78,11 +78,21 @@ struct Index {
     }
   }
 
+  private authorizing: boolean = false;
+
   private async requestAuthorize(): Promise<void> {
-    hilog.info(LOG_DOMAIN, LOG_TAG, 'requestAuthorize start');
-    const ok: boolean = await this.vm.authorizeRoot();
-    if (ok) {
-      this.openScopeSheet(true);
+    if (this.authorizing) {
+      return;
+    }
+    this.authorizing = true;
+    try {
+      hilog.info(LOG_DOMAIN, LOG_TAG, 'requestAuthorize start');
+      const ok: boolean = await this.vm.authorizeRoot();
+      if (ok) {
+        this.openScopeSheet(true);
+      }
+    } finally {
+      this.authorizing = false;
     }
   }
 
@@ -527,8 +537,8 @@ struct Index {
               scanning: this.vm.scanning,
               calibrating: this.vm.calibrating,
               indexedCount: this.vm.indexedCount,
-              onRescan: () => {
-                this.vm.rescan();
+              onRescan: (): boolean => {
+                return this.vm.rescan();
               },
               onDoneReveal: () => {
                 this.vm.playScanDoneSound();
@@ -711,6 +721,9 @@ struct Index {
       }
       .width('100%')
       .height('100%')
+      .onAppear(() => {
+        this.focusWorkspace();
+      })
       .onAreaChange((_oldVal: Area, newVal: Area) => {
         this.handleWindowResize(Number(newVal.width));
       })

@@ -44,6 +44,8 @@ export class DirectoryTreeViewModel {
   @Trace dirty: boolean = false;
   /** 已展开的排除名单分组 id；默认为空，即全部分组收起。 */
   @Trace expandedGroups: string[] = [];
+  /** 选择集变更版本号：供 `stateOf()` 建立 V2 响应式依赖，使 ForEach 可以只用纯路径做 key。 */
+  @Trace selectionVersion: number = 0;
 
   private model: SelectionModel = new SelectionModel();
   private root: TreeNode | null = null;
@@ -95,6 +97,10 @@ export class DirectoryTreeViewModel {
    * 避免出现「打勾 + 灰字 + 已排除」三件矛盾的事同时挂在同一行。
    */
   stateOf(node: TreeNode): string {
+    // 显式读取 @Trace selectionVersion，让勾选/排除变化时单行精准重绘，无需把状态拼进 ForEach key。
+    if (this.selectionVersion < 0) {
+      return STATE_CHECKED;
+    }
     return rowState(this.model, node.path, node.blocked);
   }
 
@@ -283,46 +289,41 @@ export class DirectoryTreeViewModel {
 
   /** 单目录超过一页时提示，避免用户以为目录是空的。 */
   private async loadChildren(node: TreeNode): Promise<void> {
-    node.loading = true;
     const names: string[] = this.effectiveNames();
-    const dirs: DirNode[] = DirectoryTreeRepository.listDirs(node.path, names);
+    const rawDirs: DirNode[] = DirectoryTreeRepository.listDirs(node.path, names);
+    const truncated: boolean = rawDirs.length > DirectoryTreeRepository.PAGE_LIMIT;
+    const dirs: DirNode[] = truncated ? rawDirs.slice(0, DirectoryTreeRepository.PAGE_LIMIT) : rawDirs;
     node.children = dirs.map((dir: DirNode): TreeNode =>
       new TreeNode(`${node.path}/${dir.name}`, dir.name, node.depth + 1, dir.blocked));
     node.loaded = true;
-    node.loading = false;
-    if (dirs.length >= DirectoryTreeRepository.PAGE_LIMIT) {
+    if (truncated) {
       this.message = `目录较多，每层仅显示前 ${DirectoryTreeRepository.PAGE_LIMIT} 项。`;
     }
   }
 
   /**
    * 名单变化只影响"是否置灰"，不影响目录是否存在。
-   * 因此就地重算已加载节点的 blocked，保留展开状态与勾选状态，不整棵树重建。
+   * 直接在内存中按 ExcludePolicy 重算已加载节点的 blocked，避免在 UI 线程同步读盘。
    */
   private refreshBlocked(): void {
     if (this.root === null) {
       return;
     }
-    const names: string[] = this.effectiveNames();
-    this.applyBlocked(this.root, names);
+    this.applyBlocked(this.root);
     this.effectiveCount = ExcludePolicy.visibleEffectiveCount(this.disabledDefaults, this.customExcludeNames);
   }
 
-  private applyBlocked(node: TreeNode, names: string[]): void {
+  private applyBlocked(node: TreeNode): void {
     if (!node.loaded) {
       return;
     }
-    const dirs: DirNode[] = DirectoryTreeRepository.listDirs(node.path, names);
-    const flags: Map<string, boolean> = new Map<string, boolean>();
-    for (const dir of dirs) {
-      flags.set(dir.name, dir.blocked);
-    }
     for (const child of node.children) {
-      const blocked: boolean | undefined = flags.get(child.name);
-      if (blocked !== undefined) {
-        child.blocked = blocked;
-      }
-      this.applyBlocked(child, names);
+      child.blocked = ExcludePolicy.blockSource(
+        child.name,
+        this.disabledDefaults,
+        this.customExcludeNames
+      ).length > 0;
+      this.applyBlocked(child);
     }
   }
 
@@ -336,6 +337,7 @@ export class DirectoryTreeViewModel {
     this.excludes = this.model.getExcludes();
     this.checkedCount = this.includes.length;
     this.effectiveCount = ExcludePolicy.visibleEffectiveCount(this.disabledDefaults, this.customExcludeNames);
+    this.selectionVersion++;
   }
 
   /**

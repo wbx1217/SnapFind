@@ -153,6 +153,9 @@ export class SearchViewModel {
       this.sortOrder = await this.prefs.readSortOrder(SortOrder.defaultOrder());
     }
 
+    if (this.destroyed) {
+      return false;
+    }
     this.rootManager = new ScanRootManager(context);
     await this.rootManager.initialize();
     if (this.destroyed || this.rootManager === null) {
@@ -405,14 +408,15 @@ export class SearchViewModel {
    * 换代会让旧校准线程在下一个批次边界自行退出（`ScanJob::is_stale`），
    * 它的写入与收尾都会被索引层的代际门禁拒绝。
    */
-  rescan(): void {
+  rescan(): boolean {
     const now: number = Date.now();
-    if (this.scanning || this.calibrating || now - this.lastRescanAt < RESCAN_MIN_INTERVAL_MS) {
-      hilog.info(LOG_DOMAIN, LOG_TAG, 'rescan ignored: scanning, calibrating or throttled');
-      return;
+    if (this.scanning || now - this.lastRescanAt < RESCAN_MIN_INTERVAL_MS) {
+      hilog.info(LOG_DOMAIN, LOG_TAG, 'rescan ignored: scanning or throttled');
+      return false;
     }
     this.lastRescanAt = now;
     this.applyScanConfig(true);
+    return true;
   }
 
   /**
@@ -524,8 +528,8 @@ export class SearchViewModel {
       this.sortOrder,
       exts
     );
-    // 亚毫秒的搜索会被 Date.now() 抹成 0，抬到 1 才会显示「<1 ms」。
-    this.searchCostMs = Math.max(1, Date.now() - startedAt);
+    // 亚毫秒（0 ms）由 formatDuration() 渲染为「<1 ms」。
+    this.searchCostMs = Math.max(0, Date.now() - startedAt);
     this.totalMatched = result.totalMatched;
     // 截到用户选择的显示数量。注意 resultCount 反映的是**渲染规模**，
     // totalMatched 才是命中总数 —— 状态栏两个都显示，用户能看出被截了。

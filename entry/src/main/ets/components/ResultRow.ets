@@ -46,6 +46,19 @@ export struct ResultRow {
     }
   }
 
+  @Monitor('item')
+  onItemChanged(): void {
+    this.hovered = false;
+    this.lastClickAt = 0;
+    if (this.animTimer >= 0) {
+      clearTimeout(this.animTimer);
+      this.animTimer = -1;
+      this.enterScale = 1;
+      this.enterOpacity = 1;
+      this.enterOffsetY = 0;
+    }
+  }
+
   @Monitor('animBatch')
   onAnimBatchChanged(): void {
     this.playEntrance();

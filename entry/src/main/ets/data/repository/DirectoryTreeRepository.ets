@@ -8,10 +8,10 @@ import { DirNode } from '../model/DirNode';
 export class DirectoryTreeRepository {
   static readonly PAGE_LIMIT: number = 500;
 
-  /** 列一层子目录；读不到时返回空数组，由上层显示为空目录而不是崩溃。 */
+  /** 列一层子目录；多取 1 条用于准确判断是否真正超过 PAGE_LIMIT（避免恰好 500 项误报）。 */
   static listDirs(path: string, excludeNames: string[]): DirNode[] {
     try {
-      return SearchEngineBridge.listSubdirs(path, DirectoryTreeRepository.PAGE_LIMIT, excludeNames);
+      return SearchEngineBridge.listSubdirs(path, DirectoryTreeRepository.PAGE_LIMIT + 1, excludeNames);
     } catch (err) {
       const e = err as BusinessError;
       hilog.error(LOG_DOMAIN, LOG_TAG, `listSubdirs failed: ${e.code}`);

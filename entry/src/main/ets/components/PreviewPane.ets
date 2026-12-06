@@ -94,9 +94,13 @@ export struct PreviewPane {
   }
 
   private async handleCopy(item: ResultItem): Promise<void> {
-    const ok: boolean = await FileActionService.copyPath(item.path);
+    const targetPath: string = item.path;
+    const ok: boolean = await FileActionService.copyPath(targetPath);
     if (!ok) {
       this.showToast('复制路径失败');
+      return;
+    }
+    if (this.selectedPath !== targetPath) {
       return;
     }
     this.copied = true;

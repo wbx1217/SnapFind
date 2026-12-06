@@ -37,7 +37,7 @@ function build(): Map<string, number> {
     KIND_IMAGE
   );
   put(
-    ['mp4', 'mkv', 'avi', 'mov', 'wmv', 'flv', 'webm', 'm4v', 'mpg', 'mpeg', 'ts', 'rmvb'],
+    ['mp4', 'mkv', 'avi', 'mov', 'wmv', 'flv', 'webm', 'm4v', 'mpg', 'mpeg', 'rmvb'],
     KIND_VIDEO
   );
   put(

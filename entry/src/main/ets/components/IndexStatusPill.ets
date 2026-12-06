@@ -17,7 +17,7 @@ export struct IndexStatusPill {
   @Param scanning: boolean = false;
   @Param calibrating: boolean = false;
   @Param indexedCount: number = 0;
-  @Param onRescan: () => void = (): void => {};
+  @Param onRescan: () => boolean = (): boolean => true;
   /** 「扫描完成 + 绿色打勾」出现瞬间触发，用于与完成提示音严格音画同步。 */
   @Param onDoneReveal: () => void = (): void => {};
 
@@ -79,8 +79,12 @@ export struct IndexStatusPill {
       clearTimeout(this.holdTimer);
       this.holdTimer = -1;
     }
-    const elapsed: number = Date.now() - this.busyStartedAt;
-    const remaining: number = Math.max(0, SPIN_CYCLE_MS - elapsed);
+    const elapsed: number = Math.max(0, Date.now() - this.busyStartedAt);
+    // 按 SPIN_CYCLE_MS 取模补足当前正在转的那一圈，避免超过 1000ms 时中途硬回弹。
+    const mod: number = elapsed % SPIN_CYCLE_MS;
+    const remaining: number = elapsed < SPIN_CYCLE_MS
+      ? SPIN_CYCLE_MS - elapsed
+      : (mod === 0 ? 0 : SPIN_CYCLE_MS - mod);
     this.holdTimer = setTimeout((): void => {
       this.holdTimer = -1;
       if (!this.isRealBusy()) {
@@ -261,8 +265,9 @@ export struct IndexStatusPill {
         if (!this.canClick()) {
           return;
         }
-        this.beginVisualCycle();
-        this.onRescan();
+        if (this.onRescan()) {
+          this.beginVisualCycle();
+        }
       })
     }
     .height(32)

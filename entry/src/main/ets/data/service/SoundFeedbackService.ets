@@ -21,6 +21,8 @@ export class SoundFeedbackService {
   private loading: boolean = false;
   private pendingPlay: boolean = false;
   private released: boolean = false;
+  /** 记录早于 pool.load() Promise resolve 就触发 loadComplete 的 soundId，消除竞态。 */
+  private earlyLoadedIds: Set<number> = new Set<number>();
 
   constructor(context: common.UIAbilityContext) {
     this.context = context;
@@ -45,19 +47,29 @@ export class SoundFeedbackService {
     if (canIUse('SystemCapability.Multimedia.Media.SoundPool')
       && canIUse('SystemCapability.Multimedia.Audio.Core')) {
       this.loading = true;
+      this.earlyLoadedIds.clear();
+      let createdPool: media.SoundPool | null = null;
       try {
         const renderInfo: audio.AudioRendererInfo = {
           usage: audio.StreamUsage.STREAM_USAGE_NOTIFICATION,
           rendererFlags: 0,
         };
         const pool: media.SoundPool = await media.createSoundPool(1, renderInfo);
+        createdPool = pool;
         if (this.released) {
-          await pool.release();
+          await this.disposePool(pool);
           return;
         }
         this.pool = pool;
         pool.on('loadComplete', (loadedId: number) => {
-          if (this.released || loadedId !== this.soundId) {
+          if (this.released || this.pool !== pool) {
+            return;
+          }
+          if (this.soundId < 0) {
+            this.earlyLoadedIds.add(loadedId);
+            return;
+          }
+          if (loadedId !== this.soundId) {
             return;
           }
           this.loaded = true;
@@ -72,7 +84,22 @@ export class SoundFeedbackService {
 
         const rawFd = await this.context.resourceManager.getRawFd(SCAN_DONE_RAWFILE);
         try {
-          this.soundId = await pool.load(rawFd.fd, rawFd.offset, rawFd.length);
+          if (this.released || this.pool !== pool) {
+            return;
+          }
+          const id: number = await pool.load(rawFd.fd, rawFd.offset, rawFd.length);
+          if (this.released || this.pool !== pool) {
+            return;
+          }
+          this.soundId = id;
+          if (this.earlyLoadedIds.has(id)) {
+            this.earlyLoadedIds.delete(id);
+            this.loaded = true;
+            if (this.pendingPlay) {
+              this.pendingPlay = false;
+              this.playLoaded();
+            }
+          }
         } finally {
           try {
             await this.context.resourceManager.closeRawFd(SCAN_DONE_RAWFILE);
@@ -84,11 +111,27 @@ export class SoundFeedbackService {
         const e = err as BusinessError;
         hilog.warn(LOG_DOMAIN, LOG_TAG, `soundPool prepare skipped: code=${e.code} msg=${e.message}`);
         this.pendingPlay = false;
+        this.loaded = false;
+        this.soundId = -1;
+        if (createdPool !== null && this.pool === createdPool) {
+          this.pool = null;
+          await this.disposePool(createdPool);
+        }
       } finally {
         this.loading = false;
       }
     } else {
       this.pendingPlay = false;
+    }
+  }
+
+  private async disposePool(pool: media.SoundPool): Promise<void> {
+    try {
+      pool.off('loadComplete');
+      pool.off('error');
+      await pool.release();
+    } catch (_err) {
+      // ignore release error
     }
   }
 

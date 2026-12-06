@@ -114,10 +114,10 @@ export class SelectionModel {
     return false;
   }
 
-  /** 去掉被同类祖先覆盖的项；去掉与任何包含项都无关系的排除项。 */
+  /** 去掉重复项、被同类祖先覆盖的项；去掉与任何包含项都无关系的排除项。 */
   normalize(): void {
-    const rawIncludes: string[] = this.includes;
-    const rawExcludes: string[] = this.excludes;
+    const rawIncludes: string[] = Array.from(new Set<string>(this.includes));
+    const rawExcludes: string[] = Array.from(new Set<string>(this.excludes));
 
     const keptIncludes: string[] = rawIncludes.filter((item: string, index: number) => {
       const coveredByAncestor: boolean = rawIncludes.some((other: string, otherIndex: number) =>

@@ -117,4 +117,11 @@ describe('SelectionModel / 幂等（dirty 判定的前提）', () => {
     m.toggle('/u', true);
     expect(m.getIncludes()).assertArray(['/u']);
   });
+
+  it('load 含重复路径时会自动去重', () => {
+    const m = new SelectionModel();
+    m.load(['/u/Desktop', '/u/Documents', '/u/Desktop'], ['/u/Desktop/tmp', '/u/Desktop/tmp']);
+    expect(m.getIncludes()).assertArray(['/u/Desktop', '/u/Documents']);
+    expect(m.getExcludes()).assertArray(['/u/Desktop/tmp']);
+  });
 });
