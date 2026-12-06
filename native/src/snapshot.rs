@@ -268,14 +268,27 @@ pub fn crc32_for_bench(data: &[u8]) -> u32 {
     crc32(data)
 }
 
-/// 配置指纹：roots + excludes 的哈希。只用于诊断「这次和上次的扫描范围是否一致」。
+/// 配置指纹：roots + excludes 的确定性 FNV-1a 64 位哈希（跨 Rust 工具链版本稳定）。
 pub fn config_hash(roots: &[String], exclude_names: &[String], exclude_paths: &[String]) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    roots.hash(&mut h);
-    exclude_names.hash(&mut h);
-    exclude_paths.hash(&mut h);
-    h.finish()
+    const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+
+    let mut hash = OFFSET_BASIS;
+    let mut feed_bytes = |bytes: &[u8]| {
+        for &b in bytes {
+            hash ^= b as u64;
+            hash = hash.wrapping_mul(PRIME);
+        }
+    };
+    for group in [roots, exclude_names, exclude_paths] {
+        feed_bytes(&(group.len() as u64).to_le_bytes());
+        for item in group {
+            feed_bytes(&(item.len() as u64).to_le_bytes());
+            feed_bytes(item.as_bytes());
+        }
+        feed_bytes(&[0xFF]);
+    }
+    hash
 }
 
 #[cfg(test)]

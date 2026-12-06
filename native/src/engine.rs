@@ -221,7 +221,7 @@ impl SearchEngine {
         limit: usize,
         spec: SortSpec,
         exts: &[String],
-    ) -> (QueryResult, u64) {
+    ) -> (QueryResult, IndexSnapshot) {
         self.index.search(query, type_mask, limit, spec, exts)
     }
 

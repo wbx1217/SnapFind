@@ -107,6 +107,21 @@ impl FileIndex {
         Arc::clone(&self.data.read().store)
     }
 
+    /// 同一次读锁内取不可变存储快照、当前代数与一致的状态快照。
+    pub fn store_with_snapshot(&self) -> (Arc<IndexStore>, u64, IndexSnapshot) {
+        let data = self.data.read();
+        let done = self.meta_done.load(Ordering::Relaxed).min(data.meta_total);
+        let snap = IndexSnapshot {
+            scanning: data.scanning,
+            calibrating: data.calibrating,
+            meta_done: done,
+            meta_total: data.meta_total,
+            count: data.store.len(),
+            revision: self.revision.load(Ordering::Relaxed),
+        };
+        (Arc::clone(&data.store), data.generation, snap)
+    }
+
     /// 同一次读锁内取不可变存储快照与当前代数。
     pub fn store_with_gen(&self) -> (Arc<IndexStore>, u64) {
         let data = self.data.read();
@@ -218,7 +233,8 @@ impl FileIndex {
         true
     }
 
-    /// O(1) 取快照后锁外执行搜索：彻底消除 20 万次 `Arc::clone` 与写锁阻塞。
+    /// O(1) 取快照后锁外执行搜索，并连同同一读锁下的状态快照一并返回，
+    /// 保证 `count`/`scanning` 与本批命中严格一致（不会出现 `total_matched > count`）。
     pub fn search(
         &self,
         query: &str,
@@ -226,11 +242,11 @@ impl FileIndex {
         limit: usize,
         spec: SortSpec,
         exts: &[String],
-    ) -> (query::QueryResult, u64) {
-        let (store, gen) = self.store_with_gen();
+    ) -> (query::QueryResult, IndexSnapshot) {
+        let (store, gen, snap) = self.store_with_snapshot();
         (
             query::search(&store, gen, query, type_mask, limit, spec, exts),
-            gen,
+            snap,
         )
     }
 

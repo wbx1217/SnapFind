@@ -182,8 +182,12 @@ impl ScanJob {
         let mut builder = IndexBuilder::with_capacity(prev_store.len().max(4096));
 
         let exclude_names: Arc<[String]> = Arc::from(self.exclude_names.clone());
-        let exclude_paths: Arc<HashSet<String>> =
-            Arc::new(self.exclude_paths.iter().cloned().collect());
+        let exclude_paths: Arc<HashSet<String>> = Arc::new(
+            self.exclude_paths
+                .iter()
+                .map(|p| normalize_exclude_path(p).to_string())
+                .collect(),
+        );
 
         let mut stat = UpsertStat::default();
         let mut errors = ScanErrors::default();
@@ -489,6 +493,7 @@ fn stat_dir_chunk(
     gen: u64,
 ) -> (usize, usize, usize) {
     use std::ffi::CString;
+    use std::os::unix::fs::OpenOptionsExt;
     use std::os::unix::io::AsRawFd;
 
     let docs = &store.docs_in_dir(dir_id)[start..end];
@@ -496,7 +501,12 @@ fn stat_dir_chunk(
         return (0, 0, 0);
     }
     let dir_path = store.dir_path(dir_id);
-    let Ok(dir_file) = std::fs::File::open(dir_path) else {
+    // 带 O_DIRECTORY | O_NONBLOCK 打开目录，防止路径被替换为 FIFO 时阻塞扫描线程。
+    let Ok(dir_file) = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NONBLOCK)
+        .open(dir_path)
+    else {
         // 父目录打不开（如沙箱未授权根的上一级目录）：回退全路径 symlink_metadata 兜底。
         return stat_docs_fallback(store, docs, gen);
     };
@@ -595,7 +605,19 @@ fn keep_child(
     if is_excluded_name(name.to_string_lossy().as_ref(), exclude_names) {
         return false;
     }
-    !exclude_paths.contains(entry.path().to_string_lossy().as_ref())
+    let full_path = entry.path();
+    let path_str = full_path.to_string_lossy();
+    !exclude_paths.contains(normalize_exclude_path(path_str.as_ref()))
+}
+
+#[inline]
+fn normalize_exclude_path(path: &str) -> &str {
+    let trimmed = path.trim_end_matches('/');
+    if trimmed.is_empty() && path.starts_with('/') {
+        "/"
+    } else {
+        trimmed
+    }
 }
 
 #[cfg(test)]

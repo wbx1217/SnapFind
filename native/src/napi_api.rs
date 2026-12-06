@@ -202,8 +202,8 @@ pub fn search(
     let spec = SortSpec::new(SortField::from_u32(sort_field), sort_asc);
     // Option 是防御：ArkTS 传 undefined / 旧版本调用方少传参数时不该抛 ArrayExpected。
     let exts: Vec<String> = normalize_exts(exts.unwrap_or_default());
-    // 结果与代数出自同一次读锁，`verified` 的判定口径才和这批命中一致。
-    let (result, _gen) = engine().search(&query, type_mask, limit as usize, spec, &exts);
+    // 结果、代数与状态快照出自同一次读锁，`count`/`scanning` 与本批命中严格原子一致。
+    let (result, snapshot) = engine().search(&query, type_mask, limit as usize, spec, &exts);
     let hits: Vec<JsSearchHit> = result
         .hits
         .into_iter()
@@ -226,10 +226,6 @@ pub fn search(
         })
         .collect();
     let truncated = result.total_matched > hits.len();
-    // 用 `index.snapshot()` 而不是 `engine().status().0`：后者会连带 clone 一份
-    // `roots: Vec<String>` 然后立刻丢掉（`engine.rs::status` 的返回值第一项），
-    // 而这里只需要 count / scanning 两项。
-    let snapshot = engine().snapshot();
     JsSearchResult {
         hits,
         total_matched: u32::try_from(result.total_matched).unwrap_or(u32::MAX),
