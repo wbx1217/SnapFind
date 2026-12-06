@@ -723,14 +723,15 @@ export class SearchViewModel {
       }
       hilog.info(LOG_DOMAIN, LOG_TAG,
         `phase1 namespace scan finished in ${this.scanCostMs}ms, files=${count}`);
-      if (this.soundFeedback !== null) {
+      // 若无需进入校验阶段（直接就绪），此时播放完成提示音；否则等校验彻底完成再响。
+      if (!calibrating && this.soundFeedback !== null) {
         this.soundFeedback.playScanDone();
       }
     } else if (!wasCalibrating && calibrating && this.calibrationStartedAt === 0) {
       this.calibrationStartedAt = Date.now();
     }
 
-    // 校准刚结束：结算校准耗时并写 hilog，同时再查一次让按大小/时间排序换成本轮真值。
+    // 校准刚结束：结算校准耗时、播放轻柔完成提示音，并再查一次让按大小/时间排序换成本轮真值。
     const calibrationDone: boolean = wasCalibrating && !calibrating;
     if (calibrationDone) {
       this.calibrationCostMs = this.calibrationStartedAt > 0
@@ -739,6 +740,9 @@ export class SearchViewModel {
       this.calibrationStartedAt = 0;
       hilog.info(LOG_DOMAIN, LOG_TAG,
         `phase2 meta calibration finished in ${this.calibrationCostMs}ms (phase1=${this.scanCostMs}ms, verified=${status.metaDone}/${status.metaTotal})`);
+      if (this.soundFeedback !== null) {
+        this.soundFeedback.playScanDone();
+      }
     }
 
     if (wasScanning || namesChanged || calibrationDone) {

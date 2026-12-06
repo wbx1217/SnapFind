@@ -8,6 +8,7 @@ import { ROUTE_DIRECTORY_TREE } from '../common/constants/Routes';
 import { KIND_FOLDER } from '../common/constants/SearchKinds';
 import { DirectoryNavParam } from '../common/model/NavParams';
 import { AppColor, AppRadius, AppSpace, AppText } from '../common/theme/AppTheme';
+import { IndexStatusPill } from '../components/IndexStatusPill';
 import { PreviewPane } from '../components/PreviewPane';
 import { ResultList } from '../components/ResultList';
 import { SearchFilterBar } from '../components/SearchFilterBar';
@@ -35,7 +36,6 @@ struct Index {
   @Local vm: SearchViewModel = new SearchViewModel();
   @Provider('pageInfos') pageStack: NavPathStack = new NavPathStack();
   @Local windowWidth: number = 1080;
-  @Local rescanBounce: number = 0;
   private listScroller: Scroller = new Scroller();
   private userToggledPanes: boolean = false;
   private searchInputFocused: boolean = false;
@@ -281,7 +281,6 @@ struct Index {
               .fontWeight(FontWeight.Bold)
               .fontColor(AppColor.textPrimary)
 
-            // 索引状态微胶囊 Tag（紧跟标题右侧）
             if (!this.vm.authorized) {
               Row({ space: 5 }) {
                 Circle().width(6).height(6).fill(AppColor.warning)
@@ -295,29 +294,6 @@ struct Index {
               .onClick(() => {
                 this.requestAuthorize();
               })
-            } else {
-              Row({ space: 6 }) {
-                if (this.vm.scanning || this.vm.calibrating) {
-                  LoadingProgress()
-                    .width(13)
-                    .height(13)
-                    .color(AppColor.brand)
-                } else {
-                  Circle()
-                    .width(6)
-                    .height(6)
-                    .fill('#22C55E')
-                }
-                Text(this.vm.scanning
-                  ? `扫描中 · ${this.vm.indexedCount}`
-                  : (this.vm.calibrating ? `已索引 ${this.vm.indexedCount} 项 · 校准中` : `已索引 ${this.vm.indexedCount} 项`))
-                  .fontSize(11)
-                  .fontWeight(FontWeight.Medium)
-                  .fontColor((this.vm.scanning || this.vm.calibrating) ? AppColor.textEmphasize : AppColor.textSecondary)
-              }
-              .padding({ left: 9, right: 10, top: 4, bottom: 4 })
-              .borderRadius(12)
-              .backgroundColor((this.vm.scanning || this.vm.calibrating) ? AppColor.select : AppColor.fill)
             }
           }
 
@@ -346,29 +322,16 @@ struct Index {
           .layoutWeight(1)
           .justifyContent(FlexAlign.Center)
 
-          // 右侧：「重新扫描」在「预览」左边 + 目录管理
+          // 右侧：一体化索引状态/重扫翻页胶囊（在预览左边）+ 预览 + 目录管理
           Row({ space: AppSpace.sm }) {
-            // 重新扫描按钮（位于预览按钮左侧）
-            Row({ space: 5 }) {
-              SymbolGlyph($r('sys.symbol.arrow_clockwise'))
-                .fontSize(14)
-                .fontColor([AppColor.iconPrimary])
-                .symbolEffect(new BounceSymbolEffect(EffectScope.WHOLE, EffectDirection.UP), this.rescanBounce)
-              if (this.windowWidth >= BP_COMPACT) {
-                Text('重新扫描')
-                  .fontSize(AppText.caption)
-                  .fontColor(AppColor.textPrimary)
-              }
-            }
-            .height(32)
-            .padding({ left: 10, right: 10 })
-            .borderRadius(10)
-            .backgroundColor(AppColor.fill)
-            .opacity((!this.vm.authorized || this.vm.scanning) ? 0.42 : 1.0)
-            .enabled(this.vm.authorized && !this.vm.scanning)
-            .onClick(() => {
-              this.rescanBounce++;
-              this.vm.rescan();
+            IndexStatusPill({
+              authorized: this.vm.authorized,
+              scanning: this.vm.scanning,
+              calibrating: this.vm.calibrating,
+              indexedCount: this.vm.indexedCount,
+              onRescan: () => {
+                this.vm.rescan();
+              },
             })
 
             // 预览栏开关
