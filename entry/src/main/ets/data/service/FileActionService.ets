@@ -1,10 +1,11 @@
 import { common, OpenLinkOptions, Want, wantConstant } from '@kit.AbilityKit';
 import { uniformTypeDescriptor } from '@kit.ArkData';
+import { window } from '@kit.ArkUI';
 import { BusinessError, pasteboard } from '@kit.BasicServicesKit';
 import { fileUri } from '@kit.CoreFileKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { filePreview } from '@kit.PreviewKit';
-import { systemShare } from '@kit.ShareKit';
+import { harmonyShare, systemShare } from '@kit.ShareKit';
 import { LOG_DOMAIN, LOG_TAG } from '../../common/constants/AppConfig';
 
 /**
@@ -188,7 +189,79 @@ export class FileActionService {
     }
   }
 
-  /** 调用鸿蒙系统 ShareKit 分享文件。 */
+  /** 当前与分享面板绑定的碰一碰清理闭包（面板关闭或页面销毁时自动解绑，零常驻开销）。 */
+  private static knockCleanup: (() => void) | null = null;
+
+  /** 解绑当前处于激活态的碰一碰分享监听。 */
+  static clearActiveKnockShare(): void {
+    if (FileActionService.knockCleanup !== null) {
+      const cleanup: () => void = FileActionService.knockCleanup;
+      FileActionService.knockCleanup = null;
+      try {
+        cleanup();
+      } catch (_err) {
+        // ignore
+      }
+    }
+  }
+
+  /**
+   * 仅在分享面板打开期间激活当前文件的碰一碰分享（harmonyShare.on('knockShare')）：
+   * - 2in1 多窗设备优先携带主窗口 windowId + sendOnly=true；
+   * - 分享面板 dismiss 或异常时自动注销，平时不常驻任何传感器/通信监听。
+   */
+  private static async activateKnockShare(
+    context: common.UIAbilityContext,
+    sharedData: systemShare.SharedData
+  ): Promise<void> {
+    FileActionService.clearActiveKnockShare();
+    if (!canIUse('SystemCapability.Collaboration.HarmonyShare')) {
+      return;
+    }
+    const callback = (target: harmonyShare.SharableTarget): void => {
+      try {
+        target.share(sharedData);
+        hilog.info(LOG_DOMAIN, LOG_TAG, 'knockShare triggered for active share sheet');
+      } catch (err) {
+        const e = err as BusinessError;
+        hilog.error(LOG_DOMAIN, LOG_TAG, `knockShare target.share failed: ${e.code} ${e.message}`);
+      }
+    };
+
+    try {
+      let windowId: number = -1;
+      try {
+        const win: window.Window = await window.getLastWindow(context);
+        windowId = win.getWindowProperties().id;
+      } catch (_winErr) {
+        windowId = -1;
+      }
+      if (windowId >= 0) {
+        const capability: harmonyShare.SendCapabilityRegistry = {
+          windowId: windowId,
+          sendOnly: true,
+        };
+        harmonyShare.on('knockShare', capability, callback);
+        FileActionService.knockCleanup = (): void => {
+          harmonyShare.off('knockShare', capability, callback);
+          hilog.info(LOG_DOMAIN, LOG_TAG, `knockShare deactivated (windowId=${windowId})`);
+        };
+        hilog.info(LOG_DOMAIN, LOG_TAG, `knockShare activated (windowId=${windowId})`);
+      } else {
+        harmonyShare.on('knockShare', callback);
+        FileActionService.knockCleanup = (): void => {
+          harmonyShare.off('knockShare', callback);
+          hilog.info(LOG_DOMAIN, LOG_TAG, 'knockShare deactivated');
+        };
+        hilog.info(LOG_DOMAIN, LOG_TAG, 'knockShare activated');
+      }
+    } catch (err) {
+      const e = err as BusinessError;
+      hilog.warn(LOG_DOMAIN, LOG_TAG, `activateKnockShare skipped: ${e.code} ${e.message}`);
+    }
+  }
+
+  /** 调用鸿蒙系统 ShareKit 分享文件，并与面板生命周期同步启停碰一碰分享。 */
   static async shareFile(context: common.UIAbilityContext, path: string, title: string): Promise<boolean> {
     try {
       const cleanPath: string = FileActionService.normalizePath(path);
@@ -200,6 +273,17 @@ export class FileActionService {
         title: title,
       });
       const controller: systemShare.ShareController = new systemShare.ShareController(sharedData);
+      const onDismiss = (): void => {
+        try {
+          controller.off('dismiss', onDismiss);
+        } catch (_err) {
+          // ignore
+        }
+        FileActionService.clearActiveKnockShare();
+      };
+      controller.on('dismiss', onDismiss);
+      await FileActionService.activateKnockShare(context, sharedData);
+
       hilog.info(LOG_DOMAIN, LOG_TAG, `shareFile show: utd=${utd} title=${title}`);
       await controller.show(context, {
         selectionMode: systemShare.SelectionMode.SINGLE,
@@ -207,6 +291,7 @@ export class FileActionService {
       });
       return true;
     } catch (err) {
+      FileActionService.clearActiveKnockShare();
       const e = err as BusinessError;
       hilog.error(LOG_DOMAIN, LOG_TAG, `shareFile failed: code=${e.code} msg=${e.message} path=${path}`);
       return false;

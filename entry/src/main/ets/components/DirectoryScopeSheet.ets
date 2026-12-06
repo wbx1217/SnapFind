@@ -83,39 +83,57 @@ export struct DirectoryScopeSheet {
         Blank()
 
         // 取消
-        Button('取消')
-          .type(ButtonType.Normal)
-          .height(30)
-          .borderRadius(9)
-          .padding({ left: AppSpace.md, right: AppSpace.md })
-          .fontSize(AppText.caption)
-          .fontWeight(FontWeight.Medium)
-          .backgroundColor(AppColor.subtleSurface)
-          .fontColor(AppColor.textSecondary)
-          .border({ width: 0.6, color: AppColor.cardBorder })
-          .hoverEffect(HoverEffect.Highlight)
-          .onClick(() => {
-            this.requestClose();
-          })
+        Row() {
+          Text('取消')
+            .fontSize(AppText.caption)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(AppColor.textSecondary)
+        }
+        .height(30)
+        .padding({ left: 13, right: 13 })
+        .borderRadius(9)
+        .justifyContent(FlexAlign.Center)
+        .backgroundColor(AppColor.surface)
+        .border({ width: 0.6, color: AppColor.cardBorder })
+        .hoverEffect(HoverEffect.Highlight)
+        .stateStyles({
+          pressed: {
+            .backgroundColor(AppColor.fill)
+          },
+        })
+        .onClick(() => {
+          this.requestClose();
+        })
 
         // 保存 / 开始扫描
-        Button(this.initialSetup ? '开始扫描' : '保存')
-          .type(ButtonType.Normal)
-          .height(30)
-          .borderRadius(9)
-          .padding({ left: AppSpace.lg, right: AppSpace.lg })
-          .fontSize(AppText.caption)
-          .fontWeight(FontWeight.Medium)
-          .backgroundColor((this.initialSetup || this.vm.dirty) ? AppColor.brand : AppColor.subtleSurface)
-          .fontColor((this.initialSetup || this.vm.dirty) ? AppColor.textOnBrand : AppColor.textTertiary)
-          .border({
-            width: (this.initialSetup || this.vm.dirty) ? 0 : 0.6,
-            color: AppColor.cardBorder,
-          })
-          .hoverEffect(HoverEffect.Highlight)
-          .onClick(() => {
-            this.onSaveAndClose();
-          })
+        Row() {
+          Text(this.initialSetup ? '开始扫描' : '保存')
+            .fontSize(AppText.caption)
+            .fontWeight(FontWeight.Medium)
+            .fontColor((this.initialSetup || this.vm.dirty) ? Color.White : AppColor.textTertiary)
+        }
+        .height(30)
+        .padding({ left: 14, right: 14 })
+        .borderRadius(9)
+        .justifyContent(FlexAlign.Center)
+        .backgroundColor((this.initialSetup || this.vm.dirty) ? Color.Transparent : AppColor.subtleSurface)
+        .linearGradient((this.initialSetup || this.vm.dirty) ? {
+          direction: GradientDirection.Bottom,
+          colors: [['#3B82F6', 0.0], ['#2563EB', 1.0]],
+        } : undefined)
+        .border({
+          width: (this.initialSetup || this.vm.dirty) ? 0 : 0.6,
+          color: AppColor.cardBorder,
+        })
+        .shadow((this.initialSetup || this.vm.dirty) ? {
+          radius: 6,
+          color: 'rgba(37, 99, 235, 0.14)',
+          offsetY: 2,
+        } : undefined)
+        .hoverEffect((this.initialSetup || this.vm.dirty) ? HoverEffect.Highlight : HoverEffect.None)
+        .onClick(() => {
+          this.onSaveAndClose();
+        })
       }
       .width('100%')
       .height(54)

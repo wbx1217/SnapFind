@@ -62,6 +62,7 @@ struct Index {
   }
 
   aboutToDisappear(): void {
+    FileActionService.clearActiveKnockShare();
     this.vm.destroy();
   }
 
@@ -362,14 +363,19 @@ struct Index {
             Stack() {
               SymbolGlyph($r('sys.symbol.line_3_horizontal'))
                 .fontSize(17)
-                .fontColor([this.vm.showSidebar ? AppColor.textEmphasize : AppColor.iconPrimary])
+                .fontColor([AppColor.iconPrimary])
             }
             .width(34)
             .height(34)
             .borderRadius(9)
-            .backgroundColor(this.vm.showSidebar ? AppColor.select : AppColor.surface)
-            .border({ width: 0.6, color: this.vm.showSidebar ? AppColor.selectBorder : AppColor.cardBorder })
+            .backgroundColor(AppColor.surface)
+            .border({ width: 0.6, color: AppColor.cardBorder })
             .hoverEffect(HoverEffect.Highlight)
+            .stateStyles({
+              pressed: {
+                .backgroundColor(AppColor.fill)
+              },
+            })
             .onClick(() => {
               this.userToggledPanes = true;
               this.getUIContext().animateTo({ duration: 240, curve: Curve.Friction }, () => {
@@ -444,20 +450,25 @@ struct Index {
               SymbolGlyph($r('sys.symbol.eye'))
                 .fontSize(15)
                 .renderingStrategy(SymbolRenderingStrategy.MULTIPLE_COLOR)
-                .fontColor(this.vm.showPreview ? ['#0A59F7', '#60A5FA'] : [AppColor.iconSecondary])
+                .fontColor(['#3B82F6', '#93C5FD'])
               if (this.windowWidth >= BP_COMPACT) {
                 Text('预览')
                   .fontSize(AppText.caption)
                   .fontWeight(FontWeight.Medium)
-                  .fontColor(this.vm.showPreview ? AppColor.textEmphasize : AppColor.textSecondary)
+                  .fontColor(AppColor.textSecondary)
               }
             }
             .height(32)
             .padding({ left: 10, right: 10 })
             .borderRadius(10)
-            .backgroundColor(this.vm.showPreview ? AppColor.select : AppColor.surface)
-            .border({ width: 0.6, color: this.vm.showPreview ? AppColor.selectBorder : AppColor.cardBorder })
+            .backgroundColor(AppColor.surface)
+            .border({ width: 0.6, color: AppColor.cardBorder })
             .hoverEffect(HoverEffect.Highlight)
+            .stateStyles({
+              pressed: {
+                .backgroundColor(AppColor.fill)
+              },
+            })
             .onClick(() => {
               this.userToggledPanes = true;
               this.getUIContext().animateTo({ duration: 240, curve: Curve.Friction }, () => {
@@ -474,14 +485,19 @@ struct Index {
               Text('范围')
                 .fontSize(AppText.caption)
                 .fontWeight(FontWeight.Medium)
-                .fontColor(this.showScopeSheet ? AppColor.textEmphasize : AppColor.textSecondary)
+                .fontColor(AppColor.textSecondary)
             }
             .height(32)
             .padding({ left: 10, right: 10 })
             .borderRadius(10)
-            .backgroundColor(this.showScopeSheet ? AppColor.select : AppColor.surface)
-            .border({ width: 0.6, color: this.showScopeSheet ? AppColor.selectBorder : AppColor.cardBorder })
+            .backgroundColor(AppColor.surface)
+            .border({ width: 0.6, color: AppColor.cardBorder })
             .hoverEffect(HoverEffect.Highlight)
+            .stateStyles({
+              pressed: {
+                .backgroundColor(AppColor.fill)
+              },
+            })
             .onClick(() => {
               this.openDirectory();
             })

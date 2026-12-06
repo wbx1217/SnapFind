@@ -63,14 +63,15 @@ export struct ResultList {
         Column({ space: AppSpace.sm }) {
           Stack() {
             SymbolGlyph($r('sys.symbol.folder'))
-              .fontSize(28)
+              .fontSize(30)
               .renderingStrategy(SymbolRenderingStrategy.MULTIPLE_COLOR)
-              .fontColor(['#0A59F7', '#60A5FA'])
+              .fontColor(['#D97706', '#F59E0B'])
           }
           .width(64)
           .height(64)
-          .borderRadius(20)
-          .backgroundColor('rgba(10, 89, 247, 0.10)')
+          .borderRadius(18)
+          .backgroundColor(Color.Transparent)
+          .border({ width: 0.8, color: AppColor.cardBorder })
 
           Text('尚未授权个人目录')
             .fontSize(AppText.section)
@@ -97,9 +98,10 @@ export struct ResultList {
           .borderRadius(18)
           .linearGradient({
             direction: GradientDirection.Bottom,
-            colors: [['#2673FF', 0.0], ['#0A59F7', 1.0]],
+            colors: [['#3B82F6', 0.0], ['#2563EB', 1.0]],
           })
-          .shadow({ radius: 12, color: 'rgba(10, 89, 247, 0.25)', offsetY: 4 })
+          .shadow({ radius: 6, color: 'rgba(37, 99, 235, 0.14)', offsetY: 2 })
+          .hoverEffect(HoverEffect.Highlight)
           .onClick(() => {
             this.onRequestAuth();
           })
