@@ -6,3 +6,12 @@
  */
 export class EmptyNavParam {
 }
+
+/** 目录选择页入参：`initialSetup = true` 表示首次授权后进入，此时「保存并返回」默认亮色可直接确认。 */
+export class DirectoryNavParam {
+  readonly initialSetup: boolean;
+
+  constructor(initialSetup: boolean = false) {
+    this.initialSetup = initialSetup;
+  }
+}

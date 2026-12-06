@@ -4,7 +4,7 @@ import { hilog } from '@kit.PerformanceAnalysisKit';
 import { HdsNavigation } from '@kit.UIDesignKit';
 import { LOG_DOMAIN, LOG_TAG } from '../common/constants/AppConfig';
 import { ROUTE_DIRECTORY_TREE } from '../common/constants/Routes';
-import { EmptyNavParam } from '../common/model/NavParams';
+import { DirectoryNavParam } from '../common/model/NavParams';
 import { AppColor, AppRadius, AppSpace, AppText } from '../common/theme/AppTheme';
 import { AuthGuideModal } from '../components/AuthGuideModal';
 import { PreviewPane } from '../components/PreviewPane';
@@ -83,7 +83,7 @@ struct Index {
       this.authCancelledOnce = false;
       this.showAuthGuide = false;
       hilog.info(LOG_DOMAIN, LOG_TAG, 'AuthGuideModal authorization succeeded, opening directory tree');
-      this.pageStack.pushPathByName(ROUTE_DIRECTORY_TREE, new EmptyNavParam());
+      this.pageStack.pushPathByName(ROUTE_DIRECTORY_TREE, new DirectoryNavParam(true));
     } else {
       this.authCancelledOnce = true;
       hilog.warn(LOG_DOMAIN, LOG_TAG, 'AuthGuideModal authorization cancelled by user');
@@ -106,7 +106,7 @@ struct Index {
       if (!ok) {
         return;
       }
-      this.pageStack.pushPathByName(ROUTE_DIRECTORY_TREE, new EmptyNavParam());
+      this.pageStack.pushPathByName(ROUTE_DIRECTORY_TREE, new DirectoryNavParam(false));
       hilog.info(LOG_DOMAIN, LOG_TAG, `directory opened, stack=${this.pageStack.size()}`);
     } catch (err) {
       const e = err as BusinessError;

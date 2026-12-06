@@ -5,6 +5,7 @@ import {
   hdsMaterial,
 } from '@kit.UIDesignKit';
 import { DefaultExclude, EXCLUDE_GROUPS, ExcludeGroup } from '../common/constants/DefaultExcludes';
+import { DirectoryNavParam } from '../common/model/NavParams';
 import { AppColor, AppRadius, AppSize, AppSpace, AppText } from '../common/theme/AppTheme';
 import { TreeNode } from '../data/model/TreeNode';
 import {
@@ -23,6 +24,8 @@ import {
 @ComponentV2
 export struct DirectoryTreePage {
   @Local vm: DirectoryTreeViewModel = new DirectoryTreeViewModel();
+  /** 首次授权后自动进入时为 true，此时「保存并返回」默认亮色方便直接确认；后续编辑时仅在有改动时亮起。 */
+  @Local initialSetup: boolean = false;
   /** 与首页共享同一个路由栈，由 Index 的 @Provider('pageInfos') 注入。 */
   @Consumer('pageInfos') pageStack: NavPathStack = new NavPathStack();
   /** 保存成功后通知首页重读扫描配置（由 Index 注入）。 */
@@ -112,8 +115,8 @@ export struct DirectoryTreePage {
             .borderRadius(AppRadius.button)
             .padding({ left: AppSpace.xl, right: AppSpace.xl })
             .fontSize(AppText.body)
-            .backgroundColor(this.vm.dirty ? AppColor.brand : AppColor.fill)
-            .fontColor(this.vm.dirty ? AppColor.textOnBrand : AppColor.textTertiary)
+            .backgroundColor((this.initialSetup || this.vm.dirty) ? AppColor.brand : AppColor.fill)
+            .fontColor((this.initialSetup || this.vm.dirty) ? AppColor.textOnBrand : AppColor.textTertiary)
             .onClick(() => {
               this.onSaveAndBack();
             })
@@ -155,6 +158,12 @@ export struct DirectoryTreePage {
         },
         scrollEffectOpts: { enableScrollEffect: false },
       },
+    })
+    .onReady((ctx: NavDestinationContext) => {
+      const param: Object | undefined = ctx.pathInfo.param as Object | undefined;
+      if (param instanceof DirectoryNavParam) {
+        this.initialSetup = param.initialSetup;
+      }
     })
     // 返回手势/返回键：有未保存改动时先确认，否则交回系统出栈。
     .onBackPressed((): boolean => this.handleBack())
