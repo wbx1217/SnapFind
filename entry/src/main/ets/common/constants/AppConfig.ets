@@ -4,15 +4,26 @@ export const LOG_TAG: string = 'FileSearch';
 /**
  * 一次跨语言边界最多传多少条结果。
  *
- * 这个值只决定「一次传多少」，不决定「一次建多少节点」——渲染层由 Repeat 的
- * virtualScroll 按可视区域 + 预加载区域建节点，300 条里实际存在的行组件通常只有十几行。
+ * 实测（100 万条索引）limit 从 100 加到 10 万，query 耗时稳定在 62~77ms ——
+ * 瓶颈是「扫全表判命中」，返回多少条几乎不花钱。所以这个值按**用户真的会翻到多少**定，
+ * 而不是为了省时间压低。
  *
- * 300 覆盖真实使用（正常用户看前几十条，最多 100~300 条）。
- * 实测 limit 从 200 加到 1000，查询耗时几乎不变（6.1ms vs 6.1ms）——
- * 瓶颈是「扫全表判命中」，返回多少条几乎不花钱。所以不为了省时间压低它，
- * 而是按「用户真的会翻到多少」定。
+ * 200 覆盖真实使用（正常看前几十条，最多 100~200）。真要看更多，
+ * 正确做法是加关键词缩小范围，而不是往下滚几千条。
  */
-export const MAX_RESULTS: number = 300;
+export const MAX_RESULTS: number = 200;
+
+/**
+ * 显示数量下拉框的选项。
+ *
+ * 这是**渲染规模**，不是查询上限：Rust 始终按 MAX_RESULTS 返回，
+ * 这里只决定把前多少条放进列表。所以切换不需要重新查询，瞬间生效。
+ */
+export const DISPLAY_COUNT_OPTIONS: number[] = [20, 50, 100, 200];
+
+/** 首次启动的默认显示数量。 */
+export const DEFAULT_DISPLAY_COUNT: number = 50;
+
 export const SEARCH_DEBOUNCE_MS: number = 120;
 export const PROGRESS_POLL_MS: number = 500;
 /** 「重新扫描」的最小点击间隔：连点会中断上一次扫描并让它重头遍历，纯属浪费。 */
@@ -36,6 +47,3 @@ export const HYDRATE_BUFFER: number = 8;
  * 64 × 136µs ≈ 8.7ms，在 16.7ms 帧预算内。
  */
 export const HYDRATE_MAX: number = 64;
-
-/** 扫描完成后「已是最新」提示停留多久再收起。 */
-export const UPDATED_HOLD_MS: number = 2400;

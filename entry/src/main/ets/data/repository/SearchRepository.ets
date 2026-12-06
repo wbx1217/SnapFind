@@ -11,7 +11,6 @@ const EMPTY_RESULT: SearchResult = {
   totalMatched: 0,
   truncated: false,
   count: 0,
-  progress: 100,
   scanning: false
 };
 
@@ -24,9 +23,11 @@ const EMPTY_RESULT: SearchResult = {
  */
 const EMPTY_STATUS: EngineStatus = {
   scanning: false,
+  calibrating: false,
+  metaDone: 0,
+  metaTotal: 0,
   count: 0,
   revision: -1,
-  progress: 100,
   roots: []
 };
 
@@ -76,10 +77,11 @@ export class SearchRepository {
     query: string,
     typeMask: number,
     limit: number,
-    order: SortOrder
+    order: SortOrder,
+    exts: string[]
   ): SearchResult {
     try {
-      return SearchEngineBridge.search(query, typeMask, limit, order.field, order.asc);
+      return SearchEngineBridge.search(query, typeMask, limit, order.field, order.asc, exts);
     } catch (err) {
       const e = err as BusinessError;
       hilog.error(LOG_DOMAIN, LOG_TAG, `search failed: ${e.code}`);

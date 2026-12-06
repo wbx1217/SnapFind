@@ -31,9 +31,10 @@ export class SearchEngineBridge {
     typeMask: number,
     limit: number,
     sortField: number,
-    sortAsc: boolean
+    sortAsc: boolean,
+    exts: string[]
   ): SearchResult {
-    return engine.search(query, typeMask, limit, sortField, sortAsc);
+    return engine.search(query, typeMask, limit, sortField, sortAsc, exts);
   }
 
   /** 视口水合：同步返回，单次上限 64 条。 */

@@ -86,8 +86,9 @@ export struct ResultRow {
               .fontSize(AppText.caption)
               .fontColor(AppColor.textTertiary)
           }
-          // 未确认时不隐藏：显示 `--` 比整列消失更像「马上就来」。
-          if (this.item.hit.mtime > 0 || !this.item.verified) {
+          // 未确认或 stat 失败时不隐藏：显示 `--` 比整列消失更像「马上就来」，
+          // 且失败条目必须始终占位，不能因旧 mtime>0 又画出旧值。
+          if (this.item.failed || this.item.hit.mtime > 0 || !this.item.verified) {
             Text(this.item.shownMtime())
               .fontSize(AppText.caption)
               .fontColor(AppColor.textTertiary)

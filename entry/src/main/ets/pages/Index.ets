@@ -10,7 +10,7 @@ import { ROUTE_DIRECTORY_TREE } from '../common/constants/Routes';
 import { AppColor, AppRadius, AppSize, AppSpace, AppText } from '../common/theme/AppTheme';
 import { EmptyNavParam } from '../common/model/NavParams';
 import { ResultList } from '../components/ResultList';
-import { ScanStatusPill } from '../components/ScanStatusPill';
+import { StatusBar } from '../components/StatusBar';
 import { SearchFilterBar } from '../components/SearchFilterBar';
 import { SearchViewModel } from '../viewmodel/SearchViewModel';
 
@@ -25,6 +25,7 @@ import { SearchViewModel } from '../viewmodel/SearchViewModel';
 @ComponentV2
 struct Index {
   @Local vm: SearchViewModel = new SearchViewModel();
+
   /** 路由栈：根容器与子页面必须共享同一实例，子页面用 @Consumer 取。 */
   @Provider('pageInfos') pageStack: NavPathStack = new NavPathStack();
   /** 结果列表滚动器：绑定给标题栏，滚动时才触发底色/分割线变化。 */
@@ -85,58 +86,56 @@ struct Index {
 
   build() {
     HdsNavigation(this.pageStack) {
-      // 底层列表 + 顶层头部浮层。
-      //
-      // 浮层是一整块不透明底：搜索区与筛选条同色连成一块，列表滚到这儿被干净截断。
-      // 不做模糊/玻璃——在 2in1 模拟器上它要么完全不透明、要么把内容硬切，
-      // 且会让首行的悬停圆角看起来被压掉。标题栏的材质是 HDS 自己的策略，与这里无关。
-      Stack({ alignContent: Alignment.Top }) {
-        ResultList({
-          vm: this.vm,
-          listScroller: this.listScroller,
-          topInset: this.headerHeight,
-          scrollResetToken: this.vm.scrollResetToken,
-        })
-
-        // 扫描状态 pill：底部居中悬浮，叠在列表之上。
-        // 单独一层 Stack 是为了让它对齐到底部；外层 Stack 是 Top 对齐。
-        Stack({ alignContent: Alignment.Bottom }) {
-          ScanStatusPill({
-            phase: this.vm.scanPhase,
-            progress: this.vm.progress,
-            metaDependent: this.vm.sortOrder.dependsOnMeta(),
+      // 纵向切成两块：上面「列表 + 头部浮层」，下面「状态栏」。
+      // 状态栏是真占位（不浮层），所以列表最后一行永远不会被它遮住。
+      Column() {
+        // 底层列表 + 顶层头部浮层。
+        //
+        // 浮层是一整块不透明底：搜索区与筛选条同色连成一块，列表滚到这儿被干净截断。
+        // 不做模糊/玻璃——在 2in1 模拟器上它要么完全不透明、要么把内容硬切，
+        // 且会让首行的悬停圆角看起来被压掉。标题栏的材质是 HDS 自己的策略，与这里无关。
+        Stack({ alignContent: Alignment.Top }) {
+          ResultList({
+            vm: this.vm,
+            listScroller: this.listScroller,
+            topInset: this.headerHeight,
+            scrollResetToken: this.vm.scrollResetToken,
           })
-        }
-        .width('100%')
-        .height('100%')
-        .hitTestBehavior(HitTestMode.Transparent)
 
-        Column() {
-          // 不透明区：搜索框连同它的留白，背后不留缝，列表不会从这儿透出来。
           Column() {
-            Search({ value: this.vm.query, placeholder: '搜索文件名，空格分隔关键词' })
-              .width('100%')
-              .height(40)
-              .borderRadius(AppRadius.search)
-              .backgroundColor(AppColor.fill)
-              .placeholderColor(AppColor.textTertiary)
-              .placeholderFont({ size: AppText.body })
-              .textFont({ size: AppText.body })
-              .onChange((value: string) => {
-                this.vm.onQueryChanged(value);
-              })
+            // 不透明区：搜索框连同它的留白，背后不留缝，列表不会从这儿透出来。
+            Column() {
+              Search({ value: this.vm.query, placeholder: '搜索文件名，空格分隔关键词' })
+                .width('100%')
+                .height(40)
+                .borderRadius(AppRadius.search)
+                .backgroundColor(AppColor.fill)
+                .placeholderColor(AppColor.textTertiary)
+                .placeholderFont({ size: AppText.body })
+                .textFont({ size: AppText.body })
+                .onChange((value: string) => {
+                  this.vm.onQueryChanged(value);
+                })
+            }
+            .width('100%')
+            .padding({ left: AppSpace.xl, right: AppSpace.xl, top: AppSpace.md, bottom: AppSpace.md })
+            .backgroundColor(AppColor.page)
+
+            // 筛选条：纯色不透明，与上方搜索区同色连成一块。
+            SearchFilterBar({ vm: this.vm })
           }
           .width('100%')
-          .padding({ left: AppSpace.xl, right: AppSpace.xl, top: AppSpace.md, bottom: AppSpace.md })
-          .backgroundColor(AppColor.page)
-
-          // 筛选条：纯色不透明，与上方搜索区同色连成一块。
-          SearchFilterBar({ vm: this.vm })
+          // 浮层空白处不吞手势：否则在窗口上半部分起手拖不动列表，
+          // 用户会觉得「列表只能从腰以下才能滚」。胶囊/搜索框自己的点击不受影响。
+          .hitTestBehavior(HitTestMode.Transparent)
         }
         .width('100%')
-        // 浮层空白处不吞手势：否则在窗口上半部分起手拖不动列表，
-        // 用户会觉得「列表只能从腰以下才能滚」。胶囊/搜索框自己的点击不受影响。
-        .hitTestBehavior(HitTestMode.Transparent)
+        // 撑满状态栏之外的全部高度。
+        .layoutWeight(1)
+
+        // StatusBar 自己持 vm 并在 aboutToAppear 注册状态回调，把值写进它的
+        // @Local —— 写自身状态才能稳定触发它重绘（跨组件 @Param 在本版本不刷新）。
+        StatusBar({ vm: this.vm })
       }
       .width('100%')
       .height('100%')

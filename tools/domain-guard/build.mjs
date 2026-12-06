@@ -22,6 +22,8 @@ const SEEDS = [
   'domain/TreeState.ets',
   'domain/RootExpansion.ets',
   'domain/ResultMerge.ets',
+  'domain/ExtFilter.ets',
+  'domain/ExtTable.ets',
   'common/util/FormatUtils.ets',
   'common/util/HighlightUtils.ets',
 ];

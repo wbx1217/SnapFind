@@ -12,6 +12,11 @@ export interface SearchHit {
   mtime: number;
   /** 本代是否已 stat 确认过；false 表示 size/mtime 可能来自缓存或尚未读取。 */
   verified: boolean;
+  /**
+   * 本代尝试过但失败（文件已删、权限不足）。与 `verified` 互斥。
+   * `failed=true` 时 size/mtime 是上次的旧值，UI 应显示占位符而不是真值。
+   */
+  failed: boolean;
   ranges: MatchRange[];
 }
 
@@ -27,21 +32,29 @@ export interface SearchResult {
   truncated: boolean;
   /** 索引条目总数。 */
   count: number;
-  /** 元数据已确认比例 0~100。 */
-  progress: number;
   /** 是否仍在扫描。 */
   scanning: boolean;
 }
 
 /**
- * 引擎状态快照：scanning / count / revision / progress 由 Rust 一次取齐。
+ * 引擎状态快照：scanning / calibrating / 进度 / count / revision 由 Rust 一次取齐。
  */
 export interface EngineStatus {
+  /** 命名空间阶段是否仍在跑（readdir 建名字）。false 即代表名字已全、索引可搜。 */
   scanning: boolean;
+  /**
+   * 元数据阶段是否仍在后台跑（逐条 stat 补 size/mtime）。
+   *
+   * 与 `scanning` 分开对外：命名空间 1.5~6.4 秒就结束，元数据要 18~38 秒。
+   * 合成一个标志会让「重新扫描」在这 30 多秒里被禁用、快照也落不了盘。
+   */
+  calibrating: boolean;
+  /** 本代已 stat 过的条目数（成功或失败都算）。 */
+  metaDone: number;
+  /** 本代元数据阶段的工作量上界。 */
+  metaTotal: number;
   count: number;
   revision: number;
-  /** 元数据已确认比例 0~100。 */
-  progress: number;
   roots: string[];
 }
 
@@ -59,6 +72,8 @@ export interface FileMeta {
   mtime: number;
   /** false 表示这次 stat 失败，UI 应保留原值。 */
   verified: boolean;
+  /** 本代尝试过但失败（与 verified 互斥）；UI 据此显示占位符而非旧值。 */
+  failed: boolean;
 }
 
 export function initEngine(roots: string[], excludeNames: string[], excludePaths: string[], cacheDir: string): void;
@@ -74,7 +89,8 @@ export function search(
   typeMask: number,
   limit: number,
   sortField: number,
-  sortAsc: boolean
+  sortAsc: boolean,
+  exts?: string[]
 ): SearchResult;
 /** 视口水合：同步为指定 path 补齐 size/mtime，单次上限 64 条。 */
 export function hydratePaths(paths: string[]): FileMeta[];
@@ -90,7 +106,8 @@ declare const engine: {
     typeMask: number,
     limit: number,
     sortField: number,
-    sortAsc: boolean
+    sortAsc: boolean,
+    exts?: string[]
   ): SearchResult;
   hydratePaths(paths: string[]): FileMeta[];
   getStatus(): EngineStatus;

@@ -27,9 +27,14 @@ export class SortOrder {
     this.asc = asc;
   }
 
-  /** 默认：名称升序。 */
+  /**
+   * 默认排序：按修改时间降序（最近改过的在前）。
+   *
+   * 为什么不是名称升序：用户打开搜索框的第一批结果应该是「我最近动过的文件」，
+   * 这比字典序更符合直觉。名称升序仍可选，只是不作为默认。
+   */
   static defaultOrder(): SortOrder {
-    return new SortOrder(SORT_NAME, true);
+    return new SortOrder(SORT_MTIME, false);
   }
 
   static of(field: number, asc: boolean): SortOrder {

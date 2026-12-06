@@ -2,11 +2,13 @@ import { common } from '@kit.AbilityKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { EngineStatus, FileMeta, SearchHit } from 'libfilesearch.so';
-import { LOG_DOMAIN, LOG_TAG, HYDRATE_BUFFER, HYDRATE_MAX, MAX_RESULTS, PROGRESS_POLL_MS, RESCAN_MIN_INTERVAL_MS, SEARCH_DEBOUNCE_MS, UPDATED_HOLD_MS } from '../common/constants/AppConfig';
-import { KIND_ALL, SORT_NAME, SortOrder } from '../common/constants/SearchKinds';
-import { ScanPhase } from '../common/model/ScanPhase';
+import { DEFAULT_DISPLAY_COUNT, DISPLAY_COUNT_OPTIONS, LOG_DOMAIN, LOG_TAG, HYDRATE_BUFFER, HYDRATE_MAX, MAX_RESULTS, PROGRESS_POLL_MS, RESCAN_MIN_INTERVAL_MS, SEARCH_DEBOUNCE_MS } from '../common/constants/AppConfig';
+import { KIND_ALL, SORT_MTIME, SORT_NAME, SortOrder } from '../common/constants/SearchKinds';
+import { PreferenceStore } from '../data/repository/PreferenceStore';
 import { SearchRepository } from '../data/repository/SearchRepository';
 import { ResultItem } from '../data/model/ResultItem';
+import { normalizeExtInput } from '../domain/ExtFilter';
+import { extsMatchMask } from '../domain/ExtTable';
 import { MERGE_DROP, MERGE_NEW, planMerge } from '../domain/ResultMerge';
 import { ScanConfig } from '../domain/ScanConfig';
 import { ScanRootManager } from '../domain/ScanRootManager';
@@ -22,7 +24,19 @@ import { formatDuration } from '../common/util/FormatUtils';
 export class SearchViewModel {
   @Trace query: string = '';
   @Trace activeMask: number = KIND_ALL;
+  /**
+   * 命名空间阶段是否在跑（readdir 建名字）。它结束即代表「索引可搜」。
+   *
+   * 与 `calibrating` 分开是冷启动体感的关键：命名空间 1.5~6.4 秒就建完，
+   * 元数据要 18~38 秒。合成一个标志会让「重新扫描」在这 30 多秒里被禁用。
+   */
   @Trace scanning: boolean = false;
+  /** 元数据阶段是否仍在后台跑（逐条 stat 补 size/mtime）。 */
+  @Trace calibrating: boolean = false;
+  /** 本轮已 stat 过的条目数。 */
+  @Trace metaDone: number = 0;
+  /** 本轮元数据阶段的工作量上界。 */
+  @Trace metaTotal: number = 0;
   @Trace indexedCount: number = 0;
   @Trace resultCount: number = 0;
   /** 本次搜索耗时（毫秒）。用户要能看到「搜索有多快」，而不是只能凭感觉。 */
@@ -52,23 +66,22 @@ export class SearchViewModel {
   /** 当前排序。切换会立刻重查并回顶（用户主动改条件，停在原位没有意义）。 */
   @Trace sortOrder: SortOrder = SortOrder.defaultOrder();
 
-  /**
-   * 元数据校准进度 0~100。
-   *
-   * 100 表示索引里每条 size/mtime 都是本轮 stat 出来的真值；
-   * 小于 100 时列表显示的可能是上次启动留下的旧值 —— 界面必须让用户知道，
-   * 但**不阻塞任何操作**（搜索、筛选、排序、打开都照常可用）。
-   */
-  @Trace progress: number = 100;
-
-  /**
-   * 进度条文案状态。与 progress 分开，是因为「已完成」需要停留一小会儿
-   * 让用户看到「已是最新」，而不是数字跳到 100 就瞬间消失。
-   */
-  @Trace scanPhase: ScanPhase = ScanPhase.Idle;
-
-  /** 命中总数（不受 MAX_RESULTS 截断）。用于「300 项（共 1247 项）」提示。 */
+  /** 命中总数（不受显示数量截断）。状态栏显示「匹配 1247 个」用它。 */
   @Trace totalMatched: number = 0;
+
+  /**
+   * 列表里实际呈现多少条（用户在下拉框里选的 20/50/100/200）。
+   *
+   * 这是**渲染规模**，不是查询上限：Rust 始终按 MAX_RESULTS(=200) 返回，
+   * 这里只决定把前多少条放进 `hits`。所以切换数量不需要重新查询，瞬间生效。
+   */
+  @Trace displayCount: number = DEFAULT_DISPLAY_COUNT;
+
+  /** 上次扫描完成的时刻（毫秒时间戳）。状态栏「扫描时间」用它，0 = 还没扫过。 */
+  @Trace lastScanAtMs: number = 0;
+
+  /** 当前后缀过滤（已归一化，不含点、全小写）。空数组 = 不过滤。 */
+  @Trace extFilter: string[] = [];
 
   private rootManager: ScanRootManager | null = null;
   private destroyed: boolean = false;
@@ -87,15 +100,23 @@ export class SearchViewModel {
   private scanCostRecorded: boolean = false;
   /** 上次「重新扫描」的点击时刻，用于节流（0 = 从未点过）。 */
   private lastRescanAt: number = 0;
-  /** 上一轮的进度，用于判定是否跨过 25/50/75 节点再重查，避免每 500ms 重排一次。 */
-  private lastProgressBucket: number = -1;
-  /** 「已是最新」状态要显示多久再收起 pill。 */
-  private doneTimer: number = -2;
+  /** 偏好持久化（显示数量、排序方式）。初始化前为 null。 */
+  private prefs: PreferenceStore | null = null;
 
   async initialize(context: common.UIAbilityContext): Promise<void> {
     // 快照固定放沙箱 cacheDir：它是「可重建数据」，系统空间紧张时允许清理，
     // 清掉也只是下次启动慢一点，语义正好对得上。
     this.cacheDir = context.cacheDir;
+
+    // 先恢复用户偏好，再启动引擎：否则第一次查询会用错排序/数量，
+    // 用户会看到列表闪一下再变。
+    this.prefs = new PreferenceStore(context);
+    const ok: boolean = await this.prefs.initialize();
+    if (ok && !this.destroyed) {
+      this.displayCount = await this.prefs.readDisplayCount(DEFAULT_DISPLAY_COUNT);
+      this.sortOrder = await this.prefs.readSortOrder(SortOrder.defaultOrder());
+    }
+
     this.rootManager = new ScanRootManager(context);
     await this.rootManager.initialize();
     if (this.destroyed || this.rootManager === null) {
@@ -108,6 +129,14 @@ export class SearchViewModel {
       return;
     }
     this.applyScanConfig(false);
+  }
+
+  /** 把当前偏好写回磁盘。失败静默：下次启动回到默认值，不影响本会话。 */
+  private persistPrefs(): void {
+    if (this.prefs === null) {
+      return;
+    }
+    this.prefs.save(this.displayCount, this.sortOrder);
   }
 
   /** 从目录页返回时重新读勾选结果，只有扫描参数真正变化才会重扫。 */
@@ -136,10 +165,6 @@ export class SearchViewModel {
       clearTimeout(this.searchTimer);
       this.searchTimer = -1;
     }
-    if (this.doneTimer >= -1) {
-      clearTimeout(this.doneTimer);
-      this.doneTimer = -2;
-    }
   }
 
   onQueryChanged(value: string): void {
@@ -147,13 +172,68 @@ export class SearchViewModel {
     this.scheduleSearch();
   }
 
+  /**
+   * 切换类型胶囊。
+   *
+   * 若当前有后缀过滤且它与新类型不兼容（如选了「图片」但后缀是 `pdf`），
+   * 自动把后缀清掉——否则必然得到空结果，用户还得自己排查。
+   * 判断放在这里而不是后缀输入那边，是因为「改胶囊」是更常见的动作。
+   */
   onFilterChanged(mask: number): void {
     this.activeMask = mask;
+    // 与 onExtFilterChanged 对称：胶囊与后缀冲突时，让后动手的那个让路 ——
+    // 这里用户刚点了胶囊，所以清后缀而不是改胶囊。
+    if (this.extFilter.length > 0 && !this.maskMatchesAnyExt(this.extFilter)) {
+      this.extFilter = [];
+    }
     this.doSearch(true);
   }
 
   /**
-   * 标题栏副标题：一处收敛「授权 / 扫描中 / 已索引 / 范围」四种状态。
+   * 设置后缀过滤。`raw` 是用户在输入框里敲的原文（可能带 `.`、`*.`、空格）。
+   *
+   * 归一化后若与当前胶囊冲突，**自动把胶囊切回「全部」**：
+   * 用户输后缀的意图很明确（我要找这类文件），胶囊是更早的、更粗的选择，
+   * 让后者让路比给空结果更符合直觉。
+   */
+  onExtFilterChanged(raw: string): void {
+    const exts: string[] = normalizeExtInput(raw);
+    this.extFilter = exts;
+    if (exts.length > 0 && !this.maskMatchesAnyExt(exts)) {
+      this.activeMask = KIND_ALL;
+    }
+    this.doSearch(true);
+  }
+
+  /**
+   * 当前胶囊是否与后缀列表相容。
+   *
+   * 语义收敛到 `domain/ExtTable.extsMatchMask`：任一后缀命中胶囊即相容，
+   * 空后缀/`KIND_ALL`/未知后缀一律视为相容。这样领域层只有一份实现、可单测，
+   * 不再有两套语义不一致的冲突判断。
+   */
+  private maskMatchesAnyExt(exts: string[]): boolean {
+    return extsMatchMask(exts, this.activeMask);
+  }
+
+  /**
+   * 改变列表呈现条数（20/50/100/200）。
+   *
+   * 只影响渲染规模，不影响查询：Rust 始终按 MAX_RESULTS 返回，
+   * 这里只是把前 N 条放进 `hits`，所以不需要重新查询、瞬间生效。
+   * 但要回顶——用户缩了列表长度，原滚动位置可能已经越界。
+   */
+  onDisplayCountChanged(count: number): void {
+    if (count === this.displayCount) {
+      return;
+    }
+    this.displayCount = count;
+    this.doSearch(true);
+    this.persistPrefs();
+  }
+
+  /**
+   * 标题栏副标题：一处收敛「授权 / 扫描中 / 校准中 / 已索引 / 范围」五种状态。
    *
    * 放在 ViewModel 而不是页面里，是因为它由状态推导而非布局决定；
    * 页面只负责把它塞进 titleBar，不再各自拼字符串。
@@ -168,7 +248,17 @@ export class SearchViewModel {
     }
     const base: string = `已索引 ${this.indexedCount} 个文件 · ${scope}`;
     // 扫描耗时只在完成过一次扫描后才有意义，冷启动未扫时不要显示「0 ms」。
-    return this.scanCostMs > 0 ? `${base} · 扫描 ${formatDuration(this.scanCostMs)}` : base;
+    const cost: string = this.scanCostMs > 0 ? ` · 扫描 ${formatDuration(this.scanCostMs)}` : '';
+    // 名字已全、只是大小/时间还在后台补：如实说清楚，否则用户看到 `--` 会以为坏了。
+    return this.calibrating ? `${base}${cost} · 校准大小与时间 ${this.calibrationPercent()}%` : base + cost;
+  }
+
+  /** 后台校准进度（0~100）。`metaTotal` 为 0 时返回 0，避免除零。 */
+  calibrationPercent(): number {
+    if (this.metaTotal <= 0) {
+      return 0;
+    }
+    return Math.min(100, Math.floor(this.metaDone * 100 / this.metaTotal));
   }
 
   /**
@@ -227,6 +317,11 @@ export class SearchViewModel {
    * 这里必须自己兜住连点：新扫描会递增 generation 让旧线程立刻退出，
    * 连点等于把一次完整遍历拆成两段、白烧一次 I/O。所以扫描中、或距上次
    * 点击不足一个最小间隔，直接忽略——标题栏按钮此时已置灰，忽略不会让用户觉得失灵。
+   *
+   * **校准期间可以重扫**：名字阶段只有 1.5~6.4 秒，校准要 18~38 秒，
+   * 把按钮在这 30 多秒里锁死没有道理（这正是拆分两个阶段的目的）。
+   * 换代会让旧校准线程在下一个批次边界自行退出（`ScanJob::is_stale`），
+   * 它的写入与收尾都会被索引层的代际门禁拒绝。
    */
   rescan(): void {
     const now: number = Date.now();
@@ -286,6 +381,11 @@ export class SearchViewModel {
       // 乐观置位：不等 NAPI 回调。点了「重新扫描」要立刻看到按钮置灰 + 转圈，
       // 否则会有几百毫秒的「点了没反应」。真实状态由轮询/回调纠正。
       this.scanning = true;
+      // 同步清掉上一代的校准显示：`begin_generation` 在 Rust 侧已经把它复位了，
+      // 这里不跟上的话会有一次轮询（500ms）显示「索引中 · 校准 37%」这种自相矛盾的状态。
+      this.calibrating = false;
+      this.metaDone = 0;
+      this.metaTotal = 0;
       hilog.info(LOG_DOMAIN, LOG_TAG, `scan config applied (${next.describe()})`);
     } catch (err) {
       const e = err as BusinessError;
@@ -311,7 +411,7 @@ export class SearchViewModel {
         return;
       }
       const status = SearchRepository.status();
-      this.observeProgress(status);
+      this.observeStatus(status);
     }, PROGRESS_POLL_MS) as number;
   }
 
@@ -324,17 +424,28 @@ export class SearchViewModel {
    */
   private doSearch(userInitiated: boolean = false): void {
     const startedAt: number = Date.now();
+    // 始终按 MAX_RESULTS 取：显示数量只决定渲染多少，不影响查询。
+    // 这样切换 20/50/100/200 不必重新查，数据已在本地，瞬间生效。
+    //
+    // 注意传的是 `this.extFilter.slice()` 而不是 `this.extFilter` 本身：
+    // @Trace 数组在 V2 里是观察者代理，直接跨 NAPI 边界传会被拒（ArrayExpected）。
+    // slice() 产出真正的 Array。
+    const exts: string[] = this.extFilter.length > 0 ? this.extFilter.slice() : [];
     const result = SearchRepository.search(
       this.query.trim(),
       this.activeMask,
       MAX_RESULTS,
-      this.sortOrder
+      this.sortOrder,
+      exts
     );
     // 亚毫秒的搜索会被 Date.now() 抹成 0，抬到 1 才会显示「<1 ms」。
     this.searchCostMs = Math.max(1, Date.now() - startedAt);
     this.totalMatched = result.totalMatched;
-    this.applyHits(result.hits);
-    // 用户主动改条件才回顶；扫描推进、校准完成时保持用户当前的位置。
+    // 截到用户选择的显示数量。注意 resultCount 反映的是**渲染规模**，
+    // totalMatched 才是命中总数 —— 状态栏两个都显示，用户能看出被截了。
+    const visible: SearchHit[] = result.hits.slice(0, this.displayCount);
+    this.applyHits(visible);
+    // 用户主动改条件才回顶；扫描推进时保持用户当前的位置。
     if (userInitiated) {
       this.scrollResetToken++;
     }
@@ -359,6 +470,7 @@ export class SearchViewModel {
       this.sortOrder = SortOrder.of(field, asc);
     }
     this.doSearch(true);
+    this.persistPrefs();
   }
 
   /**
@@ -396,8 +508,10 @@ export class SearchViewModel {
     let touched: number = 0;
     for (const item of this.hits) {
       const m: FileMeta | undefined = byPath.get(item.path);
-      if (m !== undefined && m.verified) {
-        item.updateMeta(m.size, m.mtime);
+      // 失败条目也要写回：否则它保留旧值（若旧值是 0 就显示「0 B」）。
+      // updateMeta 会按 failed 渲染成占位符。
+      if (m !== undefined && (m.verified || m.failed)) {
+        item.updateMeta(m);
         touched++;
       }
     }
@@ -453,57 +567,33 @@ export class SearchViewModel {
       `results new=${created} reuse=${reused} drop=${dropped} = ${next.length}`);
   }
 
-  /**
-   * 本轮扫描开始前索引里是否已有条目。
-   *
-   * 决定进度 pill 说「正在建立索引」（没有旧数据）还是
-   * 「显示的是上次的数据」（有旧数据）。不能在扫描中途看当前 count ——
-   * 首次安装时命名空间阶段很快就建出条目，那样会把 Building 误判成 Refreshing。
-   */
-  private hadEntriesBeforeScan: boolean = false;
-
-  /** 提交扫描参数后开始计时；下一次 observeProgress 看到扫描结束就结算。 */
+  /** 提交扫描参数后开始计时；下一次 observeStatus 看到扫描结束就结算。 */
   private markScanStart(): void {
     this.scanStartedAt = Date.now();
     this.scanCostRecorded = false;
-    // 基线必须现场问一次引擎，不能只看 lastIndexedCount：
-    // 有快照时 Rust 在 initEngine 里就恢复了 20 万条，而首次轮询还没跑过，
-    // lastIndexedCount 仍是初始值 -1，会把「有旧数据」误判成「首次建立」。
-    this.hadEntriesBeforeScan = SearchRepository.status().count > 0;
   }
 
   /**
    * 扫描状态的唯一观察入口（轮询驱动）。
    *
    * 三件事在这里汇合：
-   * 1. 进度条：只按 25/50/75 的档位推进，避免每 500ms 刷新一次数字闪屏；
-   * 2. 名字变化：revision 或 count 变了就重查（否则新增/删除的文件不出现）；
-   * 3. 校准完成：进度到 100 时**重新查一次并刷新数据，但不回顶**——
-   *    用户要看到「已是最新」，但滚动位置不能动。
+   * 1. 名字变化：revision 或 count 变了就重查（否则新增/删除的文件不出现）；
+   * 2. 命名空间结束：结算耗时、记下完成时刻（状态栏显示）；
+   * 3. 元数据校准结束：再重查一次，让按大小/时间排序的结果用上真值。
+   *
+   * 刷新时**不传 userInitiated** —— 引擎推进不是用户操作，列表要保持原地。
    */
-  private observeProgress(status: EngineStatus): void {
+  private observeStatus(status: EngineStatus): void {
     const scanning: boolean = status.scanning;
+    const calibrating: boolean = status.calibrating;
     const count: number = status.count;
-    const progress: number = status.progress;
     const wasScanning: boolean = this.scanning;
+    const wasCalibrating: boolean = this.calibrating;
     this.scanning = scanning;
+    this.calibrating = calibrating;
+    this.metaDone = status.metaDone;
+    this.metaTotal = status.metaTotal;
     this.indexedCount = count;
-
-    // 阶段判定看「扫描开始前有没有数据」，而不是「现在有几条」：
-    // 首次安装时命名空间阶段很快就有了条目，用当前 count 判会把
-    // 「正在建立索引」误报成「显示的是上次的数据」。
-    if (scanning) {
-      if (this.scanPhase !== ScanPhase.Building && this.scanPhase !== ScanPhase.Refreshing) {
-        this.scanPhase = this.hadEntriesBeforeScan ? ScanPhase.Refreshing : ScanPhase.Building;
-      }
-    }
-
-    const bucket: number = progress >= 75 ? 75 : progress >= 50 ? 50 : progress >= 25 ? 25 : 0;
-    const crossedBucket: boolean = bucket !== this.lastProgressBucket;
-    this.progress = progress;
-    if (crossedBucket) {
-      this.lastProgressBucket = bucket;
-    }
 
     // 名字集合变了（新增/删除/改名）→ 必须重查，否则列表显示的是旧文件列表。
     // revision 是主判据（条目数不变也能发现改名），count 兜底。
@@ -523,40 +613,33 @@ export class SearchViewModel {
       if (namesChanged) {
         this.doSearch();
       }
-      // 排序依赖元数据时，跨过档位就重查一次，让顺序逐步逼近正确。
-      if (crossedBucket && this.sortOrder.dependsOnMeta()) {
-        this.doSearch();
-      }
       return;
     }
 
-    // 扫描结束：结算耗时 + 刷新一次并把 pill 切到「已是最新」。
-    if (this.scanStartedAt > 0 && !this.scanCostRecorded && (wasScanning || count > 0)) {
+    // 命名空间结束：结算耗时，并记下完成时刻给状态栏用。
+    //
+    // 判定用 `wasScanning` 而不是「count > 0」：名字阶段结束才是「扫描用时」这个
+    // 数字的语义终点。元数据校准还要再跑 18~38 秒，但那不是用户等待的时间。
+    if (this.scanStartedAt > 0 && !this.scanCostRecorded && wasScanning) {
       this.scanCostMs = Math.max(1, Date.now() - this.scanStartedAt);
       this.scanCostRecorded = true;
       this.scanStartedAt = 0;
+      this.lastScanAtMs = Date.now();
       hilog.info(LOG_DOMAIN, LOG_TAG, `scan finished in ${this.scanCostMs}ms, files=${count}`);
     }
-    if (wasScanning || namesChanged) {
+
+    // 校准刚结束：再查一次，让按大小/时间排序的结果换成本轮真值。
+    // 不查的话，列表会一直停在「拿草稿值排出来的顺序」上，直到用户下次改条件。
+    const calibrationDone: boolean = wasCalibrating && !calibrating;
+    if (calibrationDone) {
+      hilog.info(LOG_DOMAIN, LOG_TAG,
+        `calibration finished: ${status.metaDone}/${status.metaTotal}`);
+    }
+
+    if (wasScanning || namesChanged || calibrationDone) {
       // 关键：不传 userInitiated，列表保持在用户当前滚动位置，只是数据变新。
       this.doSearch();
-      this.markUpdated();
     }
-  }
-
-  /** 扫描完成后短暂显示「已是最新」，然后收起 pill。 */
-  private markUpdated(): void {
-    this.scanPhase = ScanPhase.Updated;
-    this.progress = 100;
-    if (this.doneTimer >= -1) {
-      clearTimeout(this.doneTimer);
-    }
-    this.doneTimer = setTimeout(() => {
-      if (!this.destroyed && !this.scanning) {
-        this.scanPhase = ScanPhase.Idle;
-      }
-      this.doneTimer = -2;
-    }, UPDATED_HOLD_MS) as number;
   }
 
   private scheduleSearch(): void {

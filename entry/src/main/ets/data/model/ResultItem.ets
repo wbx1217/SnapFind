@@ -1,4 +1,4 @@
-import { MatchRange, SearchHit } from 'libfilesearch.so';
+import { FileMeta, MatchRange, SearchHit } from 'libfilesearch.so';
 import { sameRanges } from '../../common/util/HighlightUtils';
 import { formatMtime, formatSize } from '../../common/util/FormatUtils';
 
@@ -52,9 +52,9 @@ export class ResultItem {
       && this.hit.size === hit.size
       && this.hit.mtime === hit.mtime;
     if (metaSame && sameRanges(this.ranges, hit.ranges)) {
-      // 值没变但确认状态可能变了（从「旧值」变成「已校准」），也要写回：
-      // 否则行上的弱化显示（若有）不会消失。
-      if (this.hit.verified !== hit.verified) {
+      // 值没变但确认状态可能变了（旧值 → 已校准，或校准 → stat 失败），也要写回：
+      // 否则行上的弱化显示 / 占位符不会随 failed 切换。
+      if (this.hit.verified !== hit.verified || this.hit.failed !== hit.failed) {
         this.hit = hit;
         return true;
       }
@@ -66,13 +66,16 @@ export class ResultItem {
   }
 
   /**
-   * 视口水合回填：只替换 size/mtime（以及 verified 标记），不动高亮与身份。
+   * 视口水合回填：用一份完整元数据替换 size/mtime 以及 confirmed/failed 标记，
+   * 不动高亮与身份。
    *
    * 单独一个方法而不是走 `update`，是因为水合只拿到元数据、拿不到 ranges，
-   * 用 `update` 会把高亮区间冲掉。
+   * 用 `update` 会把高亮区间冲掉。传整份 FileMeta 而不是拆开的 size/mtime：
+   * stat 失败（failed=true）也必须写回，否则失败条目会被错误地当成「已确认」。
    */
-  updateMeta(size: string, mtime: number): void {
-    if (this.hit.size === size && this.hit.mtime === mtime && this.hit.verified) {
+  updateMeta(meta: FileMeta): void {
+    if (this.hit.size === meta.size && this.hit.mtime === meta.mtime
+      && this.hit.verified === meta.verified && this.hit.failed === meta.failed) {
       return;
     }
     // SearchHit 是 interface，直接改字段即可；@Trace 在 hit 上，整块替换更稳妥。
@@ -80,9 +83,10 @@ export class ResultItem {
       name: this.hit.name,
       path: this.hit.path,
       kind: this.hit.kind,
-      size: size,
-      mtime: mtime,
-      verified: true,
+      size: meta.size,
+      mtime: meta.mtime,
+      verified: meta.verified,
+      failed: meta.failed,
       ranges: this.hit.ranges
     };
     this.hit = next;
@@ -93,16 +97,22 @@ export class ResultItem {
     return this.hit.verified;
   }
 
+  /** 本轮 stat 是否失败（文件已删/无权限）。失败时 size/mtime 是旧值，不可当真。 */
+  get failed(): boolean {
+    return this.hit.failed;
+  }
+
   /**
    * 展示用的大小文本。
    *
-   * 未确认且值为 0 时给占位符 `--`，而不是「0 B」：
+   * 未确认且值为 0、或本轮 stat 失败时给占位符 `--`，而不是「0 B」：
    * 扫描期新发现的条目 `MetaCell` 初值是 0/0，直接格式化会显示成「0 B」，
    * 和真的空文件无法区分 —— 那是可见的错误数据。
-   * 一旦本轮 stat 回来（视口水合或后台扫描），verified 变 true，这里立刻显示真值。
+   * 一旦本轮 stat 回来（视口水合或后台扫描），verified 变 true，这里立刻显示真值；
+   * failed 时则保留 `--`，绝不把「读不到」渲染成「0 B」。
    */
   shownSize(): string {
-    if (!this.hit.verified && this.hit.size === '0') {
+    if (this.hit.failed || (!this.hit.verified && this.hit.size === '0')) {
       return '--';
     }
     return formatSize(this.hit.size);
@@ -111,10 +121,10 @@ export class ResultItem {
   /**
    * 展示用的修改时间文本。
    *
-   * 同 shownSize：未确认的 0 不画成 1970-01-01，给占位符。
+   * 同 shownSize：失败、或未确认的 0 都不画成 1970-01-01，给占位符。
    */
   shownMtime(): string {
-    if (!this.hit.verified && this.hit.mtime <= 0) {
+    if (this.hit.failed || (!this.hit.verified && this.hit.mtime <= 0)) {
       return '--';
     }
     return formatMtime(this.hit.mtime);
