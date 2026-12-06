@@ -192,7 +192,7 @@ struct Index {
               .borderRadius(12)
               .backgroundColor(AppColor.fill)
               .onClick(() => {
-                this.openDirectory();
+                this.promptAuthGuide();
               })
             } else {
               Row({ space: 6 }) {

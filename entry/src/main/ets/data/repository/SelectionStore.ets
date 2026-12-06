@@ -39,13 +39,22 @@ export function emptySnapshot(): SelectionSnapshot {
   };
 }
 
-function splitLines(raw: string): string[] {
+function splitLines(raw: string, normalizePaths: boolean = false): string[] {
   const result: string[] = [];
   if (raw.length === 0) {
     return result;
   }
   for (const line of raw.split('\n')) {
-    if (line.length > 0) {
+    if (line.length === 0) {
+      continue;
+    }
+    if (normalizePaths) {
+      const collapsed: string = line.replace(/\/+/g, '/');
+      const cleaned: string = collapsed.length > 1 ? collapsed.replace(/\/+$/, '') : collapsed;
+      if (cleaned.length > 0 && !result.includes(cleaned)) {
+        result.push(cleaned);
+      }
+    } else {
       result.push(line);
     }
   }
@@ -69,8 +78,8 @@ export class SelectionStore {
         // 版本不一致时按空快照处理，由上层回落到默认目录与默认名单。
         return snapshot;
       }
-      snapshot.includes = splitLines(store.getSync(KEY_INCLUDES, '') as string);
-      snapshot.excludes = splitLines(store.getSync(KEY_EXCLUDES, '') as string);
+      snapshot.includes = splitLines(store.getSync(KEY_INCLUDES, '') as string, true);
+      snapshot.excludes = splitLines(store.getSync(KEY_EXCLUDES, '') as string, true);
       snapshot.customExcludeNames = splitLines(store.getSync(KEY_EXCLUDE_NAMES, '') as string);
       // 新增键缺省为空 → 全部默认项按自身 defaultEnabled 生效，老数据可直接沿用。
       snapshot.disabledDefaults = splitLines(store.getSync(KEY_DISABLED_DEFAULTS, '') as string);
@@ -90,9 +99,14 @@ export class SelectionStore {
    * 判成从未选过而重置为默认三目录。缺键时按旧判据推断——有选择就说明提交过。
    */
   private static readSaved(store: preferences.Preferences, snapshot: SelectionSnapshot): boolean {
-    const raw: string = store.getSync(KEY_SAVED, '') as string;
-    if (raw.length > 0) {
-      return raw === '1';
+    try {
+      const raw: string = store.getSync(KEY_SAVED, '') as string;
+      if (raw.length > 0) {
+        return raw === '1';
+      }
+    } catch (err) {
+      const e = err as BusinessError;
+      hilog.warn(LOG_DOMAIN, LOG_TAG, `selection readSaved failed: ${e.code}`);
     }
     return snapshot.includes.length > 0 || snapshot.excludes.length > 0;
   }

@@ -37,29 +37,35 @@ export class RootAuthService {
    * 用户取消返回 null。
    */
   async pickRoot(): Promise<AuthorizedRoot | null> {
-    const documentPicker = new picker.DocumentViewPicker(this.context);
-    const options = new picker.DocumentSelectOptions();
-    options.selectMode = picker.DocumentSelectMode.FOLDER;
-    options.defaultFilePathUri = PERSONAL_ROOT_URI;
-    options.authMode = true;
-    hilog.info(LOG_DOMAIN, LOG_TAG, `pickRoot authMode=true uri=${PERSONAL_ROOT_URI}`);
-    const uris: string[] = await documentPicker.select(options);
-    hilog.info(LOG_DOMAIN, LOG_TAG, `pickRoot returned count=${uris.length}`);
+    try {
+      const documentPicker = new picker.DocumentViewPicker(this.context);
+      const options = new picker.DocumentSelectOptions();
+      options.selectMode = picker.DocumentSelectMode.FOLDER;
+      options.defaultFilePathUri = PERSONAL_ROOT_URI;
+      options.authMode = true;
+      hilog.info(LOG_DOMAIN, LOG_TAG, `pickRoot authMode=true uri=${PERSONAL_ROOT_URI}`);
+      const uris: string[] = await documentPicker.select(options);
+      hilog.info(LOG_DOMAIN, LOG_TAG, `pickRoot returned count=${uris.length}`);
 
-    if (uris.length === 0) {
+      if (uris.length === 0) {
+        return null;
+      }
+      const uri: string = uris[0];
+      await fileShare.persistPermission([RootAuthService.policyOf(uri)]);
+      const rawPath: string = new fileUri.FileUri(uri).path;
+      const path: string = rawPath.length > 1 ? rawPath.replace(/\/+$/, '') : rawPath;
+      const root: AuthorizedRoot = {
+        uri: uri,
+        path: path,
+        label: RootAuthService.labelOf(path),
+      };
+      hilog.info(LOG_DOMAIN, LOG_TAG, `root authorized: ${path}`);
+      return root;
+    } catch (err) {
+      const e = err as BusinessError;
+      hilog.error(LOG_DOMAIN, LOG_TAG, `pickRoot failed: code=${e.code} msg=${e.message}`);
       return null;
     }
-    const uri: string = uris[0];
-    await fileShare.persistPermission([RootAuthService.policyOf(uri)]);
-    const rawPath: string = new fileUri.FileUri(uri).path;
-    const path: string = rawPath.length > 1 ? rawPath.replace(/\/+$/, '') : rawPath;
-    const root: AuthorizedRoot = {
-      uri: uri,
-      path: path,
-      label: RootAuthService.labelOf(path),
-    };
-    hilog.info(LOG_DOMAIN, LOG_TAG, `root authorized: ${path}`);
-    return root;
   }
 
   /** 冷启动激活已持久化的授权；失败返回 false，上层可按需重新发起授权。 */

@@ -15,12 +15,21 @@ export struct AuthGuideModal {
 
   @Local iconBounce: number = 0;
   @Local btnBounce: number = 0;
+  private bounceTimer: number = -1;
 
   aboutToAppear(): void {
     // 弹窗出现时触发一次柔和的符号弹跳动效，吸引焦点
-    setTimeout((): void => {
+    this.bounceTimer = setTimeout((): void => {
+      this.bounceTimer = -1;
       this.iconBounce++;
-    }, 160);
+    }, 160) as number;
+  }
+
+  aboutToDisappear(): void {
+    if (this.bounceTimer >= 0) {
+      clearTimeout(this.bounceTimer);
+      this.bounceTimer = -1;
+    }
   }
 
   build() {

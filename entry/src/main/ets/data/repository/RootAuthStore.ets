@@ -22,11 +22,12 @@ export class RootAuthStore {
     try {
       const store: preferences.Preferences = await preferences.getPreferences(this.context, STORE_NAME);
       const uri: string = store.getSync(KEY_URI, '') as string;
-      const path: string = store.getSync(KEY_PATH, '') as string;
+      const rawPath: string = store.getSync(KEY_PATH, '') as string;
       const label: string = store.getSync(KEY_LABEL, '') as string;
-      if (uri.length === 0 || path.length === 0) {
+      if (uri.length === 0 || rawPath.length === 0) {
         return null;
       }
+      const path: string = rawPath.length > 1 ? rawPath.replace(/\/+$/, '') : rawPath;
       const root: AuthorizedRoot = { uri: uri, path: path, label: label };
       return root;
     } catch (err) {

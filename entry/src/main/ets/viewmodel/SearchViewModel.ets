@@ -2,8 +2,8 @@ import { common } from '@kit.AbilityKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { EngineStatus, FileMeta, SearchHit } from 'libfilesearch.so';
-import { DEFAULT_DISPLAY_COUNT, DISPLAY_COUNT_OPTIONS, LOG_DOMAIN, LOG_TAG, HYDRATE_BUFFER, HYDRATE_MAX, MAX_RESULTS, PROGRESS_POLL_MS, RESCAN_MIN_INTERVAL_MS, SEARCH_DEBOUNCE_MS } from '../common/constants/AppConfig';
-import { KIND_ALL, SORT_MTIME, SORT_NAME, SortOrder } from '../common/constants/SearchKinds';
+import { DEFAULT_DISPLAY_COUNT, LOG_DOMAIN, LOG_TAG, HYDRATE_BUFFER, HYDRATE_MAX, MAX_RESULTS, PROGRESS_POLL_MS, RESCAN_MIN_INTERVAL_MS, SEARCH_DEBOUNCE_MS } from '../common/constants/AppConfig';
+import { KIND_ALL, SORT_NAME, SortOrder } from '../common/constants/SearchKinds';
 import { PreferenceStore } from '../data/repository/PreferenceStore';
 import { SearchRepository } from '../data/repository/SearchRepository';
 import { ResultItem } from '../data/model/ResultItem';
@@ -12,7 +12,6 @@ import { extsMatchMask } from '../domain/ExtTable';
 import { MERGE_DROP, MERGE_NEW, planMerge } from '../domain/ResultMerge';
 import { ScanConfig } from '../domain/ScanConfig';
 import { ScanRootManager } from '../domain/ScanRootManager';
-import { formatDuration } from '../common/util/FormatUtils';
 
 /**
  * 页面状态与交互逻辑。UI 组件只依赖这里的响应式字段。
@@ -212,22 +211,6 @@ export class SearchViewModel {
     this.doSearch(true);
   }
 
-  /**
-   * 设置后缀过滤。`raw` 是用户在输入框里敲的原文（可能带 `.`、`*.`、空格）。
-   *
-   * 归一化后若与当前胶囊冲突，**自动把胶囊切回「全部」**：
-   * 用户输后缀的意图很明确（我要找这类文件），胶囊是更早的、更粗的选择，
-   * 让后者让路比给空结果更符合直觉。
-   */
-  onExtFilterChanged(raw: string): void {
-    const exts: string[] = normalizeExtInput(raw);
-    this.extFilter = exts;
-    if (exts.length > 0 && !this.maskMatchesAnyExt(exts)) {
-      this.activeMask = KIND_ALL;
-    }
-    this.doSearch(true);
-  }
-
   /** 切换单个后缀胶囊的选中状态（支持多选 OR）。 */
   toggleExt(ext: string): void {
     const cur: string[] = this.extFilter.slice();
@@ -326,56 +309,6 @@ export class SearchViewModel {
     this.displayCount = count;
     this.doSearch(true);
     this.persistPrefs();
-  }
-
-  /**
-   * 标题栏副标题：一处收敛「授权 / 扫描中 / 校准中 / 已索引 / 范围」五种状态。
-   *
-   * 放在 ViewModel 而不是页面里，是因为它由状态推导而非布局决定；
-   * 页面只负责把它塞进 titleBar，不再各自拼字符串。
-   */
-  statusLabel(): string {
-    if (!this.authorized) {
-      return '未选择索引目录';
-    }
-    const scope: string = `${this.selectedCount} 个目录`;
-    if (this.scanning) {
-      return `索引中 · 已处理 ${this.indexedCount} 个文件`;
-    }
-    const base: string = `已索引 ${this.indexedCount} 个文件 · ${scope}`;
-    // 扫描耗时只在完成过一次扫描后才有意义，冷启动未扫时不要显示「0 ms」。
-    const cost: string = this.scanCostMs > 0 ? ` · 扫描 ${formatDuration(this.scanCostMs)}` : '';
-    // 名字已全、只是大小/时间还在后台补：如实说清楚，否则用户看到 `--` 会以为坏了。
-    return this.calibrating ? `${base}${cost} · 校准大小与时间 ${this.calibrationPercent()}%` : base + cost;
-  }
-
-  /** 后台校准进度（0~100）。`metaTotal` 为 0 时返回 0，避免除零。 */
-  calibrationPercent(): number {
-    if (this.metaTotal <= 0) {
-      return 0;
-    }
-    return Math.min(100, Math.floor(this.metaDone * 100 / this.metaTotal));
-  }
-
-  /**
-   * 筛选条右端的元信息：结果数 + 本次搜索耗时。
-   *
-   * 截断时把命中总数一起显示：「300 项（共 1247 项）」。
-   * 只显示 300 会让用户以为真的只有 300 个，而搜索工具的正解是
-   * 「加关键词缩小范围」——不告诉他总数，他就不知道还要不要继续加词。
-   *
-   * 空查询那一次是对默认列表的排序，不代表「搜索」本身，耗时省略，
-   * 否则用户会以为空查询也要花 5 ms。
-   */
-  resultMetaLabel(): string {
-    const truncated: boolean = this.totalMatched > this.resultCount;
-    const countLabel: string = truncated
-      ? `${this.resultCount} 项（共 ${this.totalMatched} 项）`
-      : `${this.resultCount} 项`;
-    if (this.query.trim().length === 0) {
-      return countLabel;
-    }
-    return `${countLabel} · ${formatDuration(this.searchCostMs)}`;
   }
 
   /** 拉起 Picker 授权目录；成功后按默认范围扫描。返回是否已获得授权。 */
@@ -520,6 +453,9 @@ export class SearchViewModel {
    * 引擎推进（扫描增量、校准完成）→ 保持在原位。
    */
   private doSearch(userInitiated: boolean = false): void {
+    if (!this.engineStarted) {
+      return;
+    }
     const startedAt: number = Date.now();
     // 始终按 MAX_RESULTS 取：显示数量只决定渲染多少，不影响查询。
     // 这样切换 20/50/100/200 不必重新查，数据已在本地，瞬间生效。
@@ -673,7 +609,7 @@ export class SearchViewModel {
       }
     }
     // 复用率是这条通路的验收指标：扫描期轮询应当全部 reuse、created=0。
-    hilog.info(LOG_DOMAIN, LOG_TAG,
+    hilog.debug(LOG_DOMAIN, LOG_TAG,
       `results new=${created} reuse=${reused} drop=${dropped} = ${next.length}`);
   }
 
