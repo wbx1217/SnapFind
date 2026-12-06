@@ -5,11 +5,12 @@ export class ScanRootRepository {
   /** 由授权根派生默认勾选路径。 */
   defaultIncludes(rootPath: string): string[] {
     const paths: string[] = [];
-    if (rootPath.length === 0) {
+    const base: string = rootPath.replace(/\/+$/, '');
+    if (base.length === 0) {
       return paths;
     }
     for (const child of ScanRootRepository.DEFAULT_CHILDREN) {
-      paths.push(`${rootPath}/${child}`);
+      paths.push(`${base}/${child}`);
     }
     return paths;
   }

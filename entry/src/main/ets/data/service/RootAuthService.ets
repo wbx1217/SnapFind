@@ -51,7 +51,8 @@ export class RootAuthService {
     }
     const uri: string = uris[0];
     await fileShare.persistPermission([RootAuthService.policyOf(uri)]);
-    const path: string = new fileUri.FileUri(uri).path;
+    const rawPath: string = new fileUri.FileUri(uri).path;
+    const path: string = rawPath.length > 1 ? rawPath.replace(/\/+$/, '') : rawPath;
     const root: AuthorizedRoot = {
       uri: uri,
       path: path,

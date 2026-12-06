@@ -90,7 +90,8 @@ export struct PreviewPane {
 
   private async handleLocate(item: ResultItem): Promise<void> {
     this.locateBounce++;
-    const ok: boolean = await FileActionService.locateParent(this.hostContext(), item.path);
+    const isFolder: boolean = (item.hit.kind & KIND_FOLDER) !== 0;
+    const ok: boolean = await FileActionService.locateParent(this.hostContext(), item.path, isFolder);
     if (!ok) {
       this.showToast('打开所在目录失败');
     }
