@@ -436,6 +436,9 @@ struct Index {
               onRescan: () => {
                 this.vm.rescan();
               },
+              onDoneReveal: () => {
+                this.vm.playScanDoneSound();
+              },
             })
 
             // 预览栏开关

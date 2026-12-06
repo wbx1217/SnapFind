@@ -1,10 +1,15 @@
 import { AppColor, AppText } from '../common/theme/AppTheme';
 
+/** 最短完整视觉刷新周期（ms）：即便真实扫描仅耗时 1ms，也保证完整顺滑地转满一圈，避免闪烁。 */
+const SPIN_CYCLE_MS: number = 720;
+/** 扫描完成态停留时长（ms）：左侧「扫描完成」与右侧绿色打勾同步展示并同步退场。 */
+const DONE_FLASH_MS: number = 1000;
+
 /**
- * 顶栏索引状态微胶囊 + 右侧纯图标刷新按钮：
- * - 左：小绿点（扫描/校验期呼吸闪烁，就绪期常亮）+ 单行状态文案（扫描中 → 校验中 → 共 N 项）平滑切换；
- * - 右：独立刷新图标按钮（无文字），点击触发重新扫描并持续顺时针旋转，扫描与校验完成后自动停止；
- * - 扫描或校验期间刷新按钮禁用点击，悬停仅做浅浅过渡并配 `pointLight` 点光源追光。
+ * 顶栏一体化索引状态胶囊 + 内嵌动态刷新按钮：
+ * - 忙碌态（至少转满一圈 720ms）：左「扫描中 / 校验中」+ 右刷新图标顺时针旋转；
+ * - 完成态（严格同步停留 800ms）：左「扫描完成」+ 右平滑切换为绿色对号打勾；
+ * - 就绪态：左「共 N 项」+ 右刷新图标可点击重扫。
  */
 @ComponentV2
 export struct IndexStatusPill {
@@ -13,12 +18,20 @@ export struct IndexStatusPill {
   @Param calibrating: boolean = false;
   @Param indexedCount: number = 0;
   @Param onRescan: () => void = (): void => {};
+  /** 「扫描完成 + 绿色打勾」出现瞬间触发，用于与完成提示音严格音画同步。 */
+  @Param onDoneReveal: () => void = (): void => {};
 
   @Local btnHovered: boolean = false;
-  @Local pulseOn: boolean = true;
   @Local spinAngle: number = 0;
-  private pulseTimer: number = -1;
+  /** 展示层最短忙碌保底态，确保极快扫描也能呈现完整一圈旋转。 */
+  @Local visualHold: boolean = false;
+  /** 扫描完成瞬态（800ms）：左侧「扫描完成」与右侧打勾严格同步出现和消失。 */
+  @Local doneFlash: boolean = false;
+
+  private busyStartedAt: number = 0;
   private spinTimer: number = -1;
+  private holdTimer: number = -1;
+  private doneTimer: number = -1;
 
   aboutToAppear(): void {
     this.syncBusyAnimations();
@@ -33,108 +46,168 @@ export struct IndexStatusPill {
     this.syncBusyAnimations();
   }
 
-  private isBusy(): boolean {
+  private isRealBusy(): boolean {
     return this.scanning || this.calibrating;
   }
 
+  private isVisualBusy(): boolean {
+    return this.isRealBusy() || this.visualHold;
+  }
+
   private canClick(): boolean {
-    return this.authorized && !this.isBusy();
+    return this.authorized && !this.isVisualBusy() && !this.doneFlash;
+  }
+
+  /** 启动至少一圈的视觉刷新态（用户点击刷新时立即调用）。 */
+  private beginVisualCycle(): void {
+    this.clearDoneTimer();
+    this.doneFlash = false;
+    if (this.holdTimer >= 0) {
+      clearTimeout(this.holdTimer);
+      this.holdTimer = -1;
+    }
+    if (!this.visualHold) {
+      this.busyStartedAt = Date.now();
+      this.visualHold = true;
+    }
+    this.ensureSpinRunning();
+    this.scheduleHoldRelease();
+  }
+
+  private scheduleHoldRelease(): void {
+    if (this.holdTimer >= 0) {
+      clearTimeout(this.holdTimer);
+      this.holdTimer = -1;
+    }
+    const elapsed: number = Date.now() - this.busyStartedAt;
+    const remaining: number = Math.max(0, SPIN_CYCLE_MS - elapsed);
+    this.holdTimer = setTimeout((): void => {
+      this.holdTimer = -1;
+      if (!this.isRealBusy()) {
+        this.finishCycleToDone();
+      }
+    }, remaining) as number;
+  }
+
+  /** 忙碌周期完整结束后，同步切入 800ms 的「扫描完成 + 绿色打勾」反馈态并触发完成提示音。 */
+  private finishCycleToDone(): void {
+    this.stopSpinLoop();
+    this.visualHold = false;
+    this.spinAngle = 0;
+    this.doneFlash = true;
+    this.onDoneReveal();
+    this.clearDoneTimer();
+    this.doneTimer = setTimeout((): void => {
+      this.doneTimer = -1;
+      this.doneFlash = false;
+    }, DONE_FLASH_MS) as number;
   }
 
   private syncBusyAnimations(): void {
-    if (this.isBusy()) {
-      if (this.pulseTimer < 0) {
-        this.pulseOn = true;
-        this.pulseTimer = setInterval((): void => {
-          this.getUIContext().animateTo({ duration: 540, curve: Curve.EaseInOut }, () => {
-            this.pulseOn = !this.pulseOn;
-          });
-        }, 580) as number;
+    if (this.isRealBusy()) {
+      this.clearDoneTimer();
+      this.doneFlash = false;
+      if (this.holdTimer >= 0) {
+        clearTimeout(this.holdTimer);
+        this.holdTimer = -1;
       }
-      if (this.spinTimer < 0) {
-        this.stepSpin();
-        this.spinTimer = setInterval((): void => {
-          this.stepSpin();
-        }, 900) as number;
+      if (!this.visualHold) {
+        this.busyStartedAt = Date.now();
+        this.visualHold = true;
       }
+      this.ensureSpinRunning();
+    } else if (this.visualHold) {
+      // 真实扫描已结束：等待凑足当前完整一圈后再同步切入「扫描完成 + 打勾」。
+      this.scheduleHoldRelease();
     } else {
-      this.stopAllTimers();
-      this.pulseOn = true;
+      this.stopSpinLoop();
     }
   }
 
-  private stepSpin(): void {
-    this.getUIContext().animateTo({ duration: 900, curve: Curve.Linear }, () => {
+  private ensureSpinRunning(): void {
+    if (this.spinTimer < 0) {
+      this.stepSpin(Curve.EaseInOut);
+      this.spinTimer = setInterval((): void => {
+        if (this.isRealBusy()) {
+          this.stepSpin(Curve.Linear);
+        }
+      }, SPIN_CYCLE_MS) as number;
+    }
+  }
+
+  private stepSpin(curve: Curve): void {
+    this.getUIContext().animateTo({ duration: SPIN_CYCLE_MS, curve: curve }, () => {
       this.spinAngle += 360;
     });
   }
 
-  private stopAllTimers(): void {
-    if (this.pulseTimer >= 0) {
-      clearInterval(this.pulseTimer);
-      this.pulseTimer = -1;
-    }
+  private stopSpinLoop(): void {
     if (this.spinTimer >= 0) {
       clearInterval(this.spinTimer);
       this.spinTimer = -1;
     }
   }
 
-  build() {
-    // 一体化单胶囊容器：左侧小绿点 + 状态文案，右侧内嵌旋转刷新图标按钮
-    Row({ space: 6 }) {
-      Row({ space: 6 }) {
-        Stack() {
-          if (this.isBusy()) {
-            Circle()
-              .width(12)
-              .height(12)
-              .fill('rgba(34, 197, 94, 0.24)')
-              .scale({ x: this.pulseOn ? 1.2 : 0.72, y: this.pulseOn ? 1.2 : 0.72 })
-              .opacity(this.pulseOn ? 0.9 : 0.16)
-          }
-          Circle()
-            .width(6.5)
-            .height(6.5)
-            .fill('#22C55E')
-            .opacity(this.isBusy() ? (this.pulseOn ? 1.0 : 0.4) : 1.0)
-        }
-        .width(12)
-        .height(12)
+  private clearDoneTimer(): void {
+    if (this.doneTimer >= 0) {
+      clearTimeout(this.doneTimer);
+      this.doneTimer = -1;
+    }
+  }
 
-        if (this.scanning) {
-          Text('扫描中')
-            .fontSize(AppText.caption)
-            .fontWeight(FontWeight.Medium)
-            .fontColor(AppColor.textEmphasize)
-            .transition(
-              TransitionEffect.OPACITY
-                .combine(TransitionEffect.translate({ y: 4 }))
-                .animation({ duration: 180, curve: Curve.Smooth })
-            )
-        } else if (this.calibrating) {
-          Text('校验中')
-            .fontSize(AppText.caption)
-            .fontWeight(FontWeight.Medium)
-            .fontColor(AppColor.textEmphasize)
-            .transition(
-              TransitionEffect.OPACITY
-                .combine(TransitionEffect.translate({ y: 4 }))
-                .animation({ duration: 180, curve: Curve.Smooth })
-            )
-        } else {
-          Text(`共 ${this.indexedCount} 项`)
-            .fontSize(AppText.caption)
-            .fontWeight(FontWeight.Medium)
-            .fontColor(AppColor.textSecondary)
-            .transition(
-              TransitionEffect.OPACITY
-                .combine(TransitionEffect.translate({ y: 4 }))
-                .animation({ duration: 200, curve: Curve.Smooth })
-            )
-        }
+  private stopAllTimers(): void {
+    this.stopSpinLoop();
+    this.clearDoneTimer();
+    if (this.holdTimer >= 0) {
+      clearTimeout(this.holdTimer);
+      this.holdTimer = -1;
+    }
+  }
+
+  build() {
+    // 一体化单胶囊容器：左侧状态文案 + 右侧内嵌旋转/打勾动态图标按钮
+    Row({ space: 6 }) {
+      if (this.calibrating) {
+        Text('校验中')
+          .fontSize(AppText.caption)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(AppColor.textEmphasize)
+          .transition(
+            TransitionEffect.OPACITY
+              .combine(TransitionEffect.translate({ y: 4 }))
+              .animation({ duration: 180, curve: Curve.Smooth })
+          )
+      } else if (this.isVisualBusy()) {
+        Text('扫描中')
+          .fontSize(AppText.caption)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(AppColor.textEmphasize)
+          .transition(
+            TransitionEffect.OPACITY
+              .combine(TransitionEffect.translate({ y: 4 }))
+              .animation({ duration: 180, curve: Curve.Smooth })
+          )
+      } else if (this.doneFlash) {
+        Text('扫描完成')
+          .fontSize(AppText.caption)
+          .fontWeight(FontWeight.Medium)
+          .fontColor('#16A34A')
+          .transition(
+            TransitionEffect.OPACITY
+              .combine(TransitionEffect.translate({ y: 4 }))
+              .animation({ duration: 180, curve: Curve.Smooth })
+          )
+      } else {
+        Text(`共 ${this.indexedCount} 项`)
+          .fontSize(AppText.caption)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(AppColor.textSecondary)
+          .transition(
+            TransitionEffect.OPACITY
+              .combine(TransitionEffect.translate({ y: 4 }))
+              .animation({ duration: 200, curve: Curve.Smooth })
+          )
       }
-      .alignItems(VerticalAlign.Center)
 
       Divider()
         .vertical(true)
@@ -142,18 +215,23 @@ export struct IndexStatusPill {
         .strokeWidth(0.5)
         .color(AppColor.cardBorder)
 
-      // 容器右侧：内嵌刷新图标按钮（扫描/校验期持续顺时针旋转，完成后停止）
+      // 容器右侧：内嵌刷新按钮（忙碌态顺时针旋转，完成态同步变为绿色打勾停留 800ms，随后恢复刷新图标）
       Stack() {
-        SymbolGlyph($r('sys.symbol.arrow_clockwise'))
+        SymbolGlyph(this.doneFlash ? $r('sys.symbol.checkmark') : $r('sys.symbol.arrow_clockwise'))
           .fontSize(14)
-          .fontColor([this.isBusy() ? AppColor.textEmphasize : AppColor.iconPrimary])
-          .rotate({ angle: this.spinAngle })
+          .fontColor([
+            this.doneFlash
+              ? '#16A34A'
+              : (this.isVisualBusy() ? AppColor.textEmphasize : AppColor.iconPrimary),
+          ])
+          .rotate({ angle: this.doneFlash ? 0 : this.spinAngle })
+          .symbolEffect(new ReplaceSymbolEffect(EffectScope.WHOLE), this.doneFlash ? 1 : 0)
       }
       .width(24)
       .height(24)
       .borderRadius(7)
       .backgroundColor((this.btnHovered && this.canClick()) ? AppColor.hover : Color.Transparent)
-      .opacity(this.canClick() ? 1.0 : 0.55)
+      .opacity(this.doneFlash ? 1.0 : (this.canClick() ? 1.0 : 0.6))
       .enabled(this.canClick())
       .animation({ duration: 150, curve: Curve.Smooth })
       .onHover((isHover: boolean) => {
@@ -163,6 +241,7 @@ export struct IndexStatusPill {
         if (!this.canClick()) {
           return;
         }
+        this.beginVisualCycle();
         this.onRescan();
       })
     }

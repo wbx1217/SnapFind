@@ -386,6 +386,13 @@ export class SearchViewModel {
     return this.authorizeRoot();
   }
 
+  /** 触发扫描完成轻柔提示音（由状态胶囊在「扫描完成 + 绿色打勾」出现瞬间同步调用，保证音画零偏差）。 */
+  playScanDoneSound(): void {
+    if (this.soundFeedback !== null) {
+      this.soundFeedback.playScanDone();
+    }
+  }
+
   /**
    * 用户主动「重新扫描」：不做配置比对，强制重新遍历。
    *
@@ -730,10 +737,6 @@ export class SearchViewModel {
       }
       hilog.info(LOG_DOMAIN, LOG_TAG,
         `phase1 namespace scan finished in ${this.scanCostMs}ms, files=${count}`);
-      // 若无需进入校验阶段（直接就绪），此时播放完成提示音；否则等校验彻底完成再响。
-      if (!calibrating && this.soundFeedback !== null) {
-        this.soundFeedback.playScanDone();
-      }
     } else if (!wasCalibrating && calibrating && this.calibrationStartedAt === 0) {
       this.calibrationStartedAt = Date.now();
     }
@@ -747,9 +750,6 @@ export class SearchViewModel {
       this.calibrationStartedAt = 0;
       hilog.info(LOG_DOMAIN, LOG_TAG,
         `phase2 meta calibration finished in ${this.calibrationCostMs}ms (phase1=${this.scanCostMs}ms, verified=${status.metaDone}/${status.metaTotal})`);
-      if (this.soundFeedback !== null) {
-        this.soundFeedback.playScanDone();
-      }
     }
 
     if (wasScanning || namesChanged || calibrationDone) {
