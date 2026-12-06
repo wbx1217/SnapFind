@@ -7,6 +7,9 @@
         "targetSdkVersion": "26.0.1",
         "compatibleSdkVersion": "26.0.0",
         "runtimeOS": "HarmonyOS",
+        "output": {
+          "artifactName": "SnapFind"
+        },
         "buildOption": {
           "strictMode": {
             "caseSensitiveCheck": true,

@@ -18,7 +18,7 @@ export const KIND_CATEGORIES: KindCategorySpec[] = [
     label: '全部文件',
     symbol: $r('sys.symbol.square_grid_2x2'),
     colors: ['#0A59F7', '#60A5FA'],
-    presetExts: ['pdf', 'docx', 'png', 'rs', 'mp4'],
+    presetExts: ['docx', 'xlsx', 'pptx', 'txt', 'pdf'],
   },
   {
     mask: KIND_DOCUMENT,
