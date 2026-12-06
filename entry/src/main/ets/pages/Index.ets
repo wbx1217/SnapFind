@@ -2,7 +2,6 @@ import { common } from '@kit.AbilityKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { KeyCode } from '@kit.InputKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
-import { HdsNavigation } from '@kit.UIDesignKit';
 import { LOG_DOMAIN, LOG_TAG } from '../common/constants/AppConfig';
 import { KIND_FOLDER } from '../common/constants/SearchKinds';
 import { AppColor, AppRadius, AppSpace, AppText } from '../common/theme/AppTheme';
@@ -34,7 +33,6 @@ const BP_WIDE: number = 1280;
 @ComponentV2
 struct Index {
   @Local vm: SearchViewModel = new SearchViewModel();
-  @Provider('pageInfos') pageStack: NavPathStack = new NavPathStack();
   @Local windowWidth: number = 1080;
   @Local showScopeSheet: boolean = false;
   @Local scopeInitialSetup: boolean = false;
@@ -204,10 +202,6 @@ struct Index {
       }
       return;
     }
-    // 仅在主页处于栈顶时响应，避免在子页面误触。
-    if (this.pageStack.size() > 0) {
-      return;
-    }
 
     let ctrlPressed: boolean = false;
     try {
@@ -346,8 +340,7 @@ struct Index {
   }
 
   build() {
-    HdsNavigation(this.pageStack) {
-      Stack({ alignContent: Alignment.End }) {
+    Stack({ alignContent: Alignment.End }) {
         // 0×0 隐形焦点承接锚点：点击结果行/侧栏/筛选区时接收焦点，不绘制蓝框且保持快捷键链不断裂
         Row()
           .id(WORKSPACE_FOCUS_ID)
@@ -627,10 +620,5 @@ struct Index {
       .onKeyEvent((event: KeyEvent) => {
         this.handleKeyEvent(event);
       })
-    }
-    .width('100%')
-    .height('100%')
-    .hideTitleBar(true)
-    .mode(NavigationMode.Stack)
   }
 }

@@ -132,22 +132,24 @@ export struct SearchFilterBar {
                 .fontSize(AppText.caption)
                 .fontColor(AppColor.textTertiary)
             } else {
-              // 「全部」复位胶囊
-              Text('全部')
-                .fontSize(AppText.caption)
-                .fontWeight(this.vm.extFilter.length === 0 ? FontWeight.Medium : FontWeight.Regular)
-                .fontColor(this.vm.extFilter.length === 0 ? AppColor.textEmphasize : AppColor.textSecondary)
-                .padding({ left: 10, right: 10, top: 5, bottom: 5 })
-                .borderRadius(AppRadius.pill)
-                .backgroundColor(this.vm.extFilter.length === 0 ? AppColor.select : AppColor.surface)
-                .border({
-                  width: 0.6,
-                  color: this.vm.extFilter.length === 0 ? AppColor.selectBorder : AppColor.cardBorder,
-                })
-                .onClick(() => {
-                  this.onInteract();
-                  this.vm.clearExts();
-                })
+              // 「全部」复位胶囊（外层 Row 承接背景与边框，避免直接给 Text 加 border 引起基线偏移）
+              Row() {
+                Text('全部')
+                  .fontSize(AppText.caption)
+                  .fontWeight(this.vm.extFilter.length === 0 ? FontWeight.Medium : FontWeight.Regular)
+                  .fontColor(this.vm.extFilter.length === 0 ? AppColor.textEmphasize : AppColor.textSecondary)
+              }
+              .padding({ left: 10, right: 10, top: 5, bottom: 5 })
+              .borderRadius(AppRadius.pill)
+              .backgroundColor(this.vm.extFilter.length === 0 ? AppColor.select : AppColor.surface)
+              .border({
+                width: 0.6,
+                color: this.vm.extFilter.length === 0 ? AppColor.selectBorder : AppColor.cardBorder,
+              })
+              .onClick(() => {
+                this.onInteract();
+                this.vm.clearExts();
+              })
 
               // 动态推荐 + 用户自定义胶囊
               ForEach(this.currentPresets(), (ext: string) => {

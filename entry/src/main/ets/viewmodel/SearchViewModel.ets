@@ -105,6 +105,7 @@ export class SearchViewModel {
    * - 扫描期轮询增量更新不递增，避免列表每 500ms 重复闪烁。
    */
   @Trace animBatch: number = 0;
+  private lastAnimBatchAt: number = 0;
 
   /** 上次后台校准耗时（ms），用于 hilog 诊断。 */
   @Trace calibrationCostMs: number = 0;
@@ -523,7 +524,10 @@ export class SearchViewModel {
     // totalMatched 才是命中总数 —— 状态栏两个都显示，用户能看出被截了。
     const wasEmpty: boolean = this.hits.length === 0;
     const visible: SearchHit[] = result.hits.slice(0, this.displayCount);
-    if (visible.length > 0 && (userInitiated || wasEmpty)) {
+    const now: number = Date.now();
+    // 完整保留错峰入场动效，但 260ms 内连续快速连点多个筛选条件时不反复打断未完成的动画
+    if (visible.length > 0 && (wasEmpty || (userInitiated && now - this.lastAnimBatchAt >= 260))) {
+      this.lastAnimBatchAt = now;
       this.animBatch++;
     }
     this.applyHits(visible);
