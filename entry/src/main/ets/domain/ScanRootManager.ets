@@ -37,8 +37,9 @@ export class ScanRootManager {
   /**
    * 冷启动：
    * 1. 已有持久化授权 → 静默 `activatePermission`，零弹窗直接进入搜索；
-   * 2. 无授权或持久化权限失效 → 保持未授权状态（`authorized = null`），
-   *    由上层先展示 HDS 授权引导小弹窗向用户说明原因，待用户点击「前往授权」再拉起 Picker。
+   * 2. 无授权或持久化权限失效 → 直接拉起系统 `authMode = true` 目录授权小弹窗，
+   *    授权成功后标记 `freshlyAuthorized = true`，先进入目录范围选择页，
+   *    等用户点击「保存并返回」后再正式开始扫描。
    */
   async initialize(): Promise<void> {
     this.freshlyAuthorized = false;
@@ -46,8 +47,17 @@ export class ScanRootManager {
     if (this.authorized !== null) {
       const activated: boolean = await this.authService.activate(this.authorized.uri);
       if (!activated) {
-        hilog.warn(LOG_DOMAIN, LOG_TAG, 'persisted root permission expired, require re-auth');
+        hilog.warn(LOG_DOMAIN, LOG_TAG, 'persisted root permission expired, re-authorizing');
         this.authorized = null;
+        const ok: boolean = await this.authorize();
+        if (ok) {
+          this.freshlyAuthorized = true;
+        }
+      }
+    } else {
+      const ok: boolean = await this.authorize();
+      if (ok) {
+        this.freshlyAuthorized = true;
       }
     }
     await this.reloadSelection();
@@ -89,7 +99,7 @@ export class ScanRootManager {
     return this.authorized === null ? '' : this.authorized.path;
   }
 
-  /** 拉起 Picker 授权目录；取消返回 false。 */
+  /** 拉起系统 Picker 授权目录；取消返回 false。授权后不提前写盘或开扫，等用户在目录页点保存后再扫。 */
   async authorize(): Promise<boolean> {
     let root: AuthorizedRoot | null = null;
     try {
@@ -104,15 +114,6 @@ export class ScanRootManager {
     }
     await this.authStore.save(root);
     this.authorized = root;
-    const defaults: string[] = this.rootRepository.defaultIncludes(root.path);
-    this.selection.load(defaults, []);
-    await this.selectionStore.save({
-      includes: defaults,
-      excludes: [],
-      customExcludeNames: this.customExcludeNames,
-      disabledDefaults: this.disabledDefaults,
-      saved: true,
-    });
     return true;
   }
 
