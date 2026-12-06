@@ -476,7 +476,7 @@ struct Index {
               });
             })
 
-            Text('文件搜索')
+            Text('闪搜')
               .fontSize(AppText.section)
               .fontWeight(FontWeight.Bold)
               .fontColor(AppColor.textPrimary)

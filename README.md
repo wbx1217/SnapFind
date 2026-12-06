@@ -1,6 +1,6 @@
-# FileSearch for HarmonyOS PC（鸿蒙桌面极速本地文件搜索）
+# 闪搜 · SnapFind
 
-面向 **HarmonyOS PC（2in1，API 26+）** 的本地文件极速检索工具：底层采用 **Rust N-API** 紧凑内存索引与流式 Top-K 引擎，上层基于 **ArkTS / ArkUI 状态管理 V2** 打造轻盈三栏桌面工作台，支持毫秒级多词检索、实时预览、全键盘操作与系统级分享联动。
+面向 **HarmonyOS PC（2in1，API 26+）** 的极速本地文件搜索工具：底层采用 **Rust N-API** 紧凑内存索引与流式 Top-K 引擎，上层基于 **ArkTS / ArkUI 状态管理 V2** 打造轻盈三栏桌面工作台，支持毫秒级多词检索、实时预览、全键盘操作与系统级分享联动。
 
 ---
 
@@ -38,8 +38,8 @@
 ## 目录结构
 
 ```text
-fileSearch_ohos/
-├── AppScope/                       # 应用级配置与图标资源
+snapfind/
+├── AppScope/                       # 应用级配置与图标资源（com.wbx.snapfind）
 ├── entry/
 │   ├── libs/                       # 预编译的 Rust 引擎 .so（arm64-v8a / x86_64）
 │   └── src/main/
@@ -71,7 +71,7 @@ fileSearch_ohos/
 
 ### 2. 直接运行 ArkTS 工程
 仓库已预置编译好的 `arm64-v8a` 与 `x86_64` 引擎产物（`entry/libs/`）：
-1. 使用 DevEco Studio 打开 `fileSearch_ohos` 目录；
+1. 使用 DevEco Studio 打开工程根目录；
 2. 配置本机自动签名（不会提交到仓库，已由 `.gitignore` 忽略 `.sign/`）；
 3. 连接 HarmonyOS PC 真机或 2in1 模拟器，直接点击 **Run** 即可。
 
