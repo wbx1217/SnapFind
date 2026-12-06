@@ -1,3 +1,4 @@
+import { AppMaterial } from '../common/theme/AppMaterial';
 import { AppColor, AppSpace, AppText } from '../common/theme/AppTheme';
 import {
   KIND_CATEGORIES, KindCategorySpec, scanRootColors, scanRootLabel, scanRootSymbol,
@@ -105,7 +106,7 @@ export struct SearchSidebar {
     .height('100%')
     .padding(AppSpace.md)
     .backgroundBlurStyle(BlurStyle.COMPONENT_THICK)
-    .border({ width: { right: 0.5 }, color: { right: AppColor.divider } })
+    .border({ width: { right: 0.5 }, color: { right: AppColor.cardBorder } })
   }
 
   @Builder
@@ -134,6 +135,11 @@ export struct SearchSidebar {
         ? AppColor.select
         : (this.hoveredMask === cat.mask ? AppColor.hover : Color.Transparent)
     )
+    .border({
+      width: this.vm.activeMask === cat.mask ? 0.6 : 0,
+      color: AppColor.selectBorder,
+    })
+    .visualEffect(AppMaterial.lightPill())
     .onHover((isHover: boolean) => {
       this.hoveredMask = isHover ? cat.mask : -1;
     })

@@ -1,5 +1,6 @@
 import { common } from '@kit.AbilityKit';
 import { KIND_FOLDER } from '../common/constants/SearchKinds';
+import { AppMaterial } from '../common/theme/AppMaterial';
 import { AppColor, AppRadius, AppSpace, AppText } from '../common/theme/AppTheme';
 import { kindSymbol, kindSymbolColors } from '../common/util/FileKindIcon';
 import { ResultItem } from '../data/model/ResultItem';
@@ -254,7 +255,8 @@ export struct PreviewPane {
               direction: GradientDirection.Bottom,
               colors: [['#2673FF', 0.0], ['#0A59F7', 1.0]],
             })
-            .shadow({ radius: 14, color: 'rgba(10, 89, 247, 0.28)', offsetY: 5 })
+            .shadow({ radius: 12, color: 'rgba(10, 89, 247, 0.22)', offsetY: 4 })
+            .visualEffect(AppMaterial.lightButton())
             .onClick(() => {
               if (this.item !== null) {
                 this.handleOpen(this.item);
@@ -287,7 +289,8 @@ export struct PreviewPane {
             .padding({ left: 14, right: 12 })
             .borderRadius(19)
             .backgroundBlurStyle(BlurStyle.COMPONENT_THIN)
-            .border({ width: 0.8, color: 'rgba(10, 89, 247, 0.22)' })
+            .border({ width: 0.7, color: AppColor.selectBorder })
+            .visualEffect(AppMaterial.lightButton())
             .opacity((this.item.hit.kind & KIND_FOLDER) !== 0 ? 0.42 : 1.0)
             .enabled((this.item.hit.kind & KIND_FOLDER) === 0)
             .onClick(() => {
@@ -313,6 +316,7 @@ export struct PreviewPane {
               .padding({ top: 8, bottom: 8 })
               .borderRadius(AppRadius.card)
               .backgroundColor(AppColor.fill)
+              .visualEffect(AppMaterial.lightButton())
               .onClick(() => {
                 if (this.item !== null) {
                   this.handleLocate(this.item);
@@ -334,6 +338,7 @@ export struct PreviewPane {
               .padding({ top: 8, bottom: 8 })
               .borderRadius(AppRadius.card)
               .backgroundColor(AppColor.fill)
+              .visualEffect(AppMaterial.lightButton())
               .onClick(() => {
                 if (this.item !== null) {
                   this.handleCopy(this.item);
@@ -355,6 +360,7 @@ export struct PreviewPane {
               .padding({ top: 8, bottom: 8 })
               .borderRadius(AppRadius.card)
               .backgroundColor(AppColor.fill)
+              .visualEffect(AppMaterial.lightButton())
               .opacity((this.item.hit.kind & KIND_FOLDER) !== 0 ? 0.42 : 1.0)
               .onClick(() => {
                 if (this.item !== null) {
@@ -376,6 +382,8 @@ export struct PreviewPane {
     .padding(AppSpace.lg)
     .borderRadius(16)
     .backgroundColor(AppColor.surface)
-    .border({ width: 0.5, color: AppColor.divider })
+    .border({ width: 0.6, color: AppColor.cardBorder })
+    .shadow({ radius: 14, color: AppColor.cardShadow, offsetY: 3 })
+    .visualEffect(AppMaterial.lightCard())
   }
 }

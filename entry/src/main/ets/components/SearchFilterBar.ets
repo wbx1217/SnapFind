@@ -1,5 +1,6 @@
 import { DISPLAY_COUNT_OPTIONS } from '../common/constants/AppConfig';
 import { KIND_FOLDER, SORT_MTIME, SORT_NAME, SORT_SIZE } from '../common/constants/SearchKinds';
+import { AppMaterial } from '../common/theme/AppMaterial';
 import { AppColor, AppRadius, AppSpace, AppText } from '../common/theme/AppTheme';
 import { KIND_CATEGORIES, KindCategorySpec } from '../common/util/FileKindIcon';
 import { SearchViewModel } from '../viewmodel/SearchViewModel';
@@ -240,7 +241,8 @@ export struct SearchFilterBar {
         .padding({ left: 9, right: 8 })
         .borderRadius(9)
         .backgroundColor(AppColor.surface)
-        .border({ width: 0.5, color: AppColor.divider })
+        .border({ width: 0.5, color: AppColor.cardBorder })
+        .visualEffect(AppMaterial.lightButton())
         .hoverEffect(HoverEffect.Highlight)
         .bindMenu(this.sortMenu)
 
@@ -255,7 +257,8 @@ export struct SearchFilterBar {
         .height(30)
         .borderRadius(9)
         .backgroundColor(AppColor.surface)
-        .border({ width: 0.5, color: AppColor.divider })
+        .border({ width: 0.5, color: AppColor.cardBorder })
+        .visualEffect(AppMaterial.lightButton())
         .hoverEffect(HoverEffect.Highlight)
         .bindMenu(this.countMenu)
       }

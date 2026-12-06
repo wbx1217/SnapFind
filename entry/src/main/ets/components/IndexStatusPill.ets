@@ -1,10 +1,11 @@
-import { AppColor, AppText } from '../common/theme/AppTheme';
+import { AppMaterial } from '../common/theme/AppMaterial';
+import { AppColor } from '../common/theme/AppTheme';
 
 /**
- * 顶栏 HDS 一体化索引状态 / 重新扫描微胶囊：
- * - 扫描中 / 校验中：统一的呼吸闪烁小绿点 + 「扫描中」/「校验中」纵向平滑切换；
- * - 就绪态：小绿点收敛常亮 + 「共 N 项」；
- * - 鼠标悬浮（非扫描态）：3D 纵向翻页翻出极简纯文字「重新扫描」（HDS 磨砂质感 + 柔和微影，无冗余图标）。
+ * 顶栏 HDS 双行紧凑重扫 / 索引状态按钮：
+ * - 上行：「重新扫描」主操作文案（点击直接触发新一轮扫描，无需悬停翻页）；
+ * - 下行：小绿点（扫描/校验期呼吸闪烁，就绪期常亮）+ 小字状态（扫描中 → 校验中 → 共 N 项）平滑切换；
+ * - 搭配 `pointLight` 鼠标追光与轻盈高光边框。
  */
 @ComponentV2
 export struct IndexStatusPill {
@@ -29,13 +30,14 @@ export struct IndexStatusPill {
   @Monitor('scanning', 'calibrating')
   onBusyChanged(): void {
     this.syncPulseTimer();
-    if (this.scanning && this.hovered) {
-      this.hovered = false;
-    }
   }
 
   private isBusy(): boolean {
     return this.scanning || this.calibrating;
+  }
+
+  private canClick(): boolean {
+    return this.authorized && !this.isBusy();
   }
 
   private syncPulseTimer(): void {
@@ -61,110 +63,91 @@ export struct IndexStatusPill {
     }
   }
 
-  private canFlipToRescan(): boolean {
-    return this.authorized && !this.scanning && this.hovered;
-  }
-
   build() {
-    Stack({ alignContent: Alignment.Center }) {
-      // 正面：统一小绿点（扫描/校验期呼吸闪烁，就绪期常亮）+ 状态文案平滑切换
-      Row({ space: 7 }) {
+    Column({ space: 1 }) {
+      // 上行：固定主操作「重新扫描」
+      Text('重新扫描')
+        .fontSize(12)
+        .fontWeight(FontWeight.Medium)
+        .fontColor(this.isBusy() ? AppColor.textTertiary : AppColor.textPrimary)
+        .lineHeight(15)
+
+      // 下行：小绿点 + 状态小字（扫描中 / 校验中 / 共 N 项）
+      Row({ space: 4 }) {
         Stack() {
           if (this.isBusy()) {
             Circle()
-              .width(12)
-              .height(12)
-              .fill('rgba(34, 197, 94, 0.26)')
-              .scale({ x: this.pulseOn ? 1.22 : 0.72, y: this.pulseOn ? 1.22 : 0.72 })
+              .width(10)
+              .height(10)
+              .fill('rgba(34, 197, 94, 0.24)')
+              .scale({ x: this.pulseOn ? 1.2 : 0.72, y: this.pulseOn ? 1.2 : 0.72 })
               .opacity(this.pulseOn ? 0.9 : 0.16)
           }
           Circle()
-            .width(7)
-            .height(7)
+            .width(5.5)
+            .height(5.5)
             .fill('#22C55E')
-            .opacity(this.isBusy() ? (this.pulseOn ? 1.0 : 0.42) : 1.0)
+            .opacity(this.isBusy() ? (this.pulseOn ? 1.0 : 0.4) : 1.0)
         }
-        .width(13)
-        .height(13)
+        .width(10)
+        .height(10)
 
         if (this.scanning) {
           Text('扫描中')
-            .fontSize(AppText.caption)
-            .fontWeight(FontWeight.Medium)
-            .fontColor(AppColor.textPrimary)
+            .fontSize(10)
+            .fontColor(AppColor.textEmphasize)
+            .lineHeight(13)
             .transition(
               TransitionEffect.OPACITY
-                .combine(TransitionEffect.translate({ y: 6 }))
-                .animation({ duration: 200, curve: Curve.EaseOut })
+                .combine(TransitionEffect.translate({ y: 4 }))
+                .animation({ duration: 180, curve: Curve.Smooth })
             )
         } else if (this.calibrating) {
           Text('校验中')
-            .fontSize(AppText.caption)
-            .fontWeight(FontWeight.Medium)
-            .fontColor(AppColor.textPrimary)
+            .fontSize(10)
+            .fontColor(AppColor.textEmphasize)
+            .lineHeight(13)
             .transition(
               TransitionEffect.OPACITY
-                .combine(TransitionEffect.translate({ y: 6 }))
-                .animation({ duration: 200, curve: Curve.EaseOut })
+                .combine(TransitionEffect.translate({ y: 4 }))
+                .animation({ duration: 180, curve: Curve.Smooth })
             )
         } else {
           Text(`共 ${this.indexedCount} 项`)
-            .fontSize(AppText.caption)
-            .fontWeight(FontWeight.Medium)
-            .fontColor(AppColor.textPrimary)
+            .fontSize(10)
+            .fontColor(AppColor.textTertiary)
+            .lineHeight(13)
             .transition(
               TransitionEffect.OPACITY
-                .combine(TransitionEffect.translate({ y: 6 }))
-                .animation({ duration: 220, curve: Curve.EaseOut })
+                .combine(TransitionEffect.translate({ y: 4 }))
+                .animation({ duration: 200, curve: Curve.Smooth })
             )
         }
       }
-      .justifyContent(FlexAlign.Center)
-      .opacity(this.canFlipToRescan() ? 0 : 1)
-      .rotate({ x: 1, y: 0, z: 0, angle: this.canFlipToRescan() ? 88 : 0 })
-      .translate({ y: this.canFlipToRescan() ? -9 : 0 })
-      .animation({ duration: 220, curve: Curve.EaseOut })
-
-      // 背面：鼠标悬浮翻页显示的极简纯文字「重新扫描」
-      Text('重新扫描')
-        .fontSize(AppText.caption)
-        .fontWeight(FontWeight.Medium)
-        .letterSpacing(0.4)
-        .fontColor(AppColor.textPrimary)
-        .opacity(this.canFlipToRescan() ? 1 : 0)
-        .rotate({ x: 1, y: 0, z: 0, angle: this.canFlipToRescan() ? 0 : -88 })
-        .translate({ y: this.canFlipToRescan() ? 0 : 9 })
-        .animation({ duration: 220, curve: Curve.EaseOut })
+      .alignItems(VerticalAlign.Center)
     }
-    .constraintSize({ minWidth: 102 })
-    .height(32)
-    .padding({ left: 13, right: 13 })
-    .borderRadius(16)
-    .backgroundColor(this.canFlipToRescan() ? AppColor.surface : AppColor.fill)
-    .backgroundBlurStyle(this.canFlipToRescan() ? BlurStyle.COMPONENT_THIN : BlurStyle.NONE)
+    .constraintSize({ minWidth: 88 })
+    .height(36)
+    .padding({ left: 12, right: 12 })
+    .justifyContent(FlexAlign.Center)
+    .alignItems(HorizontalAlign.Center)
+    .borderRadius(10)
+    .backgroundColor((this.hovered && this.canClick()) ? AppColor.hover : AppColor.fill)
     .border({
       width: 0.6,
-      color: this.canFlipToRescan() ? 'rgba(0, 0, 0, 0.12)' : AppColor.divider,
+      color: (this.hovered && this.canClick()) ? AppColor.selectBorder : AppColor.cardBorder,
     })
-    .shadow(this.canFlipToRescan()
-      ? { radius: 10, color: 'rgba(0, 0, 0, 0.08)', offsetY: 2 }
-      : { radius: 0, color: Color.Transparent, offsetY: 0 })
-    .clip(true)
-    .opacity(this.authorized ? 1.0 : 0.42)
-    .enabled(this.authorized && !this.scanning)
-    .animation({ duration: 200, curve: Curve.EaseOut })
+    .visualEffect(AppMaterial.lightButton())
+    .opacity(this.canClick() ? 1.0 : 0.62)
+    .enabled(this.canClick())
+    .animation({ duration: 150, curve: Curve.Smooth })
     .onHover((isHover: boolean) => {
-      if (!this.authorized || this.scanning) {
-        this.hovered = false;
-        return;
-      }
       this.hovered = isHover;
     })
     .onClick(() => {
-      if (!this.authorized || this.scanning) {
+      if (!this.canClick()) {
         return;
       }
-      this.hovered = false;
       this.onRescan();
     })
   }

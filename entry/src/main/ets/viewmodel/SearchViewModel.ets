@@ -396,8 +396,8 @@ export class SearchViewModel {
    */
   rescan(): void {
     const now: number = Date.now();
-    if (this.scanning || now - this.lastRescanAt < RESCAN_MIN_INTERVAL_MS) {
-      hilog.info(LOG_DOMAIN, LOG_TAG, 'rescan ignored: scanning or throttled');
+    if (this.scanning || this.calibrating || now - this.lastRescanAt < RESCAN_MIN_INTERVAL_MS) {
+      hilog.info(LOG_DOMAIN, LOG_TAG, 'rescan ignored: scanning, calibrating or throttled');
       return;
     }
     this.lastRescanAt = now;

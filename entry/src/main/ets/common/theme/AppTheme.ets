@@ -48,10 +48,16 @@ export class AppColor {
 
   /** 分割线 */
   static readonly divider: ResourceStr = $r('sys.color.comp_divider');
-  /** 悬停（2in1 鼠标必需） */
-  static readonly hover: ResourceStr = $r('sys.color.interactive_hover');
-  /** 选中底色 */
-  static readonly select: ResourceStr = $r('sys.color.interactive_select');
+  /** 卡片轻盈描边（比默认分割线更通透克制） */
+  static readonly cardBorder: ResourceStr = 'rgba(15, 23, 42, 0.07)';
+  /** 空气感极轻投影（避免深黑发重） */
+  static readonly cardShadow: ResourceStr = 'rgba(15, 23, 42, 0.045)';
+  /** 悬停（2in1 鼠标轻柔微亮） */
+  static readonly hover: ResourceStr = 'rgba(10, 89, 247, 0.045)';
+  /** 选中底色（清透品牌蓝微光，替代偏深偏黑的默认灰块） */
+  static readonly select: ResourceStr = 'rgba(10, 89, 247, 0.085)';
+  /** 选中细边高光 */
+  static readonly selectBorder: ResourceStr = 'rgba(10, 89, 247, 0.20)';
 }
 
 /** 字号阶梯：只留 4 档，避免 20/18/15/14/13/12/11/10 八种字号各行其是。 */

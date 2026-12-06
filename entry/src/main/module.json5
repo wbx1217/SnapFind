@@ -12,6 +12,13 @@
     "pages": "$profile:main_pages",
     // 系统路由表：DirectoryTreePage 不再注册为独立页面，而是由 NavPathStack 按 name 装载。
     "routerMap": "$profile:router_map",
+    // 应用级开启 HarmonyOS 沉浸光感（Dialog / Toast / Menu / Toggle 等系统控件自动启用光学材质）。
+    "metadata": [
+      {
+        "name": "ohos.arkui.UIMaterial.state",
+        "value": "enable"
+      }
+    ],
     "requestPermissions": [
       {
         "name": "ohos.permission.FILE_ACCESS_PERSIST"

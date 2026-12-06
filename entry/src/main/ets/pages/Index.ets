@@ -7,6 +7,7 @@ import { LOG_DOMAIN, LOG_TAG } from '../common/constants/AppConfig';
 import { ROUTE_DIRECTORY_TREE } from '../common/constants/Routes';
 import { KIND_FOLDER } from '../common/constants/SearchKinds';
 import { DirectoryNavParam } from '../common/model/NavParams';
+import { AppMaterial } from '../common/theme/AppMaterial';
 import { AppColor, AppRadius, AppSpace, AppText } from '../common/theme/AppTheme';
 import { IndexStatusPill } from '../components/IndexStatusPill';
 import { PreviewPane } from '../components/PreviewPane';
@@ -269,9 +270,11 @@ struct Index {
             .height(34)
             .borderRadius(9)
             .backgroundColor(this.vm.showSidebar ? AppColor.select : AppColor.fill)
+            .border({ width: this.vm.showSidebar ? 0.6 : 0, color: AppColor.selectBorder })
+            .visualEffect(AppMaterial.lightButton())
             .onClick(() => {
               this.userToggledPanes = true;
-              this.getUIContext().animateTo({ duration: 180, curve: Curve.EaseOut }, () => {
+              this.getUIContext().animateTo({ duration: 240, curve: Curve.Friction }, () => {
                 this.vm.toggleSidebar();
               });
             })
@@ -306,6 +309,7 @@ struct Index {
               .height(38)
               .borderRadius(AppRadius.search)
               .backgroundColor(AppColor.fill)
+              .visualEffect(AppMaterial.lightPill())
               .placeholderColor(AppColor.textTertiary)
               .placeholderFont({ size: AppText.body })
               .textFont({ size: AppText.body })
@@ -351,9 +355,11 @@ struct Index {
             .padding({ left: 10, right: 10 })
             .borderRadius(10)
             .backgroundColor(this.vm.showPreview ? AppColor.select : AppColor.fill)
+            .border({ width: this.vm.showPreview ? 0.6 : 0, color: AppColor.selectBorder })
+            .visualEffect(AppMaterial.lightButton())
             .onClick(() => {
               this.userToggledPanes = true;
-              this.getUIContext().animateTo({ duration: 180, curve: Curve.EaseOut }, () => {
+              this.getUIContext().animateTo({ duration: 240, curve: Curve.Friction }, () => {
                 this.vm.togglePreview();
               });
             })
@@ -369,6 +375,7 @@ struct Index {
             .height(32)
             .borderRadius(10)
             .backgroundColor(AppColor.fill)
+            .visualEffect(AppMaterial.lightButton())
             .onClick(() => {
               this.openDirectory();
             })
@@ -378,18 +385,26 @@ struct Index {
         .height(56)
         .padding({ left: AppSpace.lg, right: AppSpace.lg })
         .backgroundBlurStyle(BlurStyle.COMPONENT_THICK)
-        .border({ width: { bottom: 0.5 }, color: { bottom: AppColor.divider } })
+        .border({ width: { bottom: 0.5 }, color: { bottom: AppColor.cardBorder } })
 
-        // 主体三栏工作区（撑满剩余全部高度，无底部状态栏）
+        // 主体三栏工作区（撑满剩余全部高度，左右侧栏带推拉滑入/滑出动效）
         Row() {
           if (this.vm.showSidebar) {
-            SearchSidebar({
-              vm: this.vm,
-              sidebarWidth: this.sidebarWidth(),
-              onManageDirs: () => {
-                this.openDirectory();
-              },
-            })
+            Column() {
+              SearchSidebar({
+                vm: this.vm,
+                sidebarWidth: this.sidebarWidth(),
+                onManageDirs: () => {
+                  this.openDirectory();
+                },
+              })
+            }
+            .height('100%')
+            .transition(
+              TransitionEffect.move(TransitionEdge.START)
+                .combine(TransitionEffect.OPACITY)
+                .animation({ duration: 240, curve: Curve.Friction })
+            )
           }
 
           // 中间：后缀筛选条 + 卡片式结果表
@@ -413,7 +428,7 @@ struct Index {
           .height('100%')
           .padding(AppSpace.md)
 
-          // 右侧：可折叠快速预览面板（直接传 @Param item 与 selectedPath，100% 同步刷新）
+          // 右侧：可折叠快速预览面板（从右侧平滑推入/收回）
           if (this.vm.showPreview) {
             Column() {
               PreviewPane({
@@ -424,11 +439,17 @@ struct Index {
             }
             .height('100%')
             .padding({ top: AppSpace.md, bottom: AppSpace.md, right: AppSpace.md })
+            .transition(
+              TransitionEffect.move(TransitionEdge.END)
+                .combine(TransitionEffect.OPACITY)
+                .animation({ duration: 240, curve: Curve.Friction })
+            )
           }
         }
         .width('100%')
         .layoutWeight(1)
         .backgroundColor(AppColor.pageAlt)
+        .clip(true)
       }
       .width('100%')
       .height('100%')

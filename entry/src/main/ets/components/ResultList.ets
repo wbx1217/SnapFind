@@ -1,6 +1,7 @@
 import { BusinessError } from '@kit.BasicServicesKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { LOG_DOMAIN, LOG_TAG } from '../common/constants/AppConfig';
+import { AppMaterial } from '../common/theme/AppMaterial';
 import { AppColor, AppSpace, AppText } from '../common/theme/AppTheme';
 import { ResultItem } from '../data/model/ResultItem';
 import { SearchViewModel } from '../viewmodel/SearchViewModel';
@@ -155,7 +156,9 @@ export struct ResultList {
     .layoutWeight(1)
     .borderRadius(16)
     .backgroundColor(AppColor.surface)
-    .border({ width: 0.5, color: AppColor.divider })
+    .border({ width: 0.6, color: AppColor.cardBorder })
+    .shadow({ radius: 14, color: AppColor.cardShadow, offsetY: 3 })
+    .visualEffect(AppMaterial.lightCard())
     .clip(true)
   }
 }

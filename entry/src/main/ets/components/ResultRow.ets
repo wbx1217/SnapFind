@@ -164,12 +164,12 @@ export struct ResultRow {
       .borderRadius(10)
       .backgroundColor(
         this.selected
-          ? 'rgba(10, 89, 247, 0.08)'
+          ? AppColor.select
           : (this.hovered ? AppColor.hover : Color.Transparent)
       )
       .border({
-        width: this.selected ? 0.5 : 0,
-        color: this.selected ? 'rgba(10, 89, 247, 0.18)' : Color.Transparent,
+        width: this.selected ? 0.6 : 0,
+        color: this.selected ? AppColor.selectBorder : Color.Transparent,
       })
 
       if (this.item.showDivider && !this.selected) {

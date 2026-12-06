@@ -6,6 +6,7 @@ import {
 } from '@kit.UIDesignKit';
 import { DefaultExclude, EXCLUDE_GROUPS, ExcludeGroup } from '../common/constants/DefaultExcludes';
 import { DirectoryNavParam } from '../common/model/NavParams';
+import { AppMaterial } from '../common/theme/AppMaterial';
 import { AppColor, AppRadius, AppSize, AppSpace, AppText } from '../common/theme/AppTheme';
 import { TreeNode } from '../data/model/TreeNode';
 import {
@@ -446,6 +447,8 @@ export struct DirectoryTreePage {
       .padding({ left: AppSpace.md, right: AppSpace.md, top: AppSpace.xs, bottom: AppSpace.xs })
       .backgroundColor(AppColor.surface)
       .borderRadius(AppRadius.card)
+      .border({ width: 0.5, color: AppColor.cardBorder })
+      .visualEffect(AppMaterial.lightCard())
     }
     .width('100%')
     .alignItems(HorizontalAlign.Start)
@@ -602,6 +605,8 @@ export struct DirectoryTreePage {
     .padding({ left: AppSpace.md, right: AppSpace.md })
     .backgroundColor(AppColor.surface)
     .borderRadius(AppRadius.card)
+    .border({ width: 0.5, color: AppColor.cardBorder })
+    .visualEffect(AppMaterial.lightCard())
     .margin({ bottom: AppSpace.sm })
   }
 
