@@ -11,5 +11,10 @@ mod napi_api;
 mod query;
 mod scanner;
 mod snapshot;
+// 基准只在测试二进制里存在：`cargo test` 时参与编译，release .so 里一行都不进。
+// 不加这个门控的话，20 个 bench 函数与 statx FFI 会被编进产物并在每次构建时
+// 报 20 条 dead_code 警告。
+#[cfg(test)]
+mod statbench;
 mod text;
 mod tree;
