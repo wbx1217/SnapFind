@@ -460,6 +460,7 @@ struct Index {
             .width(34)
             .height(34)
             .borderRadius(9)
+            .accessibilityText('切换侧边栏')
             .backgroundColor(AppColor.surface)
             .border({ width: 0.6, color: AppColor.cardBorder })
             .hoverEffect(HoverEffect.Highlight)
@@ -484,7 +485,7 @@ struct Index {
               Row({ space: 5 }) {
                 Circle().width(6).height(6).fill(AppColor.warning)
                 Text('未授权')
-                  .fontSize(11)
+                  .fontSize(AppText.micro)
                   .fontColor(AppColor.textSecondary)
               }
               .padding({ left: 9, right: 9, top: 4, bottom: 4 })

@@ -19,8 +19,8 @@ export struct ResultList {
   @Require @Param vm: SearchViewModel;
   @Require @Param listScroller: Scroller;
   @Param scrollResetToken: number = 0;
-  @Param onRequestAuth: () => void = (): void => {};
-  @Param onRowInteract: () => void = (): void => {};
+  @Event onRequestAuth: () => void = (): void => {};
+  @Event onRowInteract: () => void = (): void => {};
 
   @Monitor('scrollResetToken')
   onScrollReset(): void {

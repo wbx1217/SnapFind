@@ -1,4 +1,5 @@
 import { FileMeta, MatchRange, SearchHit } from 'libfilesearch.so';
+import { KIND_FOLDER } from '../../common/constants/SearchKinds';
 import { sameRanges } from '../../common/util/HighlightUtils';
 import { formatMtime, formatSize } from '../../common/util/FormatUtils';
 
@@ -90,6 +91,20 @@ export class ResultItem {
       ranges: this.hit.ranges
     };
     this.hit = next;
+  }
+
+  /** 本条是否为文件夹。 */
+  get isFolder(): boolean {
+    return (this.hit.kind & KIND_FOLDER) !== 0;
+  }
+
+  /** 父目录路径（用于列表副标题展示）。 */
+  get parentDir(): string {
+    const idx: number = this.path.lastIndexOf('/');
+    if (idx <= 0) {
+      return this.path;
+    }
+    return this.path.slice(0, idx);
   }
 
   /** 本条的 size/mtime 是否已是本轮扫描确认过的真值。 */

@@ -26,7 +26,7 @@ export struct ResultRow {
   @Param selected: boolean = false;
   @Param rowIndex: number = 0;
   @Param animBatch: number = 0;
-  @Param onSelect: () => void = (): void => {};
+  @Event onSelect: () => void = (): void => {};
 
   @Local hovered: boolean = false;
   @Local enterScale: number = 1;
@@ -95,18 +95,9 @@ export struct ResultRow {
     }, 16) as number;
   }
 
-  private parentDirOf(fullPath: string): string {
-    const idx: number = fullPath.lastIndexOf('/');
-    if (idx <= 0) {
-      return fullPath;
-    }
-    return fullPath.slice(0, idx);
-  }
-
   private async openNow(): Promise<void> {
     const context: common.UIAbilityContext = this.getUIContext().getHostContext() as common.UIAbilityContext;
-    const isFolder: boolean = (this.item.hit.kind & KIND_FOLDER) !== 0;
-    const ok: boolean = await FileActionService.openFile(context, this.item.path, isFolder);
+    const ok: boolean = await FileActionService.openFile(context, this.item.path, this.item.isFolder);
     if (!ok) {
       try {
         this.getUIContext().getPromptAction().showToast({
@@ -145,8 +136,8 @@ export struct ResultRow {
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
 
-          Text(this.parentDirOf(this.item.hit.path))
-            .fontSize(11)
+          Text(this.item.parentDir)
+            .fontSize(AppText.micro)
             .fontColor(AppColor.textTertiary)
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -156,12 +147,12 @@ export struct ResultRow {
 
         Column({ space: 2 }) {
           // 目录无大小，保留等高空白占位，使下方修改时间始终与普通文件行严格对齐
-          Text((this.item.hit.kind & KIND_FOLDER) === 0 ? this.item.shownSize() : ' ')
+          Text(this.item.isFolder ? ' ' : this.item.shownSize())
             .fontSize(AppText.caption)
             .fontColor(AppColor.textSecondary)
           if (this.item.failed || this.item.hit.mtime > 0 || !this.item.verified) {
             Text(this.item.shownMtime())
-              .fontSize(11)
+              .fontSize(AppText.micro)
               .fontColor(AppColor.textTertiary)
           }
         }

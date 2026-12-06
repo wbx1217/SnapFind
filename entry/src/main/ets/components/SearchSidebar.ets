@@ -13,7 +13,7 @@ import { SearchViewModel } from '../viewmodel/SearchViewModel';
 export struct SearchSidebar {
   @Require @Param vm: SearchViewModel;
   @Param sidebarWidth: number = 216;
-  @Param onInteract: () => void = (): void => {};
+  @Event onInteract: () => void = (): void => {};
 
   @Local hoveredMask: number = -1;
 
@@ -71,7 +71,7 @@ export struct SearchSidebar {
                   Circle()
                     .width(6)
                     .height(6)
-                    .fill('#22C55E')
+                    .fill(AppColor.successSoft)
                 }
                 .width('100%')
                 .height(32)

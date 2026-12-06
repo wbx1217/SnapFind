@@ -39,23 +39,41 @@ export function emptySnapshot(): SelectionSnapshot {
   };
 }
 
-function splitLines(raw: string, normalizePaths: boolean = false): string[] {
+function decodeStringList(raw: string, normalizePaths: boolean = false): string[] {
   const result: string[] = [];
   if (raw.length === 0) {
     return result;
   }
-  for (const line of raw.split('\n')) {
-    if (line.length === 0) {
+  let items: string[] = [];
+  if (raw.startsWith('[')) {
+    try {
+      const parsed: Object = JSON.parse(raw) as Object;
+      if (Array.isArray(parsed)) {
+        for (const el of parsed as Object[]) {
+          if (typeof el === 'string') {
+            items.push(el);
+          }
+        }
+      }
+    } catch (_err) {
+      items = raw.split('\n');
+    }
+  } else {
+    // 兼容老版本 '\n' 拼接格式
+    items = raw.split('\n');
+  }
+  for (const item of items) {
+    if (item.length === 0) {
       continue;
     }
     if (normalizePaths) {
-      const collapsed: string = line.replace(/\/+/g, '/');
+      const collapsed: string = item.replace(/\/+/g, '/');
       const cleaned: string = collapsed.length > 1 ? collapsed.replace(/\/+$/, '') : collapsed;
       if (cleaned.length > 0 && !result.includes(cleaned)) {
         result.push(cleaned);
       }
     } else {
-      result.push(line);
+      result.push(item);
     }
   }
   return result;
@@ -64,25 +82,33 @@ function splitLines(raw: string, normalizePaths: boolean = false): string[] {
 /** 勾选结果、排除名单开关的本地持久化。 */
 export class SelectionStore {
   private context: common.UIAbilityContext;
+  private cachedStore: preferences.Preferences | null = null;
 
   constructor(context: common.UIAbilityContext) {
     this.context = context;
   }
 
+  private async getStore(): Promise<preferences.Preferences> {
+    if (this.cachedStore === null) {
+      this.cachedStore = await preferences.getPreferences(this.context, STORE_NAME);
+    }
+    return this.cachedStore;
+  }
+
   async load(): Promise<SelectionSnapshot> {
     const snapshot: SelectionSnapshot = emptySnapshot();
     try {
-      const store: preferences.Preferences = await preferences.getPreferences(this.context, STORE_NAME);
+      const store: preferences.Preferences = await this.getStore();
       const schema: string = store.getSync(KEY_SCHEMA, '') as string;
       if (schema !== SCHEMA_VERSION) {
         // 版本不一致时按空快照处理，由上层回落到默认目录与默认名单。
         return snapshot;
       }
-      snapshot.includes = splitLines(store.getSync(KEY_INCLUDES, '') as string, true);
-      snapshot.excludes = splitLines(store.getSync(KEY_EXCLUDES, '') as string, true);
-      snapshot.customExcludeNames = splitLines(store.getSync(KEY_EXCLUDE_NAMES, '') as string);
+      snapshot.includes = decodeStringList(store.getSync(KEY_INCLUDES, '') as string, true);
+      snapshot.excludes = decodeStringList(store.getSync(KEY_EXCLUDES, '') as string, true);
+      snapshot.customExcludeNames = decodeStringList(store.getSync(KEY_EXCLUDE_NAMES, '') as string);
       // 新增键缺省为空 → 全部默认项按自身 defaultEnabled 生效，老数据可直接沿用。
-      snapshot.disabledDefaults = splitLines(store.getSync(KEY_DISABLED_DEFAULTS, '') as string);
+      snapshot.disabledDefaults = decodeStringList(store.getSync(KEY_DISABLED_DEFAULTS, '') as string);
       snapshot.saved = SelectionStore.readSaved(store, snapshot);
       return snapshot;
     } catch (err) {
@@ -117,12 +143,12 @@ export class SelectionStore {
    */
   async save(snapshot: SelectionSnapshot): Promise<boolean> {
     try {
-      const store: preferences.Preferences = await preferences.getPreferences(this.context, STORE_NAME);
+      const store: preferences.Preferences = await this.getStore();
       await store.put(KEY_SCHEMA, SCHEMA_VERSION);
-      await store.put(KEY_INCLUDES, snapshot.includes.join('\n'));
-      await store.put(KEY_EXCLUDES, snapshot.excludes.join('\n'));
-      await store.put(KEY_EXCLUDE_NAMES, snapshot.customExcludeNames.join('\n'));
-      await store.put(KEY_DISABLED_DEFAULTS, snapshot.disabledDefaults.join('\n'));
+      await store.put(KEY_INCLUDES, JSON.stringify(snapshot.includes));
+      await store.put(KEY_EXCLUDES, JSON.stringify(snapshot.excludes));
+      await store.put(KEY_EXCLUDE_NAMES, JSON.stringify(snapshot.customExcludeNames));
+      await store.put(KEY_DISABLED_DEFAULTS, JSON.stringify(snapshot.disabledDefaults));
       await store.put(KEY_SAVED, snapshot.saved ? '1' : '0');
       await store.flush();
       return true;

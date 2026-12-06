@@ -22,8 +22,8 @@ export struct DirectoryScopeSheet {
   @Param sheetWidth: number = 720;
   /** 外部请求关闭信号（遮罩点击 / Esc 键自增），触发与取消按钮一致的未保存确认。 */
   @Param closeRequestToken: number = 0;
-  @Param onClose: () => void = (): void => {};
-  @Param onSaved: () => void = (): void => {};
+  @Event onClose: () => void = (): void => {};
+  @Event onSaved: () => void = (): void => {};
 
   @Local vm: DirectoryTreeViewModel = new DirectoryTreeViewModel();
   @Local hoveredTreePath: string = '';
@@ -255,7 +255,7 @@ export struct DirectoryScopeSheet {
     .border({ width: 0.6, color: AppColor.cardBorder })
     .shadow({
       radius: 24,
-      color: 'rgba(15, 23, 42, 0.10)',
+      color: AppColor.sheetShadow,
       offsetX: -4,
       offsetY: 4,
     })
@@ -319,7 +319,7 @@ export struct DirectoryScopeSheet {
         SymbolGlyph($r('sys.symbol.folder'))
           .fontSize(15)
           .renderingStrategy(SymbolRenderingStrategy.MULTIPLE_COLOR)
-          .fontColor(['#D97706', '#F59E0B'])
+          .fontColor([AppColor.folderPrimary, AppColor.folderSecondary])
         Text(node.name)
           .fontSize(AppText.body)
           .fontWeight(FontWeight.Medium)

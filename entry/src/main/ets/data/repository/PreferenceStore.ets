@@ -21,6 +21,8 @@ const KEY_SORT_ORDER: string = 'sort_order';
 export class PreferenceStore {
   private context: common.UIAbilityContext;
   private store: preferences.Preferences | null = null;
+  /** 串行化异步写盘链，避免连续点击排序/条数时旧值后写覆盖新值。 */
+  private saveChain: Promise<void> = Promise.resolve();
 
   constructor(context: common.UIAbilityContext) {
     this.context = context;
@@ -77,17 +79,22 @@ export class PreferenceStore {
     }
   }
 
-  /** 写两个偏好并 flush。失败静默：下次启动回到默认值，不影响当前会话。 */
-  async save(displayCount: number, order: SortOrder): Promise<void> {
+  /** 串行写两个偏好并 flush。失败静默：下次启动回到默认值，不影响当前会话。 */
+  save(displayCount: number, order: SortOrder): Promise<void> {
     if (this.store === null) {
-      return;
+      return Promise.resolve();
     }
-    try {
-      await this.store.put(KEY_DISPLAY_COUNT, displayCount);
-      await this.store.put(KEY_SORT_ORDER, order.encode());
-      await this.store.flush();
-    } catch (err) {
-      hilog.warn(LOG_DOMAIN, LOG_TAG, `save prefs failed`);
-    }
+    const target: preferences.Preferences = this.store;
+    const encoded: string = order.encode();
+    this.saveChain = this.saveChain.then(async () => {
+      try {
+        await target.put(KEY_DISPLAY_COUNT, displayCount);
+        await target.put(KEY_SORT_ORDER, encoded);
+        await target.flush();
+      } catch (_err) {
+        hilog.warn(LOG_DOMAIN, LOG_TAG, `save prefs failed`);
+      }
+    });
+    return this.saveChain;
   }
 }

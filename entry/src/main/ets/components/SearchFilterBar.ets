@@ -12,8 +12,8 @@ import { SearchViewModel } from '../viewmodel/SearchViewModel';
 @ComponentV2
 export struct SearchFilterBar {
   @Require @Param vm: SearchViewModel;
-  @Param onCustomFocusChange: (focused: boolean) => void = (_focused: boolean): void => {};
-  @Param onInteract: () => void = (): void => {};
+  @Event onCustomFocusChange: (focused: boolean) => void = (_focused: boolean): void => {};
+  @Event onInteract: () => void = (): void => {};
   @Local customInput: string = '';
 
   private currentPresets(): string[] {

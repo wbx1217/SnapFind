@@ -86,8 +86,7 @@ export struct PreviewPane {
 
   private async handleLocate(item: ResultItem): Promise<void> {
     this.locateBounce++;
-    const isFolder: boolean = (item.hit.kind & KIND_FOLDER) !== 0;
-    const ok: boolean = await FileActionService.locateParent(this.hostContext(), item.path, isFolder);
+    const ok: boolean = await FileActionService.locateParent(this.hostContext(), item.path, item.isFolder);
     if (!ok) {
       this.showToast('打开所在目录失败');
     }
@@ -114,7 +113,7 @@ export struct PreviewPane {
   }
 
   private async handleShare(item: ResultItem): Promise<void> {
-    if ((item.hit.kind & KIND_FOLDER) !== 0) {
+    if (item.isFolder) {
       this.showToast('暂不支持直接分享文件夹');
       return;
     }
@@ -283,8 +282,8 @@ export struct PreviewPane {
                   .opacity(0.82)
                 },
               })
-              .opacity((this.item.hit.kind & KIND_FOLDER) !== 0 ? 0.42 : 1.0)
-              .enabled((this.item.hit.kind & KIND_FOLDER) === 0)
+              .opacity(this.item.isFolder ? 0.42 : 1.0)
+              .enabled(!this.item.isFolder)
               .onClick(() => {
                 if (this.item !== null) {
                   this.handlePreview(this.item);
@@ -305,6 +304,7 @@ export struct PreviewPane {
               .layoutWeight(1)
               .height(36)
               .borderRadius(10)
+              .accessibilityText('在文件管理器中定位')
               .backgroundColor(AppColor.subtleSurface)
               .border({ width: 0.6, color: AppColor.cardBorder })
               .hoverEffect(HoverEffect.Highlight)
@@ -323,12 +323,13 @@ export struct PreviewPane {
               Stack() {
                 SymbolGlyph(this.copied ? $r('sys.symbol.checkmark') : $r('sys.symbol.doc_text_on_doc_text'))
                   .fontSize(18)
-                  .fontColor([this.copied ? '#16A34A' : AppColor.iconPrimary])
+                  .fontColor([this.copied ? AppColor.success : AppColor.iconPrimary])
                   .symbolEffect(new ReplaceSymbolEffect(EffectScope.WHOLE), this.copied ? 1 : 0)
               }
               .layoutWeight(1)
               .height(36)
               .borderRadius(10)
+              .accessibilityText('复制文件路径')
               .backgroundColor(AppColor.subtleSurface)
               .border({ width: 0.6, color: AppColor.cardBorder })
               .hoverEffect(HoverEffect.Highlight)
@@ -353,6 +354,7 @@ export struct PreviewPane {
               .layoutWeight(1)
               .height(36)
               .borderRadius(10)
+              .accessibilityText('分享文件')
               .backgroundColor(AppColor.subtleSurface)
               .border({ width: 0.6, color: AppColor.cardBorder })
               .hoverEffect(HoverEffect.Highlight)
@@ -361,7 +363,7 @@ export struct PreviewPane {
                   .backgroundColor(AppColor.fill)
                 },
               })
-              .opacity((this.item.hit.kind & KIND_FOLDER) !== 0 ? 0.42 : 1.0)
+              .opacity(this.item.isFolder ? 0.42 : 1.0)
               .onClick(() => {
                 if (this.item !== null) {
                   this.handleShare(this.item);

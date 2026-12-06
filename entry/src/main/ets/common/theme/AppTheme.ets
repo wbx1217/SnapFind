@@ -34,10 +34,21 @@ export class AppColor {
 
   /** 品牌色：主按钮、选中态 */
   static readonly brand: ResourceStr = $r('sys.color.brand');
+  /** 成功色：扫描完成打勾、已复制确认 */
+  static readonly success: ResourceStr = '#16A34A';
+  /** 柔和绿点：已索引目录在线状态 */
+  static readonly successSoft: ResourceStr = '#22C55E';
+  /** 文件夹双色图标主/副色 */
+  static readonly folderPrimary: ResourceStr = '#D97706';
+  static readonly folderSecondary: ResourceStr = '#F59E0B';
   /** 警示色：未保存提示 */
   static readonly warning: ResourceStr = $r('sys.color.warning');
   /** 危险色：放弃修改、移除 */
   static readonly alert: ResourceStr = $r('sys.color.alert');
+  /** 半模态遮罩底色 */
+  static readonly scrim: ResourceStr = 'rgba(15, 23, 42, 0.22)';
+  /** 抽屉悬浮阴影 */
+  static readonly sheetShadow: ResourceStr = 'rgba(15, 23, 42, 0.10)';
 
   /** 主图标 */
   static readonly iconPrimary: ResourceStr = $r('sys.color.icon_primary');
@@ -62,7 +73,7 @@ export class AppColor {
   static readonly selectBorder: ResourceStr = 'rgba(10, 89, 247, 0.22)';
 }
 
-/** 字号阶梯：只留 4 档，避免 20/18/15/14/13/12/11/10 八种字号各行其是。 */
+/** 字号阶梯：统一收敛在 5 档，避免各处手写魔法数字。 */
 export class AppText {
   /** 页面主标题 */
   static readonly title: number = 20;
@@ -72,6 +83,8 @@ export class AppText {
   static readonly body: number = 14;
   /** 辅助信息：路径、计数、备注 */
   static readonly caption: number = 12;
+  /** 微标签：胶囊、徽章、紧凑提示 */
+  static readonly micro: number = 11;
 }
 
 /** 间距阶梯：8 的倍数，统一留白节奏。 */

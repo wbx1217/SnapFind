@@ -17,9 +17,9 @@ export struct IndexStatusPill {
   @Param scanning: boolean = false;
   @Param calibrating: boolean = false;
   @Param indexedCount: number = 0;
-  @Param onRescan: () => boolean = (): boolean => true;
+  @Event onRescan: () => boolean = (): boolean => true;
   /** 「扫描完成 + 绿色打勾」出现瞬间触发，用于与完成提示音严格音画同步。 */
-  @Param onDoneReveal: () => void = (): void => {};
+  @Event onDoneReveal: () => void = (): void => {};
 
   @Local btnHovered: boolean = false;
   @Local spinAngle: number = 0;
@@ -204,7 +204,7 @@ export struct IndexStatusPill {
           .textAlign(TextAlign.Center)
           .fontSize(AppText.caption)
           .fontWeight(FontWeight.Medium)
-          .fontColor('#16A34A')
+          .fontColor(AppColor.success)
           .transition(
             TransitionEffect.OPACITY
               .combine(TransitionEffect.translate({ y: 3 }))
@@ -233,7 +233,7 @@ export struct IndexStatusPill {
         if (this.doneFlash) {
           SymbolGlyph($r('sys.symbol.checkmark'))
             .fontSize(14)
-            .fontColor(['#16A34A'])
+            .fontColor([AppColor.success])
             .transition(
               TransitionEffect.OPACITY
                 .combine(TransitionEffect.scale({ x: 0.5, y: 0.5 }))
@@ -254,6 +254,7 @@ export struct IndexStatusPill {
       .width(24)
       .height(24)
       .borderRadius(7)
+      .accessibilityText('重新扫描索引')
       .backgroundColor((this.btnHovered && this.canClick()) ? AppColor.hover : Color.Transparent)
       .opacity(this.doneFlash ? 1.0 : (this.canClick() ? 1.0 : 0.6))
       .enabled(this.canClick())
