@@ -112,3 +112,11 @@ node tools/domain-guard/run.mjs
 - [`docs/adr/ADR-003-default-excludes-and-conflict.md`](docs/adr/ADR-003-default-excludes-and-conflict.md) — 默认排除名单与冲突规则
 - [`docs/adr/ADR-004-navigation-hds-and-v2.md`](docs/adr/ADR-004-navigation-hds-and-v2.md) — ArkUI V2 状态管理规范
 - [`docs/adr/ADR-005-result-identity-and-incremental-updates.md`](docs/adr/ADR-005-result-identity-and-incremental-updates.md) — 结果身份、Repeat 复用与两阶段扫描引擎
+
+---
+
+## 版权与许可
+
+`Copyright (c) 2026 wbx. All Rights Reserved.`
+
+本项目当前处于早期打磨阶段，**暂未开放开源协议与二次开发授权**，仅供浏览、学习与交流。未经作者明确许可，请勿复制、修改、二次开发或重新分发本仓库代码及构建产物；后续版本稳定后将正式开放开源许可。
