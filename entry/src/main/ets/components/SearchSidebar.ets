@@ -68,11 +68,6 @@ export struct SearchSidebar {
                     .maxLines(1)
                     .textOverflow({ overflow: TextOverflow.Ellipsis })
                     .layoutWeight(1)
-                  Row()
-                    .width(6)
-                    .height(6)
-                    .borderRadius(3)
-                    .backgroundColor(AppColor.successSoft)
                 }
                 .width('100%')
                 .height(32)
