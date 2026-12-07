@@ -78,7 +78,11 @@ export struct SearchSidebar {
                 .accessibilityText(rootPath)
                 .backgroundColor(this.hoveredRootPath === rootPath ? AppColor.hover : Color.Transparent)
                 .onHover((isHover: boolean) => {
-                  this.hoveredRootPath = isHover ? rootPath : '';
+                  if (isHover) {
+                    this.hoveredRootPath = rootPath;
+                  } else if (this.hoveredRootPath === rootPath) {
+                    this.hoveredRootPath = '';
+                  }
                 })
                 .onClick(() => {
                   this.onInteract();

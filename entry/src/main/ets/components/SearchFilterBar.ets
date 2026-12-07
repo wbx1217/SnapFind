@@ -2,6 +2,7 @@ import { DISPLAY_COUNT_OPTIONS } from '../common/constants/AppConfig';
 import { KIND_FOLDER, SORT_MTIME, SORT_NAME, SORT_SIZE } from '../common/constants/SearchKinds';
 import { AppColor, AppRadius, AppSpace, AppText } from '../common/theme/AppTheme';
 import { KIND_CATEGORIES, KindCategorySpec } from '../common/util/FileKindIcon';
+import { extsMatchMask } from '../domain/ExtTable';
 import { SearchViewModel } from '../viewmodel/SearchViewModel';
 
 /**
@@ -16,15 +17,38 @@ export struct SearchFilterBar {
   @Event onInteract: () => void = (): void => {};
   @Local customInput: string = '';
 
-  private currentPresets(): string[] {
+  @Monitor('vm.activeMask')
+  onCategoryChanged(): void {
+    // 切换分类时清空未提交的半截自定义输入，避免跨分类残留。
+    if (this.customInput.length > 0) {
+      this.customInput = '';
+    }
+  }
+
+  private basePresets(): string[] {
     const found: KindCategorySpec | undefined = KIND_CATEGORIES.find(
       (c: KindCategorySpec): boolean => c.mask === this.vm.activeMask
     );
-    const base: string[] = found !== undefined ? found.presetExts : [];
-    const merged: string[] = base.slice();
+    return found !== undefined ? found.presetExts : [];
+  }
+
+  /** 仅纯自定义后缀显示删除叉号，避免用户在输入框输入预设后缀（如 mp4）后预设胶囊长出无效叉号。 */
+  private isRemovableCustom(ext: string): boolean {
+    return this.vm.customExts.includes(ext) && !this.basePresets().includes(ext);
+  }
+
+  private currentPresets(): string[] {
+    const merged: string[] = this.basePresets().slice();
+    // 仅展示与当前分类相容的自定义后缀（例如在「音频」添加的自定义后缀不乱入「视频」栏）。
     for (const c of this.vm.customExts) {
-      if (!merged.includes(c)) {
+      if (!merged.includes(c) && extsMatchMask([c], this.vm.activeMask)) {
         merged.push(c);
+      }
+    }
+    // 防御兜底：确保任何当前生效的 extFilter 都在胶囊栏可见，杜绝“幽灵过滤”。
+    for (const active of this.vm.extFilter) {
+      if (!merged.includes(active)) {
+        merged.push(active);
       }
     }
     return merged;
@@ -74,6 +98,7 @@ export struct SearchFilterBar {
         .selected(this.vm.sortOrder.field === SORT_MTIME)
         .contentFontColor(this.vm.sortOrder.field === SORT_MTIME ? AppColor.textEmphasize : AppColor.textPrimary)
         .onClick(() => {
+          this.onInteract();
           this.vm.onSortChanged(SORT_MTIME);
         })
       MenuItem({
@@ -84,6 +109,7 @@ export struct SearchFilterBar {
         .selected(this.vm.sortOrder.field === SORT_NAME)
         .contentFontColor(this.vm.sortOrder.field === SORT_NAME ? AppColor.textEmphasize : AppColor.textPrimary)
         .onClick(() => {
+          this.onInteract();
           this.vm.onSortChanged(SORT_NAME);
         })
       MenuItem({
@@ -94,6 +120,7 @@ export struct SearchFilterBar {
         .selected(this.vm.sortOrder.field === SORT_SIZE)
         .contentFontColor(this.vm.sortOrder.field === SORT_SIZE ? AppColor.textEmphasize : AppColor.textPrimary)
         .onClick(() => {
+          this.onInteract();
           this.vm.onSortChanged(SORT_SIZE);
         })
     }
@@ -108,6 +135,7 @@ export struct SearchFilterBar {
             .selected(this.vm.displayCount === n)
             .contentFontColor(this.vm.displayCount === n ? AppColor.textEmphasize : AppColor.textPrimary)
             .onClick(() => {
+              this.onInteract();
               this.vm.onDisplayCountChanged(n);
             })
         }, (n: number): string => `${n}`)
@@ -159,7 +187,7 @@ export struct SearchFilterBar {
                     .fontWeight(this.vm.extFilter.includes(ext) ? FontWeight.Medium : FontWeight.Regular)
                     .fontColor(this.vm.extFilter.includes(ext) ? AppColor.textEmphasize : AppColor.textSecondary)
 
-                  if (this.vm.customExts.includes(ext)) {
+                  if (this.isRemovableCustom(ext)) {
                     Stack() {
                       SymbolGlyph($r('sys.symbol.xmark'))
                         .fontSize(10)
@@ -167,11 +195,12 @@ export struct SearchFilterBar {
                     }
                     .padding({ left: 4, right: 2, top: 2, bottom: 2 })
                     .onClick(() => {
+                      this.onInteract();
                       this.vm.removeCustomExt(ext);
                     })
                   }
                 }
-                .padding({ left: 10, right: this.vm.customExts.includes(ext) ? 8 : 10, top: 5, bottom: 5 })
+                .padding({ left: 10, right: this.isRemovableCustom(ext) ? 8 : 10, top: 5, bottom: 5 })
                 .borderRadius(AppRadius.pill)
                 .backgroundColor(this.vm.extFilter.includes(ext) ? AppColor.select : AppColor.surface)
                 .border({

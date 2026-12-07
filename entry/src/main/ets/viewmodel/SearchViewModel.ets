@@ -236,17 +236,17 @@ export class SearchViewModel {
   }
 
   /**
-   * 切换类型胶囊。
-   *
-   * 若当前有后缀过滤且它与新类型不兼容（如选了「图片」但后缀是 `pdf`），
-   * 自动把后缀清掉——否则必然得到空结果，用户还得自己排查。
-   * 判断放在这里而不是后缀输入那边，是因为「改胶囊」是更常见的动作。
+   * 切换左侧智能分类：
+   * - 切换到新分类时一律清空上一个分类的已选后缀（含切回「全部文件」），避免残留不可见的幽灵过滤；
+   * - 重复点击当前分类且已有后缀过滤时，复位清空后缀；若本就无后缀过滤则跳过无谓重查与动效重播。
    */
   onFilterChanged(mask: number): void {
+    const sameCategory: boolean = this.activeMask === mask;
+    if (sameCategory && this.extFilter.length === 0) {
+      return;
+    }
     this.activeMask = mask;
-    // 与 onExtFilterChanged 对称：胶囊与后缀冲突时，让后动手的那个让路 ——
-    // 这里用户刚点了胶囊，所以清后缀而不是改胶囊；切到「文件夹」时一律清掉后缀。
-    if (this.extFilter.length > 0 && (mask === KIND_FOLDER || !this.maskMatchesAnyExt(this.extFilter))) {
+    if (this.extFilter.length > 0) {
       this.extFilter = [];
     }
     this.doSearch(true);
@@ -256,13 +256,14 @@ export class SearchViewModel {
   toggleExt(ext: string): void {
     const cur: string[] = this.extFilter.slice();
     const idx: number = cur.indexOf(ext);
+    const added: boolean = idx < 0;
     if (idx >= 0) {
       cur.splice(idx, 1);
     } else {
       cur.push(ext);
     }
     this.extFilter = cur;
-    if (cur.length > 0 && !this.maskMatchesAnyExt(cur)) {
+    if (added && !extsMatchMask([ext], this.activeMask)) {
       this.activeMask = KIND_ALL;
     }
     this.doSearch(true);
@@ -285,6 +286,7 @@ export class SearchViewModel {
     }
     const nextCustom: string[] = this.customExts.slice();
     const nextActive: string[] = this.extFilter.slice();
+    let needsAllKind: boolean = false;
     for (const ext of parsed) {
       if (!nextCustom.includes(ext)) {
         nextCustom.push(ext);
@@ -292,10 +294,13 @@ export class SearchViewModel {
       if (!nextActive.includes(ext)) {
         nextActive.push(ext);
       }
+      if (!extsMatchMask([ext], this.activeMask)) {
+        needsAllKind = true;
+      }
     }
     this.customExts = nextCustom;
     this.extFilter = nextActive;
-    if (!this.maskMatchesAnyExt(nextActive)) {
+    if (needsAllKind) {
       this.activeMask = KIND_ALL;
     }
     hilog.info(LOG_DOMAIN, LOG_TAG, `custom ext added: [${parsed.join(',')}]`);
@@ -351,17 +356,6 @@ export class SearchViewModel {
 
   togglePreview(): void {
     this.showPreview = !this.showPreview;
-  }
-
-  /**
-   * 当前胶囊是否与后缀列表相容。
-   *
-   * 语义收敛到 `domain/ExtTable.extsMatchMask`：任一后缀命中胶囊即相容，
-   * 空后缀/`KIND_ALL`/未知后缀一律视为相容。这样领域层只有一份实现、可单测，
-   * 不再有两套语义不一致的冲突判断。
-   */
-  private maskMatchesAnyExt(exts: string[]): boolean {
-    return extsMatchMask(exts, this.activeMask);
   }
 
   /**
