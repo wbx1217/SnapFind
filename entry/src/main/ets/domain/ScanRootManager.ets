@@ -37,9 +37,9 @@ export class ScanRootManager {
   /**
    * 冷启动：
    * 1. 已有持久化授权 → 静默 `activatePermission`，零弹窗直接进入搜索；
-   * 2. 无授权或持久化权限失效 → 直接拉起系统 `authMode = true` 目录授权小弹窗，
-   *    授权成功后标记 `freshlyAuthorized = true`，先进入目录范围选择页，
-   *    等用户点击「保存并返回」后再正式开始扫描。
+   * 2. 无授权或持久化权限失效 → 不在冷启动阶段强拉系统 `DocumentViewPicker`（避免抢占首屏焦点
+   *    导致启动异常及违反应用市场隐私规范），改为稳定展示主界面「立即授权」引导卡，
+   *    由用户主动点击后再拉起系统授权弹窗并打开目录范围抽屉。
    */
   async initialize(): Promise<void> {
     this.freshlyAuthorized = false;
@@ -47,17 +47,8 @@ export class ScanRootManager {
     if (this.authorized !== null) {
       const activated: boolean = await this.authService.activate(this.authorized.uri);
       if (!activated) {
-        hilog.warn(LOG_DOMAIN, LOG_TAG, 'persisted root permission expired, re-authorizing');
+        hilog.warn(LOG_DOMAIN, LOG_TAG, 'persisted root permission expired, waiting for user re-auth');
         this.authorized = null;
-        const ok: boolean = await this.authorize();
-        if (ok) {
-          this.freshlyAuthorized = true;
-        }
-      }
-    } else {
-      const ok: boolean = await this.authorize();
-      if (ok) {
-        this.freshlyAuthorized = true;
       }
     }
     await this.reloadSelection();
