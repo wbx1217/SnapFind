@@ -20,6 +20,7 @@ const WORKSPACE_FOCUS_ID: string = 'workspace_focus_anchor';
 
 /** 响应式断点（鸿蒙 2in1 宽窗最佳实践）：窄窗自动收起副栏、全屏宽窗适度加宽栏宽与搜索框。 */
 const BP_COMPACT: number = 820;
+const BP_CENTER_SEARCH: number = 980;
 const BP_WIDE: number = 1280;
 
 /**
@@ -210,6 +211,14 @@ struct Index {
       return 340;
     }
     return 480;
+  }
+
+  private useCenteredSearch(): boolean {
+    return this.windowWidth >= BP_CENTER_SEARCH;
+  }
+
+  private centeredSearchWidth(): number {
+    return Math.min(this.searchMaxWidth(), Math.max(300, this.windowWidth - 620));
   }
 
   private handleWindowResize(width: number): void {
@@ -488,16 +497,16 @@ struct Index {
         Column() {
         // 顶部 2in1 一体化搜索与状态栏
         Row({ space: AppSpace.md }) {
-          // 左侧：侧边栏开关 + 标题 + 「已索引 N 项」微胶囊 Tag（含小太阳旋转校准动效）
+          // 左侧：侧边栏开关 + 标题（宽窗下与右区等权撑开，锁死搜索框绝对居中）
           Row({ space: AppSpace.sm }) {
             Stack() {
               SymbolGlyph($r('sys.symbol.line_3_horizontal'))
-                .fontSize(17)
+                .fontSize(16)
                 .fontColor([AppColor.iconPrimary])
             }
-            .width(34)
-            .height(34)
-            .borderRadius(9)
+            .width(32)
+            .height(32)
+            .borderRadius(10)
             .accessibilityText('切换侧边栏')
             .backgroundColor(AppColor.surface)
             .border({ width: 0.6, color: AppColor.cardBorder })
@@ -535,8 +544,10 @@ struct Index {
               })
             }
           }
+          .layoutWeight(this.useCenteredSearch() ? 1 : 0)
+          .justifyContent(FlexAlign.Start)
 
-          // 中间：居中自适应胶囊搜索框
+          // 中间：居中自适应胶囊搜索框（宽窗定宽锁死居中，窄窗自动弹性填充）
           Row() {
             Search({
               value: this.vm.query,
@@ -567,7 +578,8 @@ struct Index {
               })
               .onKeyPreIme((event: KeyEvent): boolean => this.handleSearchPreImeKey(event))
           }
-          .layoutWeight(1)
+          .width(this.useCenteredSearch() ? this.centeredSearchWidth() : undefined)
+          .layoutWeight(this.useCenteredSearch() ? 0 : 1)
           .justifyContent(FlexAlign.Center)
 
           // 右侧：一体化索引状态/重扫翻页胶囊（在预览左边）+ 预览 + 目录管理
@@ -649,6 +661,8 @@ struct Index {
               this.openDirectory();
             })
           }
+          .layoutWeight(this.useCenteredSearch() ? 1 : 0)
+          .justifyContent(FlexAlign.End)
         }
         .width('100%')
         .height(56)

@@ -47,6 +47,17 @@ export struct IndexStatusPill {
     this.syncBusyAnimations();
   }
 
+  private countLabel(): string {
+    if (this.selectedCount === 0) {
+      return '未选目录';
+    }
+    if (this.indexedCount >= 10000) {
+      const wan: string = (this.indexedCount / 10000).toFixed(1).replace(/\.0$/, '');
+      return `共 ${wan} 万项`;
+    }
+    return `共 ${this.indexedCount} 项`;
+  }
+
   private isRealBusy(): boolean {
     return this.scanning || this.calibrating;
   }
@@ -214,7 +225,9 @@ export struct IndexStatusPill {
               .animation({ duration: 240, curve: Curve.EaseOut })
           )
       } else {
-        Text(this.selectedCount === 0 ? '未选目录' : `共 ${this.indexedCount} 项`)
+        Text(this.countLabel())
+          .constraintSize({ minWidth: 50 })
+          .textAlign(TextAlign.Center)
           .fontSize(AppText.caption)
           .fontWeight(FontWeight.Medium)
           .fontColor(AppColor.textSecondary)
