@@ -46,29 +46,28 @@ impl SearchEngine {
         (self.index.snapshot(), roots)
     }
 
-    pub fn snapshot(&self) -> IndexSnapshot {
-        self.index.snapshot()
-    }
-
-    /// 原子更新全部扫描配置（可选更新 `cache_dir`）。
-    pub fn set_scan_config(
-        &self,
+    /// 原子更新配置并立即启动扫描，消除 `set_scan_config` 与 `start_scan` 之间的并发窗口。
+    pub fn update_and_start_scan(
+        self: &Arc<Self>,
         roots: Vec<String>,
         exclude_names: Vec<String>,
         exclude_paths: Vec<String>,
         cache_dir: Option<String>,
-    ) {
-        let mut cfg = self.config.write();
-        cfg.roots = roots;
-        cfg.exclude_names = exclude_names;
-        cfg.exclude_paths = exclude_paths;
-        if let Some(dir) = cache_dir {
-            cfg.cache_dir = dir;
-        }
+    ) -> Result<(), String> {
+        let cfg = {
+            let mut cfg = self.config.write();
+            cfg.roots = roots;
+            cfg.exclude_names = exclude_names;
+            cfg.exclude_paths = exclude_paths;
+            if let Some(dir) = cache_dir {
+                cfg.cache_dir = dir;
+            }
+            cfg.clone()
+        };
+        self.start_scan_with_config(cfg)
     }
 
-    pub fn start_scan(self: &Arc<Self>) -> Result<(), String> {
-        let cfg = self.config.read().clone();
+    fn start_scan_with_config(self: &Arc<Self>, cfg: EngineConfig) -> Result<(), String> {
         if self.index.is_empty() {
             self.restore_snapshot(&cfg);
         }
@@ -91,7 +90,7 @@ impl SearchEngine {
         );
         if let Err(err) = job.spawn() {
             self.index.abort_generation(gen);
-            return Err(format!("failed to spawn scanner thread: {err}"));
+            return Err(format!("failed to spawn scanner thread: {}", err.kind()));
         }
         Ok(())
     }
@@ -107,16 +106,20 @@ impl SearchEngine {
         let Some(path) = Self::snapshot_path_from(&cfg.cache_dir) else {
             return;
         };
+        snapshot::cleanup_stale_temps(&path);
         let started = std::time::Instant::now();
         let hash = snapshot::config_hash(&cfg.roots, &cfg.exclude_names, &cfg.exclude_paths);
-        let Some(loaded) = snapshot::load(&path, hash) else {
+        // 配置不匹配时在解码阶段直接按 &str 过滤，零中间 String 分配。
+        let Some(loaded) =
+            snapshot::load_filtered(&path, hash, |p| entry_allowed_by_config(p, cfg))
+        else {
             return;
         };
-        let count = loaded.entries.len();
+        let count = loaded.store.len();
         if count == 0 {
             return;
         }
-        if self.index.restore(loaded.entries) {
+        if self.index.restore(loaded.store) {
             crate::log_info!(
                 "snapshot restored {} entries in {}ms (config_match={})",
                 count,
@@ -133,8 +136,8 @@ impl SearchEngine {
             .unwrap_or(0)
     }
 
-    fn try_claim_save_slot(&self, force: bool, now: u64) -> Option<u64> {
-        if !force {
+    fn try_claim_save_slot(&self, force: bool, now: u64) -> Option<(u64, u64)> {
+        let prev_last = if !force {
             let mut last = self.last_save_ms.load(Ordering::Acquire);
             loop {
                 if now.saturating_sub(last) < SNAPSHOT_MIN_INTERVAL_MS {
@@ -146,14 +149,30 @@ impl SearchEngine {
                     Ordering::AcqRel,
                     Ordering::Acquire,
                 ) {
-                    Ok(_) => break,
+                    Ok(_) => break last,
                     Err(next) => last = next,
                 }
             }
         } else {
-            self.last_save_ms.store(now, Ordering::Release);
-        }
-        Some(self.snapshot_seq.fetch_add(1, Ordering::AcqRel) + 1)
+            self.last_save_ms.swap(now, Ordering::AcqRel)
+        };
+        let seq = self.snapshot_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        Some((seq, prev_last))
+    }
+
+    fn rollback_save_slot(&self, seq: u64, now: u64, prev_last: u64) {
+        let _ = self.snapshot_seq.compare_exchange(
+            seq,
+            seq.saturating_sub(1),
+            Ordering::AcqRel,
+            Ordering::Relaxed,
+        );
+        let _ = self.last_save_ms.compare_exchange(
+            now,
+            prev_last,
+            Ordering::AcqRel,
+            Ordering::Relaxed,
+        );
     }
 
     fn write_snapshot_locked(&self, seq: u64, now: u64) {
@@ -175,7 +194,7 @@ impl SearchEngine {
                 store.len(),
                 started.elapsed().as_millis()
             ),
-            Err(err) => crate::log_info!("snapshot save failed: {err}"),
+            Err(err) => crate::log_warn!("snapshot save failed: kind={:?}", err.kind()),
         }
     }
 
@@ -188,7 +207,7 @@ impl SearchEngine {
             }
         }
         let now = Self::now_ms();
-        let Some(seq) = self.try_claim_save_slot(force, now) else {
+        let Some((seq, prev_last)) = self.try_claim_save_slot(force, now) else {
             return;
         };
         let me = Arc::clone(self);
@@ -196,7 +215,8 @@ impl SearchEngine {
             .name("filesearch-snapshot".to_string())
             .spawn(move || me.write_snapshot_locked(seq, now));
         if spawned.is_err() {
-            crate::log_info!("snapshot thread spawn failed");
+            self.rollback_save_slot(seq, now, prev_last);
+            crate::log_warn!("snapshot thread spawn failed");
         }
     }
 
@@ -209,7 +229,7 @@ impl SearchEngine {
             }
         }
         let now = Self::now_ms();
-        if let Some(seq) = self.try_claim_save_slot(true, now) {
+        if let Some((seq, _)) = self.try_claim_save_slot(true, now) {
             self.write_snapshot_locked(seq, now);
         }
     }
@@ -232,4 +252,34 @@ impl SearchEngine {
         }
         crate::hydrate::hydrate_paths(&store, paths, gen)
     }
+}
+
+/// 校验快照条目是否仍处于当前配置的授权根目录内且未被排除。
+fn entry_allowed_by_config(path: &str, cfg: &EngineConfig) -> bool {
+    let under_root = cfg.roots.iter().any(|root| {
+        let r = root.trim_end_matches(['/', '\\']);
+        let r = if r.is_empty() && root.starts_with('/') {
+            "/"
+        } else {
+            r
+        };
+        !r.is_empty() && crate::scanner::is_same_or_under(path, r)
+    });
+    if !under_root {
+        return false;
+    }
+    let excluded_by_path = cfg.exclude_paths.iter().any(|ex| {
+        let e = ex.trim_end_matches(['/', '\\']);
+        !e.is_empty() && crate::scanner::is_same_or_under(path, e)
+    });
+    if excluded_by_path {
+        return false;
+    }
+    // 检查路径中是否包含被排除的目录名。
+    for seg in path.split(['/', '\\']) {
+        if !seg.is_empty() && crate::blacklist::is_excluded_name(seg, &cfg.exclude_names) {
+            return false;
+        }
+    }
+    true
 }

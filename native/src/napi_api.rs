@@ -3,7 +3,57 @@ use crate::model::MatchRange;
 use crate::query::{SortField, SortSpec};
 use napi_derive_ohos::napi;
 use napi_ohos::bindgen_prelude::*;
+use std::path::{Component, Path};
 use std::sync::{Arc, OnceLock};
+
+const MAX_ROOTS: usize = 256;
+const MAX_EXCLUDES: usize = 1024;
+const MAX_PATH_LEN: usize = 4096;
+const MAX_NAME_LEN: usize = 512;
+const MAX_QUERY_LEN: usize = 1024;
+const MAX_SEARCH_LIMIT: usize = 2000;
+const MAX_EXTS: usize = 64;
+
+fn is_valid_abs_path(path: &str) -> bool {
+    if path.is_empty() || path.len() > MAX_PATH_LEN || path.contains('\0') {
+        return false;
+    }
+    let p = Path::new(path);
+    p.is_absolute() && !p.components().any(|c| matches!(c, Component::ParentDir))
+}
+
+fn sanitize_abs_paths(paths: Vec<String>, max_count: usize) -> Vec<String> {
+    paths
+        .into_iter()
+        .filter(|p| is_valid_abs_path(p))
+        .take(max_count)
+        .collect()
+}
+
+fn sanitize_exclude_names(names: Vec<String>) -> Vec<String> {
+    names
+        .into_iter()
+        .filter(|n| {
+            !n.is_empty()
+                && n.len() <= MAX_NAME_LEN
+                && !n.contains('\0')
+                && !n.contains('/')
+                && !n.contains('\\')
+        })
+        .take(MAX_EXCLUDES)
+        .collect()
+}
+
+fn truncate_str_utf8(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
 
 static ENGINE: OnceLock<Arc<SearchEngine>> = OnceLock::new();
 
@@ -100,10 +150,22 @@ fn start_scan(
     exclude_paths: Vec<String>,
     cache_dir: Option<String>,
 ) -> Result<()> {
+    let sanitized_cache = match cache_dir {
+        Some(dir) if dir.is_empty() => Some(dir),
+        Some(dir) if is_valid_abs_path(&dir) => Some(dir),
+        Some(_) => return Err(Error::from_reason("invalid cache_dir path")),
+        None => None,
+    };
+    let roots = sanitize_abs_paths(roots, MAX_ROOTS);
+    let exclude_names = sanitize_exclude_names(exclude_names);
+    let exclude_paths = sanitize_abs_paths(exclude_paths, MAX_EXCLUDES);
+
     let engine = engine();
-    engine.set_scan_config(roots, exclude_names, exclude_paths, cache_dir);
-    // start_scan 返回 Result：spawn 失败会转成 NAPI 错误，不再 panic 穿过 FFI。
-    engine.clone().start_scan().map_err(Error::from_reason)
+    // 单把写锁内原子更新配置并启动扫描；spawn 失败转 NAPI 错误，不 panic 穿过 FFI。
+    engine
+        .clone()
+        .update_and_start_scan(roots, exclude_names, exclude_paths, sanitized_cache)
+        .map_err(Error::from_reason)
 }
 
 /// 启动引擎。
@@ -141,7 +203,12 @@ pub fn flush_snapshot() {
 /// 懒加载目录树：只列一层子目录，blocked 已合并内置名单与用户名单。
 #[napi(js_name = "listSubdirs")]
 pub fn list_subdirs(path: String, limit: u32, exclude_names: Vec<String>) -> Vec<JsDirNode> {
-    crate::tree::list_subdirs(&path, limit as usize, &exclude_names)
+    if !is_valid_abs_path(&path) {
+        return Vec::new();
+    }
+    let limit = (limit as usize).min(crate::tree::MAX_TREE_LIMIT);
+    let exclude_names = sanitize_exclude_names(exclude_names);
+    crate::tree::list_subdirs(&path, limit, &exclude_names)
         .into_iter()
         .map(|node| JsDirNode {
             name: node.name,
@@ -163,10 +230,13 @@ pub fn list_subdirs(path: String, limit: u32, exclude_names: Vec<String>) -> Vec
 /// 为什么还要剥 `.` / `*`：用户从文件管理器看到 `报告.pdf`，直觉上会带点。
 /// 拒绝它等于让用户困惑，而清洗成本是零。清洗后如果只剩空串就丢弃。
 fn normalize_exts(exts: Vec<String>) -> Vec<String> {
-    let mut out: Vec<String> = Vec::with_capacity(exts.len());
+    let mut out: Vec<String> = Vec::with_capacity(exts.len().min(MAX_EXTS));
     for raw in exts {
         // 逐段拆：允许调用方传 `["pdf jpg"]` 或 `["pdf", "jpg"]` 两种形态。
         for piece in raw.split(|c: char| c.is_whitespace() || c == ',' || c == ';') {
+            if out.len() >= MAX_EXTS {
+                return out;
+            }
             let s = piece
                 .trim()
                 .to_ascii_lowercase()
@@ -202,8 +272,10 @@ pub fn search(
     let spec = SortSpec::new(SortField::from_u32(sort_field), sort_asc);
     // Option 是防御：ArkTS 传 undefined / 旧版本调用方少传参数时不该抛 ArrayExpected。
     let exts: Vec<String> = normalize_exts(exts.unwrap_or_default());
+    let query_str = truncate_str_utf8(&query, MAX_QUERY_LEN);
+    let limit = (limit as usize).min(MAX_SEARCH_LIMIT);
     // 结果、代数与状态快照出自同一次读锁，`count`/`scanning` 与本批命中严格原子一致。
-    let (result, snapshot) = engine().search(&query, type_mask, limit as usize, spec, &exts);
+    let (result, snapshot) = engine().search(query_str, type_mask, limit, spec, &exts);
     let hits: Vec<JsSearchHit> = result
         .hits
         .into_iter()
@@ -240,7 +312,8 @@ pub fn search(
 /// 同步而非回调：64 条 × 136µs ≈ 8.7ms，在帧预算内；且没有「回调回来时
 /// 列表已经变了」的竞态，UI 只需按 path 写回。
 #[napi(js_name = "hydratePaths")]
-pub fn hydrate_paths(paths: Vec<String>) -> Vec<JsFileMeta> {
+pub fn hydrate_paths(mut paths: Vec<String>) -> Vec<JsFileMeta> {
+    paths.truncate(crate::hydrate::HYDRATE_LIMIT);
     engine()
         .hydrate_paths(&paths)
         .into_iter()
@@ -327,5 +400,17 @@ mod tests {
     #[test]
     fn order_is_preserved() {
         assert_eq!(norm(&["docx jpg pdf"]), vec!["docx", "jpg", "pdf"]);
+    }
+
+    #[test]
+    fn path_validation_blocks_relative_and_traversal() {
+        use super::{is_valid_abs_path, truncate_str_utf8};
+        assert!(!is_valid_abs_path(""));
+        assert!(!is_valid_abs_path("relative/path"));
+        assert!(!is_valid_abs_path("/storage/../etc"));
+        assert!(!is_valid_abs_path("/storage/a\0b"));
+        #[cfg(unix)]
+        assert!(is_valid_abs_path("/storage/Users/currentUser/Documents"));
+        assert_eq!(truncate_str_utf8("你好世界", 7), "你好");
     }
 }

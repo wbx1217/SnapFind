@@ -21,6 +21,9 @@ mod platform {
     const LOG_APP: c_int = 0;
     /// `LogLevel`：DEBUG=3 / INFO=4 / WARN=5 / ERROR=6 / FATAL=7。
     const LEVEL_INFO: c_int = 4;
+    const LEVEL_WARN: c_int = 5;
+    #[allow(dead_code)]
+    const LEVEL_ERROR: c_int = 6;
 
     extern "C" {
         fn OH_LOG_Print(
@@ -63,21 +66,55 @@ mod platform {
     pub fn info(msg: &str) {
         log(LEVEL_INFO, msg);
     }
+
+    pub fn warn(msg: &str) {
+        log(LEVEL_WARN, msg);
+    }
+
+    #[allow(dead_code)]
+    pub fn error(msg: &str) {
+        log(LEVEL_ERROR, msg);
+    }
 }
 
 #[cfg(not(ohos_target))]
 mod platform {
     pub fn info(msg: &str) {
-        println!("[filesearch] {msg}");
+        println!("[filesearch][INFO] {msg}");
+    }
+
+    pub fn warn(msg: &str) {
+        eprintln!("[filesearch][WARN] {msg}");
+    }
+
+    pub fn error(msg: &str) {
+        eprintln!("[filesearch][ERROR] {msg}");
     }
 }
 
-pub use platform::info;
+#[allow(unused_imports)]
+pub use platform::{error, info, warn};
 
 /// 与 `println!` 同形的便捷宏，避免每个调用点都写 `format!`。
+/// 注意：所有日志消息均以 `%{public}s` 输出到 hilog，严禁传入用户路径或文件名。
 #[macro_export]
 macro_rules! log_info {
     ($($arg:tt)*) => {
         $crate::logging::info(&format!($($arg)*))
+    };
+}
+
+#[macro_export]
+macro_rules! log_warn {
+    ($($arg:tt)*) => {
+        $crate::logging::warn(&format!($($arg)*))
+    };
+}
+
+#[allow(unused_macros)]
+#[macro_export]
+macro_rules! log_error {
+    ($($arg:tt)*) => {
+        $crate::logging::error(&format!($($arg)*))
     };
 }

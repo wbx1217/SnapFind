@@ -9,6 +9,9 @@ pub struct DirNode {
     pub blocked: bool,
 }
 
+/// 单层目录树返回上限，防止 FFI 传入异常大 limit 导致无界内存分配。
+pub const MAX_TREE_LIMIT: usize = 4096;
+
 /// 只列一层子目录，供懒加载目录树使用。
 /// 一次 read_dir 即可拿到类型，不需要对每个条目额外 stat。
 ///
@@ -16,6 +19,7 @@ pub struct DirNode {
 /// 「先按原序截断再排序」会漏掉字典序最靠前的目录；而全量收集又会在超大目录
 /// 上占满内存。堆的内存上界是 `limit + 1`，同时保证结果真的是排序后的前 limit 条。
 pub fn list_subdirs(path: &str, limit: usize, exclude_names: &[String]) -> Vec<DirNode> {
+    let limit = limit.min(MAX_TREE_LIMIT);
     if limit == 0 {
         return Vec::new();
     }
@@ -24,8 +28,7 @@ pub fn list_subdirs(path: &str, limit: usize, exclude_names: &[String]) -> Vec<D
         return Vec::new();
     };
     // (排序键, 名字, 是否置灰)：元组按字典序比较，堆顶即「键最大」的那一项。
-    // 预分配容量封顶 4096，避免来自 FFI 的异常大 limit 触发溢出或 OOM abort。
-    let initial_cap = limit.min(4096).saturating_add(1);
+    let initial_cap = limit.saturating_add(1);
     let mut heap: BinaryHeap<(String, String, bool)> = BinaryHeap::with_capacity(initial_cap);
     let mut read_errors: usize = 0;
     for entry in entries {
@@ -49,18 +52,16 @@ pub fn list_subdirs(path: &str, limit: usize, exclude_names: &[String]) -> Vec<D
             continue;
         }
         let blocked = is_excluded_name(&name, exclude_names);
-        let key = name.to_lowercase();
+        // 与索引侧（IndexStore::name_lower）保持一致使用 ASCII 小写排序键。
+        let key = name.to_ascii_lowercase();
         heap.push((key, name, blocked));
         if heap.len() > limit {
             heap.pop(); // 淘汰当前键最大的一项，留下的始终是最靠前的 limit 个
         }
     }
     if read_errors > 0 {
-        crate::log_info!(
-            "list_subdirs {}: skipped {} unreadable entries",
-            path,
-            read_errors
-        );
+        // 不打印 path，避免用户目录名在 hilog 泄露。
+        crate::log_warn!("list_subdirs: skipped {} unreadable entries", read_errors);
     }
     // into_sorted_vec 已是按排序键升序，无需再排一次。
     heap.into_sorted_vec()

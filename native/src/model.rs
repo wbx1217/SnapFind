@@ -55,13 +55,16 @@ impl MetaCell {
             match self.seq.compare_exchange_weak(
                 s,
                 s.wrapping_add(1),
-                Ordering::Acquire,
+                Ordering::AcqRel,
                 Ordering::Relaxed,
             ) {
                 Ok(_) => break,
                 Err(next) => s = next,
             }
         }
+        // Release fence 确保后续 Relaxed 写 size/mtime 不会重排到奇数 seq 之前，
+        // 防止读者在 seq 变奇前读到半写入的数据。
+        std::sync::atomic::fence(Ordering::Release);
         self.size.store(size, Ordering::Relaxed);
         self.mtime.store(mtime, Ordering::Relaxed);
         self.state.store(pack_gen(gen), Ordering::Release);
@@ -69,7 +72,7 @@ impl MetaCell {
     }
 
     /// 标记「本轮已尝试过，但 stat 失败」，保留原有 size/mtime 不清零。
-    /// 若同一代次已被并发路径成功 verify，则成功胜出，不覆盖为 failed。
+    /// 若同一代次已被并发路径成功 verify，或已被更新代次处理过，则不覆盖为旧代 failed。
     pub fn mark_failed(&self, gen: u64) {
         let g = pack_gen(gen);
         if g == 0 {
@@ -78,6 +81,10 @@ impl MetaCell {
         let failed = g | FAILED_BIT;
         let mut cur = self.state.load(Ordering::Acquire);
         while cur != g {
+            let cur_gen = cur & GEN_MASK;
+            if cur_gen > g {
+                return;
+            }
             match self.state.compare_exchange_weak(
                 cur,
                 failed,
@@ -309,6 +316,7 @@ pub struct IndexBuilder {
     /// 仅发生 64-bit 哈希碰撞时才落入 `seen_overflow`。
     seen_in_dir: FxHashMap<(u32, u64), u32>,
     seen_overflow: FxHashMap<(u32, u64), Vec<u32>>,
+    dropped_overlong: usize,
 }
 
 impl IndexBuilder {
@@ -322,6 +330,7 @@ impl IndexBuilder {
             metas: Vec::with_capacity(est_entries),
             seen_in_dir: FxHashMap::with_capacity_and_hasher(est_entries, Default::default()),
             seen_overflow: FxHashMap::default(),
+            dropped_overlong: 0,
         }
     }
 
@@ -346,7 +355,11 @@ impl IndexBuilder {
         size: u64,
         mtime: i64,
     ) -> bool {
-        if name.is_empty() || name.len() > u16::MAX as usize {
+        if name.is_empty() {
+            return false;
+        }
+        if name.len() > u16::MAX as usize {
+            self.dropped_overlong += 1;
             return false;
         }
         if self.lower_arena.len() + name.len() > u32::MAX as usize {
@@ -472,7 +485,15 @@ impl IndexBuilder {
             }
         }
 
+        if self.dropped_overlong > 0 {
+            crate::log_warn!(
+                "index builder dropped {} entries with name > 65535 bytes",
+                self.dropped_overlong
+            );
+        }
+
         self.dirs.shrink_to_fit();
+        self.dir_by_path.shrink_to_fit();
         self.lower_arena.shrink_to_fit();
         self.orig_arena.shrink_to_fit();
         self.entries.shrink_to_fit();
@@ -584,15 +605,6 @@ pub struct SearchHit {
     pub ranges: Vec<MatchRange>,
 }
 
-/// 供快照解码等外部模块传递的扁平条目。
-#[derive(Debug)]
-pub struct RawEntry {
-    pub path: String,
-    pub kind: u32,
-    pub size: u64,
-    pub mtime: i64,
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -626,6 +638,12 @@ mod tests {
         assert!(cell.is_attempted(7), "attempted = verified || failed");
         assert_eq!(cell.load(), (1234, 999), "失败不清空已有的值");
         assert!(!cell.is_attempted(8), "换代后仍需重新尝试");
+
+        // 新代已 verify 后，旧代的 mark_failed 不得覆盖新代状态。
+        cell.store(2000, 1500, 9);
+        cell.mark_failed(8);
+        assert!(cell.is_verified(9));
+        assert!(!cell.is_failed(8));
     }
 
     #[test]

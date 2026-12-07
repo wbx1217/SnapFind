@@ -57,12 +57,16 @@ pub struct ScanJob {
 struct ScanErrors {
     walk: usize,
     no_name: usize,
+    non_utf8: usize,
+    depth_clamped: usize,
 }
 
 pub struct NamespaceStat {
     pub upsert: UpsertStat,
     pub errors_walk: usize,
     pub errors_no_name: usize,
+    pub errors_non_utf8: usize,
+    pub depth_clamped: usize,
     pub elapsed_ms: u128,
     pub total: usize,
     pub dirs: usize,
@@ -123,7 +127,7 @@ impl ScanJob {
             return;
         };
         crate::log_info!(
-            "namespace gen={} +{} ~{} ={} -{} dirs={} err(walk={} name={}) => {} in {}ms",
+            "namespace gen={} +{} ~{} ={} -{} dirs={} err(walk={} name={} utf8={} depth={}) => {} in {}ms",
             self.gen,
             ns.upsert.added,
             ns.upsert.updated,
@@ -132,6 +136,8 @@ impl ScanJob {
             ns.dirs,
             ns.errors_walk,
             ns.errors_no_name,
+            ns.errors_non_utf8,
+            ns.depth_clamped,
             ns.total,
             ns.elapsed_ms
         );
@@ -198,12 +204,18 @@ impl ScanJob {
         let mut walked_roots = 0usize;
         let mut seen_count = 0usize;
 
-        for root in &self.roots {
+        let normalized_roots = dedup_roots(&self.roots);
+
+        for root in &normalized_roots {
             if self.is_stale() {
                 return None;
             }
             let root_path = Path::new(root);
-            if !root_path.is_dir() {
+            // 用 symlink_metadata 检查 root 本身：不跟随符号链接 root，与 follow_links(false) 一致。
+            let is_real_dir = std::fs::symlink_metadata(root_path)
+                .map(|m| m.is_dir())
+                .unwrap_or(false);
+            if !is_real_dir {
                 errors.walk += 1;
                 continue;
             }
@@ -230,9 +242,16 @@ impl ScanJob {
                     continue;
                 };
                 let is_dir = walk_entry.file_type().is_dir();
+                if is_dir && walk_entry.depth() >= MAX_SCAN_DEPTH {
+                    errors.depth_clamped += 1;
+                }
                 let full_path = walk_entry.path();
-                let path_cow = full_path.to_string_lossy();
-                let (dir_str, name_str) = split_parent_name(path_cow.as_ref());
+                // 跳过非 UTF-8 路径，避免 lossy 替换为 U+FFFD 后 fstatat 永远找不到文件。
+                let Some(path_str) = full_path.to_str() else {
+                    errors.non_utf8 += 1;
+                    continue;
+                };
+                let (dir_str, name_str) = split_parent_name(path_str);
                 if name_str.is_empty() {
                     errors.no_name += 1;
                     continue;
@@ -310,6 +329,8 @@ impl ScanJob {
             upsert: stat,
             errors_walk: errors.walk,
             errors_no_name: errors.no_name,
+            errors_non_utf8: errors.non_utf8,
+            depth_clamped: errors.depth_clamped,
             elapsed_ms: started.elapsed().as_millis(),
             total,
             dirs,
@@ -470,14 +491,17 @@ impl ScanGuard {
 }
 
 /// 读一次 `symlink_metadata`，换算成 (size, mtime 秒)。
+/// 1970 年前的时间保留负值，与 Unix `fstatat` 的 `st_mtime` 语义一致。
 pub fn read_meta(path: &str) -> Option<(u64, i64)> {
     let meta = std::fs::symlink_metadata(path).ok()?;
     let size = meta.len();
     let mtime = meta
         .modified()
         .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_secs() as i64)
+        .map(|t| match t.duration_since(std::time::UNIX_EPOCH) {
+            Ok(d) => d.as_secs() as i64,
+            Err(e) => -(e.duration().as_secs() as i64),
+        })
         .unwrap_or(0);
     Some((size, mtime))
 }
@@ -501,10 +525,11 @@ fn stat_dir_chunk(
         return (0, 0, 0);
     }
     let dir_path = store.dir_path(dir_id);
-    // 带 O_DIRECTORY | O_NONBLOCK 打开目录，防止路径被替换为 FIFO 时阻塞扫描线程。
+    // 带 O_DIRECTORY | O_NONBLOCK | O_NOFOLLOW 打开目录：
+    // 防止路径被替换为 FIFO 阻塞或被替换为符号链接引发 TOCTOU。
     let Ok(dir_file) = std::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NONBLOCK)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NONBLOCK | libc::O_NOFOLLOW)
         .open(dir_path)
     else {
         // 父目录打不开（如沙箱未授权根的上一级目录）：回退全路径 symlink_metadata 兜底。
@@ -620,6 +645,49 @@ fn normalize_exclude_path(path: &str) -> &str {
     }
 }
 
+/// 规范化并去重扫描根目录：移除重复项和已被祖先目录覆盖的子目录，
+/// 避免父子 root 同时选中时重复遍历。
+fn dedup_roots(roots: &[String]) -> Vec<String> {
+    let mut cleaned: Vec<String> = roots
+        .iter()
+        .map(|r| {
+            let trimmed = r.trim_end_matches(['/', '\\']);
+            if trimmed.is_empty() && r.starts_with('/') {
+                "/".to_string()
+            } else if trimmed.is_empty() {
+                r.clone()
+            } else {
+                trimmed.to_string()
+            }
+        })
+        .filter(|r| !r.is_empty())
+        .collect();
+    // 按长度升序，保证祖先目录排在子目录之前。
+    cleaned.sort_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)));
+    let mut out: Vec<String> = Vec::with_capacity(cleaned.len());
+    for cand in cleaned {
+        let covered = out.iter().any(|parent| is_same_or_under(&cand, parent));
+        if !covered {
+            out.push(cand);
+        }
+    }
+    out
+}
+
+#[inline]
+pub(crate) fn is_same_or_under(path: &str, root: &str) -> bool {
+    if path == root {
+        return true;
+    }
+    if root == "/" {
+        return path.starts_with('/');
+    }
+    let Some(rest) = path.strip_prefix(root) else {
+        return false;
+    };
+    rest.starts_with('/') || rest.starts_with('\\')
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -695,5 +763,17 @@ mod tests {
         assert_eq!(s2.metas[idx3].load().0, 4, "新增文件必须被校准");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dedup_roots_collapses_duplicates_and_nested_children() {
+        let out = dedup_roots(&[
+            "/a/b/c".to_string(),
+            "/a/b/".to_string(),
+            "/a/b".to_string(),
+            "/a/bc".to_string(),
+            "/x".to_string(),
+        ]);
+        assert_eq!(out, vec!["/x", "/a/b", "/a/bc"]);
     }
 }

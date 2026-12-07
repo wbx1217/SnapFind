@@ -284,6 +284,31 @@ pub fn search(
     // 长 token 选择性更高（中文单字 3B、长词更稀有），放最前面能最快短路。
     tokens.sort_by_key(|a| std::cmp::Reverse(a.len()));
 
+    // 防御直接调用 Rust API 时传入未归一化的后缀（如 "PDF" / ".pdf"）。
+    // 若已全部归一化（来自 FFI 边界），零分配直接借用；保留空串语义（非空列表中的空串不匹配任何文件）。
+    let normalized_owned: Vec<String>;
+    let exts: &[String] = if exts.iter().any(|e| {
+        e.starts_with('.')
+            || e.starts_with('*')
+            || e.ends_with('.')
+            || e.bytes()
+                .any(|b| b.is_ascii_uppercase() || b.is_ascii_whitespace())
+    }) {
+        normalized_owned = exts
+            .iter()
+            .map(|e| {
+                e.trim()
+                    .to_ascii_lowercase()
+                    .trim_start_matches(['*', '.'])
+                    .trim_end_matches('.')
+                    .to_string()
+            })
+            .collect();
+        &normalized_owned
+    } else {
+        exts
+    };
+
     let n = store.len();
     let limit = limit.min(n);
     let mut total_matched = 0usize;

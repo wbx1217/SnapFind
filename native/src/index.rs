@@ -1,4 +1,4 @@
-use crate::model::{IndexBuilder, IndexStore, RawEntry};
+use crate::model::IndexStore;
 use crate::query::{self, SortSpec};
 use parking_lot::RwLock;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -174,7 +174,7 @@ impl FileIndex {
         }
         let total = new_store.len();
         let arc = Arc::new(new_store);
-        guard.store = Arc::clone(&arc);
+        let old_store = std::mem::replace(&mut guard.store, Arc::clone(&arc));
         guard.scanning = false;
         guard.calibrating = total > 0;
         guard.meta_total = total;
@@ -182,6 +182,9 @@ impl FileIndex {
         if changed {
             self.bump_revision();
         }
+        drop(guard);
+        // 在写锁外释放旧索引，避免释放数十 MB 时阻塞并发搜索读锁。
+        drop(old_store);
         Some(arc)
     }
 
@@ -216,20 +219,18 @@ impl FileIndex {
     /// 冷启动从快照恢复条目。所有条目的 `state` 为 0（草稿态）。
     /// 仅当索引仍处于初始空态（未开始扫描/校准且未建立过索引）时才写入，
     /// 防止并发 `start_scan` 时慢速磁盘恢复覆盖已提交的新索引。
-    pub fn restore(&self, entries: Vec<RawEntry>) -> bool {
-        let mut builder = IndexBuilder::with_capacity(entries.len());
-        for e in entries {
-            builder.push_path(&e.path, e.kind, e.size, e.mtime);
-        }
-        let store = Arc::new(builder.finish());
+    pub fn restore(&self, store: IndexStore) -> bool {
+        let store = Arc::new(store);
         let mut guard = self.data.write();
         if !guard.store.is_empty() || guard.scanning || guard.calibrating || guard.generation != 0 {
             return false;
         }
         guard.meta_total = store.len();
         self.meta_done.store(0, Ordering::Relaxed);
-        guard.store = store;
+        let old_store = std::mem::replace(&mut guard.store, store);
         self.bump_revision();
+        drop(guard);
+        drop(old_store);
         true
     }
 
@@ -260,6 +261,7 @@ impl FileIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::IndexBuilder;
     use std::sync::{Arc as StdArc, Barrier};
     use std::thread;
 

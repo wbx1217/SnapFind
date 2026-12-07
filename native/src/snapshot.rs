@@ -28,7 +28,7 @@
 //! 为什么存 path 不存 name：name 就是 path 最后一段，加载时 rsplit 还原即可，
 //! 208k 次 rsplit 约 10ms，换来快照小约 30%。
 
-use crate::model::{IndexStore, RawEntry};
+use crate::model::{split_parent_name, IndexBuilder, IndexStore};
 use std::fs;
 use std::io::Write;
 use std::path::Path;
@@ -44,11 +44,11 @@ const ENTRY_FIXED: usize = 24;
 /// 快照文件名。放在应用沙箱的 cache 目录（ext4/f2fs），不能放 hmdfs。
 pub const SNAPSHOT_FILE: &str = "filesearch-index.snap";
 
-/// 加载结果。
+/// 加载结果：直接构建成紧凑 `IndexStore`，消除中间 `Vec<RawEntry>` 的几十万次 `String` 分配。
 pub struct Loaded {
-    pub entries: Vec<RawEntry>,
-    /// 与当前配置算出的 hash 是否一致。不一致**不丢弃**——靠后续扫描删掉越界条目，
-    /// 比「丢快照 + 全量重建」体验好得多。这里只用于日志。
+    pub store: IndexStore,
+    /// 与当前配置算出的 hash 是否一致。不一致**不丢弃**——按调用方谓词过滤后恢复，
+    /// 比「丢快照 + 全量重建」体验好得多。
     pub config_matches: bool,
 }
 
@@ -68,10 +68,12 @@ pub fn save(
     let mut payload: Vec<u8> = Vec::with_capacity(order.len() * 36);
     let mut prev_path = String::new();
     let mut written: u32 = 0;
+    let mut dropped_overlong: usize = 0;
 
     for idx in order {
         let cur_path = store.full_path(idx);
         if cur_path.len() > u16::MAX as usize {
+            dropped_overlong += 1;
             continue;
         }
         let (size, mtime) = store.metas[idx].load();
@@ -87,6 +89,13 @@ pub fn save(
         payload.extend_from_slice(suffix);
         prev_path = cur_path;
         written = written.saturating_add(1);
+    }
+
+    if dropped_overlong > 0 {
+        crate::log_warn!(
+            "snapshot save dropped {} entries with path > 65535 bytes",
+            dropped_overlong
+        );
     }
 
     let crc = crc32(&payload);
@@ -140,15 +149,51 @@ pub fn save(
         let _ = fs::remove_file(&tmp);
         return Err(err);
     }
+    // rename 后 fsync 父目录，降低断电丢失目录项的风险（部分文件系统不支持则忽略）。
+    #[cfg(unix)]
+    if let Some(parent) = path.parent() {
+        if let Ok(dir) = fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
+    }
     Ok(())
 }
 
-/// 读快照。任何异常（不存在 / magic 不对 / 版本不符 / CRC 失败 / 长度异常）
-/// 一律返回 `None`，由调用方当作「没有快照」静默重建。
+/// 清理崩溃遗留的快照临时文件（`filesearch-index.snap.*.tmp`）。
+pub fn cleanup_stale_temps(snap_path: &Path) {
+    let Some(parent) = snap_path.parent() else {
+        return;
+    };
+    let Ok(entries) = fs::read_dir(parent) else {
+        return;
+    };
+    let prefix = "filesearch-index.snap.";
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if name_str.starts_with(prefix) && name_str.ends_with(".tmp") {
+            if fs::remove_file(entry.path()).is_ok() {
+                removed += 1;
+            }
+        }
+    }
+    if removed > 0 {
+        crate::log_info!("cleaned up {} stale snapshot temp files", removed);
+    }
+}
+
+/// 读快照并直接解码进 `IndexStore`（全程复用单块 `scratch`，零临时 `String` 分配）。
 ///
-/// 这里刻意不返回错误详情给上层：对用户来说「快照坏了」和「没有快照」
-/// 是同一件事，都是慢一点启动，不需要打扰他。
-pub fn load(path: &Path, config_hash: u64) -> Option<Loaded> {
+/// 任何异常（不存在 / magic 不对 / 版本不符 / flags 非零 / CRC 失败 / 长度异常）
+/// 一律返回 `None`，由调用方当作「没有快照」静默重建。
+/// 当配置指纹不匹配时，仅保留 `allow_on_mismatch(path)` 为 `true` 的条目。
+pub fn load_filtered<F>(path: &Path, config_hash: u64, mut allow_on_mismatch: F) -> Option<Loaded>
+where
+    F: FnMut(&str) -> bool,
+{
     let buf = fs::read(path).ok()?;
     if buf.len() < HEADER_SIZE + FOOTER_SIZE {
         return None;
@@ -158,6 +203,10 @@ pub fn load(path: &Path, config_hash: u64) -> Option<Loaded> {
     }
     let version = u16::from_le_bytes([buf[4], buf[5]]);
     if version != VERSION {
+        return None;
+    }
+    let flags = u16::from_le_bytes([buf[6], buf[7]]);
+    if flags != 0 {
         return None;
     }
     let count = u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]) as usize;
@@ -181,6 +230,7 @@ pub fn load(path: &Path, config_hash: u64) -> Option<Loaded> {
         return None;
     }
     let stored_hash = u64::from_le_bytes(buf[payload_end..].try_into().ok()?);
+    let config_matches = stored_hash == config_hash;
 
     // 双保险：即使 CRC 被同时伪造/碰撞，也绝不让 count 触发超大分配。
     // 每条至少占 ENTRY_FIXED 字节，所以这个上界恒成立。
@@ -189,9 +239,12 @@ pub fn load(path: &Path, config_hash: u64) -> Option<Loaded> {
         return None;
     }
 
-    // 解码。用一块复用的 scratch 拼路径，避免每条都分配中间 String。
-    let mut entries: Vec<RawEntry> = Vec::with_capacity(count);
+    // 直接解码进 IndexBuilder，全程只复用 scratch；同时利用快照有序特性缓存上一目录 ID，
+    // 跳过 95%+ 的 dir_by_path 哈希查表。
+    let mut builder = IndexBuilder::with_capacity(count);
     let mut scratch = String::with_capacity(256);
+    let mut last_dir = String::with_capacity(128);
+    let mut last_dir_id: u32 = u32::MAX;
     let mut cursor = 0usize;
 
     for _ in 0..count {
@@ -219,22 +272,34 @@ pub fn load(path: &Path, config_hash: u64) -> Option<Loaded> {
         scratch.truncate(prefix_len);
         scratch.push_str(suffix);
 
-        let (_, name) = crate::model::split_parent_name(scratch.as_str());
+        if !config_matches && !allow_on_mismatch(scratch.as_str()) {
+            continue;
+        }
+        let (dir, name) = split_parent_name(scratch.as_str());
         if name.is_empty() {
             continue;
         }
-        entries.push(RawEntry {
-            path: scratch.clone(),
-            kind,
-            size,
-            mtime,
-        });
+        let parent_id = if last_dir_id != u32::MAX && last_dir == dir {
+            last_dir_id
+        } else {
+            let id = builder.intern_dir(dir);
+            last_dir.clear();
+            last_dir.push_str(dir);
+            last_dir_id = id;
+            id
+        };
+        builder.push_in_dir(parent_id, name, kind, size, mtime);
     }
 
     Some(Loaded {
-        entries,
-        config_matches: stored_hash == config_hash,
+        store: builder.finish(),
+        config_matches,
     })
+}
+
+#[cfg(test)]
+pub fn load(path: &Path, config_hash: u64) -> Option<Loaded> {
+    load_filtered(path, config_hash, |_| true)
 }
 
 /// 计算两个字符串的公共前缀字节数，结果保证落在 char 边界上。
@@ -331,13 +396,15 @@ mod tests {
         save(&file, &store, 42, 12345).unwrap();
 
         let loaded = load(&file, 42).expect("应能读回");
-        assert_eq!(loaded.entries.len(), 3);
+        assert_eq!(loaded.store.len(), 3);
         assert!(loaded.config_matches);
 
-        let paths: Vec<&str> = loaded.entries.iter().map(|e| e.path.as_str()).collect();
+        let paths: Vec<String> = (0..loaded.store.len())
+            .map(|i| loaded.store.full_path(i))
+            .collect();
         assert_eq!(paths, vec!["/a/b/one.txt", "/a/b/two.txt", "/a/c/中文.pdf"]);
-        assert_eq!((loaded.entries[0].size, loaded.entries[0].mtime), (11, 100));
-        assert_eq!((loaded.entries[2].size, loaded.entries[2].mtime), (33, 300));
+        assert_eq!(loaded.store.metas[0].load(), (11, 100));
+        assert_eq!(loaded.store.metas[2].load(), (33, 300));
         let _ = fs::remove_dir_all(file.parent().unwrap());
     }
 
@@ -349,7 +416,7 @@ mod tests {
 
         let loaded = load(&file, 1).unwrap();
         let idx = crate::index::FileIndex::new();
-        idx.restore(loaded.entries);
+        idx.restore(loaded.store);
         let restored = idx.current_store();
         for gen in 0..3u64 {
             assert!(!restored.metas[0].is_verified(gen));
@@ -389,10 +456,12 @@ mod tests {
     #[test]
     fn config_mismatch_still_loads() {
         let file = scratch("config");
-        save(&file, &store_of(&[("/a/x.txt", 1, 1)]), 111, 0).unwrap();
-        let loaded = load(&file, 999).expect("配置变了也要能加载");
+        save(&file, &store_of(&[("/a/x.txt", 1, 1), ("/b/y.txt", 2, 2)]), 111, 0).unwrap();
+        let loaded = load_filtered(&file, 999, |p| p.starts_with("/a/"))
+            .expect("配置变了也要能按过滤条件加载");
         assert!(!loaded.config_matches);
-        assert_eq!(loaded.entries.len(), 1);
+        assert_eq!(loaded.store.len(), 1);
+        assert_eq!(loaded.store.full_path(0), "/a/x.txt");
         let _ = fs::remove_dir_all(file.parent().unwrap());
     }
 
@@ -430,7 +499,7 @@ mod tests {
         let file = scratch("empty");
         save(&file, &IndexStore::empty(), 7, 7).unwrap();
         let loaded = load(&file, 7).expect("空快照也要能读");
-        assert!(loaded.entries.is_empty());
+        assert!(loaded.store.is_empty());
         let _ = fs::remove_dir_all(file.parent().unwrap());
     }
 
@@ -447,9 +516,9 @@ mod tests {
         save(&file, &b.finish(), 0, 0).unwrap();
 
         let loaded = load(&file, 0).expect("有超长条目时仍应能读回");
-        assert_eq!(loaded.entries.len(), 1);
-        assert_eq!(loaded.entries[0].path, "/a/normal.txt");
-        assert_eq!((loaded.entries[0].size, loaded.entries[0].mtime), (1, 1));
+        assert_eq!(loaded.store.len(), 1);
+        assert_eq!(loaded.store.full_path(0), "/a/normal.txt");
+        assert_eq!(loaded.store.metas[0].load(), (1, 1));
         let _ = fs::remove_dir_all(file.parent().unwrap());
     }
 
@@ -477,8 +546,8 @@ mod tests {
         let ok = scratch("badprefix_ok");
         save(&ok, &store, 0, 0).unwrap();
         let loaded = load(&ok, 0).expect("合法快照应能读回");
-        assert_eq!(loaded.entries.len(), 2);
-        assert!(loaded.entries.iter().any(|e| e.path == "/a/年度报告.pdf"));
+        assert_eq!(loaded.store.len(), 2);
+        assert!(loaded.store.find_by_path("/a/年度报告.pdf").is_some());
 
         let _ = fs::remove_dir_all(file.parent().unwrap());
         let _ = fs::remove_dir_all(ok.parent().unwrap());
@@ -517,7 +586,7 @@ mod tests {
             }
         });
         let loaded = load(&file, 0).expect("并发写后仍应有完整快照");
-        assert_eq!(loaded.entries.len(), 1);
+        assert_eq!(loaded.store.len(), 1);
         let _ = fs::remove_dir_all(file.parent().unwrap());
     }
 }
