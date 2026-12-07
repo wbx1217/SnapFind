@@ -6,6 +6,7 @@ import { kindSymbol, kindSymbolColors } from '../common/util/FileKindIcon';
 import { buildHighlightSegments } from '../common/util/HighlightUtils';
 import { ResultItem } from '../data/model/ResultItem';
 import { FileActionService } from '../data/service/FileActionService';
+import { ResultContextMenu } from './ResultContextMenu';
 
 const HOVER_FADE_IN_MS: number = 80;
 /** 仅对首屏视口内前 14 条应用错峰入场动效，超出首屏的滚动复用行零延迟，保证 120Hz 满帧滚动。 */
@@ -23,9 +24,15 @@ const STAGGER_DURATION_MS: number = 200;
 export struct ResultRow {
   @Require @Param item: ResultItem;
   @Param selected: boolean = false;
+  @Param hideDivider: boolean = false;
+  @Param contextMenuFocused: boolean = false;
+  @Param contextMenuDimmed: boolean = false;
   @Param rowIndex: number = 0;
   @Param animBatch: number = 0;
   @Event onSelect: () => void = (): void => {};
+  @Event onHoverChanged: (hovered: boolean) => void = (): void => {};
+  @Event onContextMenuOpen: (path: string) => void = (): void => {};
+  @Event onContextMenuClose: (path: string) => void = (): void => {};
 
   @Local hovered: boolean = false;
   @Local enterScale: number = 1;
@@ -33,6 +40,7 @@ export struct ResultRow {
   @Local enterOffsetY: number = 0;
   private lastClickAt: number = 0;
   private animTimer: number = -1;
+  private activeMenuPath: string = '';
 
   aboutToAppear(): void {
     this.playEntrance();
@@ -43,6 +51,11 @@ export struct ResultRow {
       clearTimeout(this.animTimer);
       this.animTimer = -1;
     }
+    if (this.activeMenuPath.length > 0) {
+      const closingPath: string = this.activeMenuPath;
+      this.activeMenuPath = '';
+      this.onContextMenuClose(closingPath);
+    }
   }
 
   @Monitor('item', 'animBatch')
@@ -50,7 +63,10 @@ export struct ResultRow {
     const itemChanged: boolean = monitor.value('item') !== undefined;
     const batchChanged: boolean = monitor.value('animBatch') !== undefined;
     if (itemChanged) {
-      this.hovered = false;
+      if (this.hovered) {
+        this.hovered = false;
+        this.onHoverChanged(false);
+      }
       this.lastClickAt = 0;
     }
     if (batchChanged) {
@@ -111,60 +127,60 @@ export struct ResultRow {
     }
   }
 
-  private async openNow(): Promise<void> {
-    if (this.item.failed || !FileActionService.fileExists(this.item.path)) {
-      this.showToast(this.item.isFolder ? '文件夹不存在，可能已被移动或删除' : '文件不存在，可能已被移动或删除');
+  private async openNow(target: ResultItem = this.item): Promise<void> {
+    if (target.failed || !FileActionService.fileExists(target.path)) {
+      this.showToast(target.isFolder ? '文件夹不存在，可能已被移动或删除' : '文件不存在，可能已被移动或删除');
       return;
     }
     const context: common.UIAbilityContext = this.getUIContext().getHostContext() as common.UIAbilityContext;
-    const ok: boolean = await FileActionService.openFile(context, this.item.path, this.item.isFolder);
+    const ok: boolean = await FileActionService.openFile(context, target.path, target.isFolder);
     if (!ok) {
-      this.showToast(this.item.isFolder ? '打开文件夹失败' : '未找到可打开此文件的应用');
+      this.showToast(target.isFolder ? '打开文件夹失败' : '未找到可打开此文件的应用');
     }
   }
 
-  private async previewNow(): Promise<void> {
-    if (this.item.isFolder) {
+  private async previewNow(target: ResultItem = this.item): Promise<void> {
+    if (target.isFolder) {
       return;
     }
-    if (this.item.failed || !FileActionService.fileExists(this.item.path)) {
+    if (target.failed || !FileActionService.fileExists(target.path)) {
       this.showToast('文件不存在，可能已被移动或删除');
       return;
     }
     const context: common.UIAbilityContext = this.getUIContext().getHostContext() as common.UIAbilityContext;
-    const ok: boolean = await FileActionService.previewFile(context, this.item.path, this.item.hit.name);
+    const ok: boolean = await FileActionService.previewFile(context, target.path, target.hit.name);
     if (!ok) {
       this.showToast('该文件类型暂不支持系统快速预览');
     }
   }
 
-  private async locateNow(): Promise<void> {
-    if (this.item.failed || !FileActionService.fileExists(this.item.path)) {
-      this.showToast(this.item.isFolder ? '文件夹不存在，可能已被移动或删除' : '文件不存在，可能已被移动或删除');
+  private async locateNow(target: ResultItem = this.item): Promise<void> {
+    if (target.failed || !FileActionService.fileExists(target.path)) {
+      this.showToast(target.isFolder ? '文件夹不存在，可能已被移动或删除' : '文件不存在，可能已被移动或删除');
       return;
     }
     const context: common.UIAbilityContext = this.getUIContext().getHostContext() as common.UIAbilityContext;
-    const ok: boolean = await FileActionService.locateParent(context, this.item.path, this.item.isFolder);
+    const ok: boolean = await FileActionService.locateParent(context, target.path, target.isFolder);
     if (!ok) {
       this.showToast('打开所在目录失败');
     }
   }
 
-  private async copyPathNow(): Promise<void> {
-    const ok: boolean = await FileActionService.copyPath(this.item.path);
+  private async copyPathNow(target: ResultItem = this.item): Promise<void> {
+    const ok: boolean = await FileActionService.copyPath(target.path);
     this.showToast(ok ? '已复制文件路径' : '复制路径失败');
   }
 
-  private async shareNow(): Promise<void> {
-    if (this.item.isFolder) {
+  private async shareNow(target: ResultItem = this.item): Promise<void> {
+    if (target.isFolder) {
       return;
     }
-    if (this.item.failed || !FileActionService.fileExists(this.item.path)) {
+    if (target.failed || !FileActionService.fileExists(target.path)) {
       this.showToast('文件不存在，可能已被移动或删除');
       return;
     }
     const context: common.UIAbilityContext = this.getUIContext().getHostContext() as common.UIAbilityContext;
-    const ok: boolean = await FileActionService.shareFile(context, this.item.path, this.item.hit.name);
+    const ok: boolean = await FileActionService.shareFile(context, target.path, target.hit.name);
     if (!ok) {
       this.showToast('拉起系统分享失败');
     }
@@ -172,32 +188,30 @@ export struct ResultRow {
 
   @Builder
   private rowContextMenu() {
-    Menu() {
-      MenuItem({ content: this.item.isFolder ? '打开文件夹' : '打开文件' })
-        .onClick(() => {
-          this.openNow();
-        })
-      if (!this.item.isFolder) {
-        MenuItem({ content: '快速预览' })
-          .onClick(() => {
-            this.previewNow();
-          })
-      }
-      MenuItem({ content: '在文件管理器中定位' })
-        .onClick(() => {
-          this.locateNow();
-        })
-      MenuItem({ content: '复制文件路径' })
-        .onClick(() => {
-          this.copyPathNow();
-        })
-      if (!this.item.isFolder) {
-        MenuItem({ content: '分享' })
-          .onClick(() => {
-            this.shareNow();
-          })
-      }
-    }
+    // 通过按值传参快照菜单弹出时的目标项，防止动效窗口内后台扫描复用行节点导致误操作其他文件。
+    this.rowContextMenuFor(this.item)
+  }
+
+  @Builder
+  private rowContextMenuFor(target: ResultItem) {
+    ResultContextMenu({
+      isFolder: target.isFolder,
+      onOpen: () => {
+        this.openNow(target);
+      },
+      onPreview: () => {
+        this.previewNow(target);
+      },
+      onLocate: () => {
+        this.locateNow(target);
+      },
+      onCopyPath: () => {
+        this.copyPathNow(target);
+      },
+      onShare: () => {
+        this.shareNow(target);
+      },
+    })
   }
 
   build() {
@@ -254,29 +268,45 @@ export struct ResultRow {
       .padding({ left: AppSpace.md, right: AppSpace.md })
       .borderRadius(10)
       .backgroundColor(
-        this.selected
-          ? AppColor.select
-          : (this.hovered ? AppColor.hover : Color.Transparent)
+        this.contextMenuFocused || this.selected
+          ? AppColor.rowSelected
+          : (this.hovered ? AppColor.rowHover : Color.Transparent)
       )
       .border({
-        width: this.selected ? 0.6 : 0,
-        color: this.selected ? AppColor.selectBorder : Color.Transparent,
+        width: this.contextMenuFocused || this.selected ? 0.6 : 0,
+        color: this.contextMenuFocused || this.selected ? AppColor.glassBorder : Color.Transparent,
       })
+      .shadow(this.contextMenuFocused ? {
+        radius: 12,
+        color: 'rgba(15, 23, 42, 0.08)',
+        offsetY: 3,
+      } : (this.selected ? {
+        radius: 6,
+        color: 'rgba(15, 23, 42, 0.045)',
+        offsetY: 1,
+      } : {
+        radius: 0,
+        color: Color.Transparent,
+        offsetY: 0,
+      }))
+      .scale(this.contextMenuFocused ? { x: 1.009, y: 1.009 } : { x: 1, y: 1 })
 
-      if (this.item.showDivider && !this.selected) {
-        Divider()
-          .width('100%')
-          .strokeWidth(0.5)
-          .color(AppColor.divider)
-          .margin({ left: 52, right: AppSpace.md })
-      }
+      Divider()
+        .width('100%')
+        .strokeWidth(0.5)
+        .color(AppColor.divider)
+        .margin({ left: 52, right: AppSpace.md })
+        .opacity(this.item.showDivider && !this.hideDivider ? 1 : 0)
+        .animation({ duration: 90, curve: Curve.EaseOut })
     }
     .width('100%')
     .padding({ left: 8, right: 16 })
+    .zIndex(this.contextMenuFocused ? 2 : 0)
     .scale({ x: this.enterScale, y: this.enterScale })
-    .opacity(this.enterOpacity)
+    .opacity(this.enterOpacity * (this.contextMenuDimmed ? 0.48 : 1))
     .translate({ y: this.enterOffsetY })
     .onHover((isHover: boolean) => {
+      this.onHoverChanged(isHover);
       if (!isHover) {
         this.hovered = false;
         return;
@@ -300,8 +330,18 @@ export struct ResultRow {
       }
     })
     .bindContextMenu(this.rowContextMenu(), ResponseType.RightClick, {
+      borderRadius: 12,
       aboutToAppear: () => {
+        this.activeMenuPath = this.item.path;
         this.onSelect();
+        this.onContextMenuOpen(this.activeMenuPath);
+      },
+      aboutToDisappear: () => {
+        const closingPath: string = this.activeMenuPath;
+        this.activeMenuPath = '';
+        if (closingPath.length > 0) {
+          this.onContextMenuClose(closingPath);
+        }
       },
     })
   }

@@ -3,6 +3,22 @@
     {
       "name": "start_window_background",
       "value": "#000000"
+    },
+    {
+      "name": "row_hover_bg",
+      "value": "#17FFFFFF"
+    },
+    {
+      "name": "row_selected_bg",
+      "value": "#26FFFFFF"
+    },
+    {
+      "name": "row_glass_border",
+      "value": "#29FFFFFF"
+    },
+    {
+      "name": "menu_pill_bg",
+      "value": "#22FFFFFF"
     }
   ]
 }

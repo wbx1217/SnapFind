@@ -99,7 +99,9 @@ export struct SearchSidebar {
     .width(this.sidebarWidth)
     .height('100%')
     .padding(AppSpace.md)
-    .backgroundBlurStyle(BlurStyle.COMPONENT_THICK)
+    .backgroundBlurStyle(BlurStyle.COMPONENT_THICK, {
+      policy: BlurStyleActivePolicy.ALWAYS_ACTIVE,
+    })
     .border({ width: { right: 0.5 }, color: { right: AppColor.cardBorder } })
   }
 

@@ -653,7 +653,9 @@ struct Index {
         .width('100%')
         .height(56)
         .padding({ left: AppSpace.lg, right: AppSpace.lg })
-        .backgroundBlurStyle(BlurStyle.COMPONENT_THICK)
+        .backgroundBlurStyle(BlurStyle.COMPONENT_THICK, {
+          policy: BlurStyleActivePolicy.ALWAYS_ACTIVE,
+        })
         .border({ width: { bottom: 0.5 }, color: { bottom: AppColor.cardBorder } })
 
         // 主体三栏工作区（撑满剩余全部高度，左右侧栏带推拉滑入/滑出动效）

@@ -23,8 +23,13 @@ export struct ResultList {
   @Event onRequestAuth: () => void = (): void => {};
   @Event onRowInteract: () => void = (): void => {};
 
+  @Local hoveredIndex: number = -1;
+  @Local contextMenuPath: string = '';
+
   @Monitor('scrollResetToken')
   onScrollReset(): void {
+    this.hoveredIndex = -1;
+    this.contextMenuPath = '';
     try {
       this.listScroller.scrollToIndex(0);
     } catch (err) {
@@ -33,6 +38,25 @@ export struct ResultList {
     }
     // 列表已在 index 0 时 scrollToIndex(0) 不会触发 onScrollIndex，这里主动水合新首屏。
     this.vm.hydrateVisible(0, VISIBLE_GUESS);
+  }
+
+  /** 判断第 index 行下方的分割线是否应隐藏：自身或下一行处于选中/悬停/右键聚光灯态时同时消隐。 */
+  private hideDividerAfter(index: number): boolean {
+    if (this.isRowHighlighted(index)) {
+      return true;
+    }
+    return this.isRowHighlighted(index + 1);
+  }
+
+  private isRowHighlighted(index: number): boolean {
+    if (index < 0 || index >= this.vm.hits.length) {
+      return false;
+    }
+    if (index === this.hoveredIndex && this.contextMenuPath.length === 0) {
+      return true;
+    }
+    const path: string = this.vm.hits[index].path;
+    return path === this.vm.selectedPath || (this.contextMenuPath.length > 0 && path === this.contextMenuPath);
   }
 
   private hasActiveFilter(): boolean {
@@ -224,11 +248,41 @@ export struct ResultList {
                 ResultRow({
                   item: ri.item,
                   selected: ri.item.path === this.vm.selectedPath,
+                  hideDivider: this.hideDividerAfter(ri.index),
+                  contextMenuFocused: this.contextMenuPath.length > 0 && ri.item.path === this.contextMenuPath,
+                  contextMenuDimmed: this.contextMenuPath.length > 0 && ri.item.path !== this.contextMenuPath,
                   rowIndex: ri.index,
                   animBatch: this.vm.animBatch,
                   onSelect: () => {
                     this.onRowInteract();
                     this.vm.selectItem(ri.item);
+                  },
+                  onHoverChanged: (hovered: boolean) => {
+                    if (hovered) {
+                      this.hoveredIndex = ri.index;
+                    } else if (this.hoveredIndex === ri.index) {
+                      this.hoveredIndex = -1;
+                    }
+                  },
+                  onContextMenuOpen: (path: string) => {
+                    this.hoveredIndex = -1;
+                    this.getUIContext().animateTo({
+                      duration: 160,
+                      curve: Curve.EaseOut,
+                    }, () => {
+                      this.contextMenuPath = path;
+                    });
+                  },
+                  onContextMenuClose: (path: string) => {
+                    if (this.contextMenuPath !== path) {
+                      return;
+                    }
+                    this.getUIContext().animateTo({
+                      duration: 150,
+                      curve: Curve.EaseOut,
+                    }, () => {
+                      this.contextMenuPath = '';
+                    });
                   },
                 })
               }
@@ -240,6 +294,11 @@ export struct ResultList {
         .layoutWeight(1)
         .padding({ top: 4, bottom: 4 })
         .maintainVisibleContentPosition(true)
+        .onHover((isHover: boolean) => {
+          if (!isHover) {
+            this.hoveredIndex = -1;
+          }
+        })
         .onScrollIndex((start: number, end: number) => {
           this.vm.hydrateVisible(start, end);
         })
@@ -251,7 +310,9 @@ export struct ResultList {
     .width('100%')
     .layoutWeight(1)
     .borderRadius(16)
-    .backgroundBlurStyle(BlurStyle.COMPONENT_ULTRA_THICK)
+    .backgroundBlurStyle(BlurStyle.COMPONENT_ULTRA_THICK, {
+      policy: BlurStyleActivePolicy.ALWAYS_ACTIVE,
+    })
     .border({ width: 0.6, color: AppColor.cardBorder })
     .clip(true)
   }

@@ -71,6 +71,14 @@ export class AppColor {
   static readonly select: ResourceStr = 'rgba(10, 89, 247, 0.085)';
   /** 选中细边高光 */
   static readonly selectBorder: ResourceStr = 'rgba(10, 89, 247, 0.22)';
+  /** 搜索结果行中性悬停底（深浅色双模式独立校准） */
+  static readonly rowHover: ResourceStr = $r('app.color.row_hover_bg');
+  /** 搜索结果行中性玻璃选中/聚焦底（深浅色双模式独立校准） */
+  static readonly rowSelected: ResourceStr = $r('app.color.row_selected_bg');
+  /** 中性磨砂玻璃细高光描边（深浅色双模式独立校准） */
+  static readonly glassBorder: ResourceStr = $r('app.color.row_glass_border');
+  /** 右键菜单滑动胶囊底色（深浅色双模式独立校准） */
+  static readonly menuPill: ResourceStr = $r('app.color.menu_pill_bg');
 }
 
 /** 字号阶梯：统一收敛在 5 档，避免各处手写魔法数字。 */
