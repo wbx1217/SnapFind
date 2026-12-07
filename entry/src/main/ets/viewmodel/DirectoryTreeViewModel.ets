@@ -48,8 +48,6 @@ export class DirectoryTreeViewModel {
   @Trace dirty: boolean = false;
   /** 已展开的排除名单分组 id；默认为空，即全部分组收起。 */
   @Trace expandedGroups: string[] = [];
-  /** 选择集变更版本号：供 `stateOf()` 建立 V2 响应式依赖，使 ForEach 可以只用纯路径做 key。 */
-  @Trace selectionVersion: number = 0;
 
   private model: SelectionModel = new SelectionModel();
   private root: TreeNode | null = null;
@@ -91,34 +89,21 @@ export class DirectoryTreeViewModel {
       this.model.load(this.defaultRepository.defaultIncludes(authorized.path), []);
     }
 
-    this.root = new TreeNode(authorized.path, authorized.label, 0, false);
+    this.root = new TreeNode(authorized.path, authorized.label, 0, false, null);
     this.root.expanded = true;
-    await this.loadChildren(this.root);
+    this.loadChildren(this.root);
     this.expandRootSelection(authorized.path);
     this.model.pruneByExcludedNames(authorized.path, this.effectiveNames());
-    this.rebuild();
+    this.syncStatesAndSummary();
+    this.rebuildVisible();
     // 记录基线：之后的 dirty 一律由「当前状态 vs 这份基线」算出。
     this.baseline = this.snapshotOf();
     this.ready = true;
   }
 
-  // —— 三态 ——
+  // —— 展开与勾选 ——
 
-  /**
-   * 名字被排除时一律显示未勾选。
-   *
-   * 即便是历史数据里某路径既在 include 又在名单，这里也按"实际扫不到"显示，
-   * 避免出现「打勾 + 灰字 + 已排除」三件矛盾的事同时挂在同一行。
-   */
-  stateOf(node: TreeNode): string {
-    // 显式读取 @Trace selectionVersion，让勾选/排除变化时单行精准重绘，无需把状态拼进 ForEach key。
-    if (this.selectionVersion < 0) {
-      return STATE_CHECKED;
-    }
-    return rowState(this.model, node.path, node.blocked);
-  }
-
-  async onExpand(node: TreeNode): Promise<void> {
+  onExpand(node: TreeNode): void {
     // 根目录是固定的范围容器：它折叠起来整棵树就没了，没有第二种含义。
     // 根行在页面上也不再画展开箭头，这里加守卫防止误调用把树折没。
     if (node.depth === 0) {
@@ -126,14 +111,14 @@ export class DirectoryTreeViewModel {
     }
     if (node.expanded) {
       node.expanded = false;
-      this.rebuild();
+      this.rebuildVisible();
       return;
     }
     node.expanded = true;
     if (!node.loaded) {
-      await this.loadChildren(node);
+      this.loadChildren(node);
     }
-    this.rebuild();
+    this.rebuildVisible();
   }
 
   /**
@@ -148,9 +133,9 @@ export class DirectoryTreeViewModel {
     if (node.depth === 0 || node.blocked) {
       return;
     }
-    const next: boolean = this.stateOf(node) !== STATE_CHECKED;
+    const next: boolean = rowState(this.model, node.path, node.blocked) !== STATE_CHECKED;
     this.model.toggle(node.path, next);
-    this.rebuild();
+    this.syncStatesAndSummary();
     this.refreshDirty();
   }
 
@@ -187,14 +172,27 @@ export class DirectoryTreeViewModel {
     return this.blockSourceOf(name) === BLOCK_SOURCE_DEFAULT;
   }
 
+  /** 返回真正导致该节点被排除的目录名（自身优先，否则沿祖先向上查找）。 */
+  blockingNameOf(node: TreeNode): string {
+    let cur: TreeNode | null = node;
+    while (cur !== null && cur.depth > 0) {
+      if (this.blockSourceOf(cur.name).length > 0) {
+        return cur.name;
+      }
+      cur = cur.parent;
+    }
+    return node.name;
+  }
+
   /**
-   * 用户确认把被排除的目录纳入索引：先关掉挡住它的那条规则，再勾选。
+   * 用户确认把被排除的目录纳入索引：先关掉挡住它的那条规则（自身或上层祖先），若已解除排除再勾选。
    * 只关一条规则，其他同名来源不受影响。
    */
-  async includeBlockedDirectory(node: TreeNode): Promise<void> {
-    const source: string = this.blockSourceOf(node.name);
+  includeBlockedDirectory(node: TreeNode): void {
+    const targetName: string = this.blockingNameOf(node);
+    const source: string = this.blockSourceOf(targetName);
     if (source === BLOCK_SOURCE_DEFAULT) {
-      const item: DefaultExclude | null = ExcludePolicy.findDefault(node.name);
+      const item: DefaultExclude | null = ExcludePolicy.findDefault(targetName);
       if (item === null) {
         return;
       }
@@ -205,13 +203,15 @@ export class DirectoryTreeViewModel {
       }
     } else if (source === BLOCK_SOURCE_CUSTOM) {
       this.customExcludeNames = this.customExcludeNames.filter(
-        (item: string) => item.toLowerCase() !== node.name.toLowerCase());
+        (item: string) => item.toLowerCase() !== targetName.toLowerCase());
     } else {
       return;
     }
     this.refreshBlocked();
-    this.model.toggle(node.path, true);
-    this.rebuild();
+    if (!node.blocked) {
+      this.model.toggle(node.path, true);
+    }
+    this.syncStatesAndSummary();
     this.refreshDirty();
   }
 
@@ -265,7 +265,7 @@ export class DirectoryTreeViewModel {
     }
     this.disabledDefaults = next;
     this.refreshBlocked();
-    this.rebuild();
+    this.syncStatesAndSummary();
     this.refreshDirty();
   }
 
@@ -289,14 +289,14 @@ export class DirectoryTreeViewModel {
     this.newExcludeName = '';
     this.customExcludeError = '';
     this.refreshBlocked();
-    this.rebuild();
+    this.syncStatesAndSummary();
     this.refreshDirty();
   }
 
   removeCustomName(name: string): void {
     this.customExcludeNames = this.customExcludeNames.filter((item: string) => item !== name);
     this.refreshBlocked();
-    this.rebuild();
+    this.syncStatesAndSummary();
     this.refreshDirty();
   }
 
@@ -308,7 +308,7 @@ export class DirectoryTreeViewModel {
   // —— 内部 ——
 
   /** 单目录超过一页时提示，避免用户以为目录是空的。 */
-  private async loadChildren(node: TreeNode): Promise<void> {
+  private loadChildren(node: TreeNode): void {
     const names: string[] = this.effectiveNames();
     const rawDirs: DirNode[] = DirectoryTreeRepository.listDirs(node.path, names);
     const truncated: boolean = rawDirs.length > DirectoryTreeRepository.PAGE_LIMIT;
@@ -316,8 +316,14 @@ export class DirectoryTreeViewModel {
     // 系统固定排除目录（appdata / Trash / Recent）不可选，直接从目录树中隐藏，避免无意义的禁选提示。
     const visibleDirs: DirNode[] = dirs.filter((dir: DirNode): boolean =>
       ExcludePolicy.blockSource(dir.name, this.disabledDefaults, this.customExcludeNames) !== BLOCK_SOURCE_SYSTEM);
-    node.children = visibleDirs.map((dir: DirNode): TreeNode =>
-      new TreeNode(`${node.path}/${dir.name}`, dir.name, node.depth + 1, dir.blocked));
+    const prefix: string = node.path.endsWith('/') ? node.path : `${node.path}/`;
+    node.children = visibleDirs.map((dir: DirNode): TreeNode => {
+      const effectiveBlocked: boolean = node.blocked || dir.blocked;
+      const child: TreeNode = new TreeNode(`${prefix}${dir.name}`, dir.name, node.depth + 1, effectiveBlocked, node);
+      child.checkState = rowState(this.model, child.path, child.blocked);
+      return child;
+    });
+    node.hasChildren = node.children.length > 0;
     node.loaded = true;
     if (truncated) {
       this.message = `目录较多，每层仅显示前 ${DirectoryTreeRepository.PAGE_LIMIT} 项。`;
@@ -326,41 +332,61 @@ export class DirectoryTreeViewModel {
 
   /**
    * 名单变化只影响"是否置灰"，不影响目录是否存在。
-   * 直接在内存中按 ExcludePolicy 重算已加载节点的 blocked，避免在 UI 线程同步读盘。
+   * 直接在内存中按 ExcludePolicy 重算已加载节点的 blocked（并向下继承给子孙），避免在 UI 线程同步读盘。
    */
   private refreshBlocked(): void {
     if (this.root === null) {
       return;
     }
-    this.applyBlocked(this.root);
+    this.applyBlocked(this.root, false);
     this.effectiveCount = ExcludePolicy.visibleEffectiveCount(this.disabledDefaults, this.customExcludeNames);
   }
 
-  private applyBlocked(node: TreeNode): void {
+  private applyBlocked(node: TreeNode, parentBlocked: boolean): void {
     if (!node.loaded) {
       return;
     }
     for (const child of node.children) {
-      child.blocked = ExcludePolicy.blockSource(
+      const ownBlocked: boolean = ExcludePolicy.blockSource(
         child.name,
         this.disabledDefaults,
         this.customExcludeNames
       ).length > 0;
-      this.applyBlocked(child);
+      child.blocked = parentBlocked || ownBlocked;
+      this.applyBlocked(child, child.blocked);
     }
   }
 
-  private rebuild(): void {
+  /** 仅同步已加载节点的 @Trace checkState 与顶栏计数，不重建 visible 数组，避免列表无谓重排。 */
+  private syncStatesAndSummary(): void {
+    if (this.root !== null) {
+      this.applyCheckStates(this.root);
+    }
+    this.includes = this.model.getIncludes();
+    this.excludes = this.model.getExcludes();
+    this.checkedCount = this.includes.length;
+    this.effectiveCount = ExcludePolicy.visibleEffectiveCount(this.disabledDefaults, this.customExcludeNames);
+  }
+
+  private applyCheckStates(node: TreeNode): void {
+    if (node.depth > 0) {
+      node.checkState = rowState(this.model, node.path, node.blocked);
+    }
+    if (!node.loaded) {
+      return;
+    }
+    for (const child of node.children) {
+      this.applyCheckStates(child);
+    }
+  }
+
+  /** 仅在展开/折叠/初始化导致可见节点集合变化时重建扁平列表。 */
+  private rebuildVisible(): void {
     const flat: TreeNode[] = [];
     if (this.root !== null) {
       this.collect(this.root, flat);
     }
     this.visible = flat;
-    this.includes = this.model.getIncludes();
-    this.excludes = this.model.getExcludes();
-    this.checkedCount = this.includes.length;
-    this.effectiveCount = ExcludePolicy.visibleEffectiveCount(this.disabledDefaults, this.customExcludeNames);
-    this.selectionVersion++;
   }
 
   /**

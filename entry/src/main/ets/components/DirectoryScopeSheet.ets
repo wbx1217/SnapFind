@@ -3,9 +3,8 @@ import { promptAction } from '@kit.ArkUI';
 import { DefaultExclude, EXCLUDE_GROUPS, ExcludeGroup } from '../common/constants/DefaultExcludes';
 import { AppColor, AppRadius, AppSpace, AppText } from '../common/theme/AppTheme';
 import { TreeNode } from '../data/model/TreeNode';
-import {
-  DirectoryTreeViewModel, STATE_CHECKED, STATE_PARTIAL,
-} from '../viewmodel/DirectoryTreeViewModel';
+import { DirectoryTreeViewModel } from '../viewmodel/DirectoryTreeViewModel';
+import { DirectoryTreeRootRow, DirectoryTreeRow } from './DirectoryTreeRow';
 
 /**
  * 右侧滑出式「索引范围」半模态面板：
@@ -26,7 +25,6 @@ export struct DirectoryScopeSheet {
   @Event onSaved: () => void = (): void => {};
 
   @Local vm: DirectoryTreeViewModel = new DirectoryTreeViewModel();
-  @Local hoveredTreePath: string = '';
   @Local hoveredGroupId: string = '';
   @Local hoveredExcludeName: string = '';
   private closeDialogOpen: boolean = false;
@@ -125,7 +123,7 @@ export struct DirectoryScopeSheet {
 
         // 保存 / 开始扫描
         Row() {
-          Text(this.initialSetup ? '开始扫描' : '保存')
+          Text(this.initialSetup && this.vm.checkedCount > 0 ? '开始扫描' : '保存')
             .fontSize(AppText.caption)
             .fontWeight(FontWeight.Medium)
             .fontColor(this.canSaveHighlight() ? Color.White : AppColor.textTertiary)
@@ -215,9 +213,23 @@ export struct DirectoryScopeSheet {
               Repeat<TreeNode>(this.vm.visible)
                 .each((ri: RepeatItem<TreeNode>) => {
                   ListItem() {
-                    this.treeRow(ri.item)
+                    DirectoryTreeRow({
+                      node: ri.item,
+                      onExpandNode: (target: TreeNode) => {
+                        this.vm.onExpand(target);
+                      },
+                      onCheckboxNode: (target: TreeNode) => {
+                        this.onCheckboxClick(target);
+                      },
+                    })
                   }
                 })
+                .template('root', (ri: RepeatItem<TreeNode>) => {
+                  ListItem() {
+                    DirectoryTreeRootRow({ name: ri.item.name })
+                  }
+                })
+                .templateId((node: TreeNode): string => node.depth === 0 ? 'root' : 'branch')
                 .key((node: TreeNode): string => node.path)
                 .virtualScroll()
             }
@@ -353,83 +365,7 @@ export struct DirectoryScopeSheet {
     }
   }
 
-  // —— 左栏：目录树行 ——
-
-  @Builder
-  private treeRow(node: TreeNode) {
-    if (node.depth === 0) {
-      Row({ space: AppSpace.sm }) {
-        SymbolGlyph($r('sys.symbol.folder'))
-          .fontSize(15)
-          .renderingStrategy(SymbolRenderingStrategy.MULTIPLE_COLOR)
-          .fontColor([AppColor.folderPrimary, AppColor.folderSecondary])
-        Text(node.name)
-          .fontSize(AppText.body)
-          .fontWeight(FontWeight.Medium)
-          .fontColor(AppColor.textSecondary)
-          .layoutWeight(1)
-          .maxLines(1)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
-      }
-      .width('100%')
-      .height(38)
-      .padding({ left: AppSpace.md, right: AppSpace.md })
-      .alignItems(VerticalAlign.Center)
-    } else {
-      Row() {
-        Row().width((node.depth - 1) * 18)
-
-        Stack() {
-          if (!node.loaded || node.children.length > 0) {
-            SymbolGlyph($r('sys.symbol.chevron_right'))
-              .fontSize(12)
-              .fontColor([AppColor.iconSecondary])
-              .rotate({ angle: node.expanded ? 90 : 0 })
-              .animation({ duration: 160, curve: Curve.EaseInOut })
-          }
-        }
-        .width(24)
-        .height(24)
-        .onClick(() => {
-          this.vm.onExpand(node);
-        })
-
-        this.checkBox(node, this.vm.stateOf(node))
-
-        Text(node.name)
-          .fontSize(AppText.body)
-          .fontColor(node.blocked ? AppColor.textTertiary : AppColor.textPrimary)
-          .layoutWeight(1)
-          .maxLines(1)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
-          .margin({ left: 6 })
-
-        if (node.blocked) {
-          Text('已排除')
-            .fontSize(11)
-            .fontColor(AppColor.textTertiary)
-            .padding({ left: 6, right: 6, top: 2, bottom: 2 })
-            .borderRadius(6)
-            .backgroundColor(AppColor.surface)
-            .border({ width: 0.5, color: AppColor.cardBorder })
-            .margin({ left: AppSpace.xs })
-        }
-      }
-      .width('100%')
-      .height(38)
-      .padding({ left: AppSpace.sm, right: AppSpace.md })
-      .margin({ left: AppSpace.xs, right: AppSpace.xs })
-      .borderRadius(8)
-      .backgroundColor(this.hoveredTreePath === node.path ? AppColor.hover : Color.Transparent)
-      .alignItems(VerticalAlign.Center)
-      .onHover((isHover: boolean) => {
-        this.hoveredTreePath = isHover ? node.path : '';
-      })
-      .onClick(() => {
-        this.vm.onExpand(node);
-      })
-    }
-  }
+  // —— 左栏：目录树勾选交互 ——
 
   private onCheckboxClick(node: TreeNode): void {
     if (node.depth === 0) {
@@ -439,10 +375,14 @@ export struct DirectoryScopeSheet {
       this.vm.onToggle(node);
       return;
     }
-    if (this.vm.isBlockedBySystem(node.name)) {
+    const blockingName: string = this.vm.blockingNameOf(node);
+    const byAncestor: boolean = blockingName.toLowerCase() !== node.name.toLowerCase();
+    if (this.vm.isBlockedBySystem(blockingName)) {
       try {
         this.getUIContext().getPromptAction().showToast({
-          message: `「${node.name}」为系统托管目录，默认自动排除`,
+          message: byAncestor
+            ? `上层目录「${blockingName}」为系统托管目录，默认自动排除`
+            : `「${blockingName}」为系统托管目录，默认自动排除`,
           duration: 1800,
         });
       } catch (_err) {
@@ -454,10 +394,13 @@ export struct DirectoryScopeSheet {
       return;
     }
     this.blockedDialogOpen = true;
-    const source: string = this.vm.isBlockedByDefault(node.name) ? '默认排除项' : '自定义排除名单';
+    const source: string = this.vm.isBlockedByDefault(blockingName) ? '默认排除项' : '自定义排除名单';
+    const message: string = byAncestor
+      ? `上层目录「${blockingName}」因${source}被跳过，其下目录均不会进入索引。关闭该排除后，即可将其纳入范围。`
+      : `「${blockingName}」因${source}被跳过，不会进入索引。关闭该排除后，它会随已选范围一起被索引。`;
     this.getUIContext().getPromptAction().showDialog({
       title: '该目录当前被排除',
-      message: `「${node.name}」因${source}被跳过，不会进入索引。关闭该排除后，它会随已选范围一起被索引。`,
+      message: message,
       buttons: [
         { text: '保持排除', color: AppColor.textSecondary },
         { text: '关闭排除并纳入', color: AppColor.textEmphasize },
@@ -470,38 +413,6 @@ export struct DirectoryScopeSheet {
     }).catch(() => {
       this.blockedDialogOpen = false;
     });
-  }
-
-  @Builder
-  private checkBox(node: TreeNode, state: string) {
-    Stack() {
-      Stack() {
-        if (state === STATE_CHECKED) {
-          SymbolGlyph($r('sys.symbol.checkmark'))
-            .fontSize(11)
-            .fontColor([AppColor.textOnBrand])
-        } else if (state === STATE_PARTIAL) {
-          SymbolGlyph($r('sys.symbol.minus'))
-            .fontSize(11)
-            .fontColor([AppColor.textOnBrand])
-        }
-      }
-      .width(18)
-      .height(18)
-      .borderRadius(AppRadius.checkBox)
-      .borderWidth(1.4)
-      .borderColor(state === STATE_CHECKED || state === STATE_PARTIAL
-        ? AppColor.brand
-        : AppColor.iconSecondary)
-      .backgroundColor(state === STATE_CHECKED || state === STATE_PARTIAL
-        ? AppColor.brand
-        : Color.Transparent)
-    }
-    .width(28)
-    .height(28)
-    .onClick(() => {
-      this.onCheckboxClick(node);
-    })
   }
 
   // —— 右栏内部子块：预设排除 & 自定义排除（同卡内以轻边框区分） ——
@@ -531,7 +442,11 @@ export struct DirectoryScopeSheet {
       .padding({ left: AppSpace.md, right: AppSpace.md })
       .backgroundColor(this.hoveredGroupId === group.id ? AppColor.hover : Color.Transparent)
       .onHover((isHover: boolean) => {
-        this.hoveredGroupId = isHover ? group.id : '';
+        if (isHover) {
+          this.hoveredGroupId = group.id;
+        } else if (this.hoveredGroupId === group.id) {
+          this.hoveredGroupId = '';
+        }
       })
       .onClick(() => {
         this.vm.toggleGroup(group.id);
@@ -585,7 +500,11 @@ export struct DirectoryScopeSheet {
       color: this.vm.isDefaultEnabled(item.name) ? AppColor.selectBorder : AppColor.cardBorder,
     })
     .onHover((isHover: boolean) => {
-      this.hoveredExcludeName = isHover ? item.name : '';
+      if (isHover) {
+        this.hoveredExcludeName = item.name;
+      } else if (this.hoveredExcludeName === item.name) {
+        this.hoveredExcludeName = '';
+      }
     })
     .onClick(() => {
       this.vm.toggleDefault(item.name, !this.vm.isDefaultEnabled(item.name));
