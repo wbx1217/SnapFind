@@ -1,6 +1,6 @@
 # 闪搜 · SnapFind
 
-面向 **HarmonyOS PC（2in1，API 26+）** 的极速本地文件搜索工具：底层采用 **Rust N-API** 紧凑内存索引与流式 Top-K 引擎，上层基于 **ArkTS / ArkUI 状态管理 V2** 打造轻盈三栏桌面工作台，支持毫秒级多词检索、实时预览、全键盘操作与系统级分享联动。
+面向 **HarmonyOS PC（2in1，兼容 HarmonyOS 6.0.0(20)+）** 的极速本地文件搜索工具：底层采用 **Rust N-API** 紧凑内存索引与流式 Top-K 引擎，上层基于 **ArkTS / ArkUI 状态管理 V2** 打造轻盈三栏桌面工作台，支持毫秒级多词检索、实时预览、全键盘操作与系统级分享联动。
 
 ---
 
@@ -65,7 +65,7 @@ snapfind/
 ## 环境要求与构建
 
 ### 1. 环境准备
-- **DevEco Studio**（HarmonyOS SDK `26.0.0` / `26.0.1`，包含 Native SDK）
+- **DevEco Studio**（HarmonyOS SDK `26.0.0` 及以上，包含 Native SDK）
 - **Rust 工具链**（`rustc >= 1.88`）与 [`ohrs`](https://ohos.rs/)（仅在修改 `native/src/` 后重编 `.so` 时需要）
 - **Node.js 18+**（运行 `domain-guard` 纯逻辑测试）
 
