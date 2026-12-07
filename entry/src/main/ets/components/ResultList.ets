@@ -1,6 +1,7 @@
 import { BusinessError } from '@kit.BasicServicesKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { LOG_DOMAIN, LOG_TAG } from '../common/constants/AppConfig';
+import { KIND_ALL } from '../common/constants/SearchKinds';
 import { AppColor, AppSpace, AppText } from '../common/theme/AppTheme';
 import { ResultItem } from '../data/model/ResultItem';
 import { SearchViewModel } from '../viewmodel/SearchViewModel';
@@ -30,6 +31,38 @@ export struct ResultList {
       const e = err as BusinessError;
       hilog.debug(LOG_DOMAIN, LOG_TAG, `scroll reset skipped: ${e.code}`);
     }
+  }
+
+  private hasActiveFilter(): boolean {
+    return this.vm.query.trim().length > 0
+      || this.vm.activeMask !== KIND_ALL
+      || this.vm.extFilter.length > 0;
+  }
+
+  private emptyTitle(): string {
+    if (this.vm.selectedCount === 0) {
+      return '尚未选择搜索范围';
+    }
+    if (this.hasActiveFilter()) {
+      return '没有找到匹配的文件';
+    }
+    if (this.vm.indexedCount === 0) {
+      return '所选目录下暂无文件';
+    }
+    return '没有找到匹配的文件';
+  }
+
+  private emptySubtitle(): string {
+    if (this.vm.selectedCount === 0) {
+      return '请在右上角「范围」中勾选要索引的个人目录';
+    }
+    if (this.hasActiveFilter()) {
+      return '试试减少关键词、切换左侧分类或清除后缀筛选';
+    }
+    if (this.vm.indexedCount === 0) {
+      return '可在右上角「范围」中添加更多目录，或点击顶栏刷新重新扫描';
+    }
+    return '试试调整搜索条件或点击顶栏刷新重新扫描';
   }
 
   build() {
@@ -132,7 +165,9 @@ export struct ResultList {
       } else if (this.vm.resultCount === 0) {
         Column({ space: AppSpace.sm }) {
           Stack() {
-            SymbolGlyph($r('sys.symbol.magnifyingglass'))
+            SymbolGlyph(this.vm.selectedCount === 0 || (!this.hasActiveFilter() && this.vm.indexedCount === 0)
+              ? $r('sys.symbol.folder')
+              : $r('sys.symbol.magnifyingglass'))
               .fontSize(26)
               .fontColor([AppColor.iconSecondary])
           }
@@ -141,15 +176,13 @@ export struct ResultList {
           .borderRadius(30)
           .backgroundColor(AppColor.fill)
 
-          Text(this.vm.query.length === 0 ? '输入关键词开始搜索' : '没有找到匹配的文件')
+          Text(this.emptyTitle())
             .fontSize(AppText.section)
             .fontWeight(FontWeight.Medium)
             .fontColor(AppColor.textPrimary)
             .margin({ top: AppSpace.xs })
 
-          Text(this.vm.query.length === 0
-            ? '可在右上角「范围」中调整要搜索的个人目录'
-            : '试试减少关键词，或清除后缀筛选')
+          Text(this.emptySubtitle())
             .fontSize(AppText.caption)
             .fontColor(AppColor.textSecondary)
         }

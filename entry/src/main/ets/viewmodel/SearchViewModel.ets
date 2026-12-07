@@ -371,8 +371,14 @@ export class SearchViewModel {
       return false;
     }
     const ok: boolean = await this.rootManager.authorize();
-    if (this.destroyed) {
+    if (this.destroyed || this.rootManager === null) {
       return false;
+    }
+    if (ok) {
+      await this.rootManager.reloadSelection();
+      if (this.destroyed) {
+        return false;
+      }
     }
     this.syncSelection();
     return ok;
