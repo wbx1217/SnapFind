@@ -42,7 +42,6 @@ struct Index {
   private userToggledPanes: boolean = false;
   private searchInputFocused: boolean = false;
   private customExtFocused: boolean = false;
-  private workspaceFocused: boolean = false;
   private disposed: boolean = false;
   private authorizing: boolean = false;
   private openingDirectory: boolean = false;
@@ -412,10 +411,9 @@ struct Index {
       return;
     }
 
-    // 仅当焦点位于工作台锚点（非搜索框、非后缀输入框、也非 Tab 聚焦的其他可点击控件）时，
-    // 才由全局承接 Enter 打开与 Space 快速预览，防止按钮获焦按键时双重触发。
+    // 非文本输入态（焦点位于工作台锚点或结果列表）时，承接无修饰键 Enter 打开与 Space 快速预览。
     if ((event.keyCode === KeyCode.KEYCODE_ENTER || event.keyCode === KeyCode.KEYCODE_NUMPAD_ENTER)
-      && this.workspaceFocused && !this.searchInputFocused && !this.customExtFocused) {
+      && !this.searchInputFocused && !this.customExtFocused) {
       if (this.openCurrentSelection()) {
         event.stopPropagation();
       }
@@ -423,7 +421,7 @@ struct Index {
     }
 
     if (event.keyCode === KeyCode.KEYCODE_SPACE
-      && this.workspaceFocused && !this.searchInputFocused && !this.customExtFocused) {
+      && !this.searchInputFocused && !this.customExtFocused) {
       const target: ResultItem | null = this.vm.selectedItem;
       if (target !== null && (target.hit.kind & KIND_FOLDER) === 0) {
         this.previewSelectedByKey(target);
@@ -506,20 +504,14 @@ struct Index {
 
   build() {
     Stack({ alignContent: Alignment.End }) {
-      // 1×1 透明且不拦截点击的焦点承接锚点（必须非零尺寸，ArkUI 才允许 requestFocus 成功）
+      // 1×1 极低透明且不拦截点击的焦点承接锚点（非零尺寸 + 非零透明度，确保 ArkUI requestFocus 稳定成功）
       Row()
         .id(WORKSPACE_FOCUS_ID)
         .width(1)
         .height(1)
-        .opacity(0)
+        .opacity(0.01)
         .hitTestBehavior(HitTestMode.None)
         .focusable(true)
-        .onFocus(() => {
-          this.workspaceFocused = true;
-        })
-        .onBlur(() => {
-          this.workspaceFocused = false;
-        })
 
         Column() {
         // 顶部 2in1 一体化搜索与状态栏（左区与侧边栏同宽，搜索框左边缘与结果列垂直对齐）
