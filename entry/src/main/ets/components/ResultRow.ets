@@ -46,22 +46,28 @@ export struct ResultRow {
     }
   }
 
-  @Monitor('item')
-  onItemChanged(): void {
-    this.hovered = false;
-    this.lastClickAt = 0;
-    if (this.animTimer >= 0) {
-      clearTimeout(this.animTimer);
-      this.animTimer = -1;
+  @Monitor('item', 'animBatch')
+  onRowStateChanged(monitor: IMonitor): void {
+    const itemChanged: boolean = monitor.value('item') !== undefined;
+    const batchChanged: boolean = monitor.value('animBatch') !== undefined;
+    if (itemChanged) {
+      this.hovered = false;
+      this.lastClickAt = 0;
+    }
+    if (batchChanged) {
+      this.playEntrance();
+      return;
+    }
+    // 仅 item 因虚拟滚动复用发生变化：无条件复位入场态，避免 delay 阶段残留 enterOpacity = 0。
+    if (itemChanged) {
+      if (this.animTimer >= 0) {
+        clearTimeout(this.animTimer);
+        this.animTimer = -1;
+      }
       this.enterScale = 1;
       this.enterOpacity = 1;
       this.enterOffsetY = 0;
     }
-  }
-
-  @Monitor('animBatch')
-  onAnimBatchChanged(): void {
-    this.playEntrance();
   }
 
   private playEntrance(): void {
@@ -95,17 +101,102 @@ export struct ResultRow {
     }, 16) as number;
   }
 
+  private showToast(msg: string): void {
+    try {
+      this.getUIContext().getPromptAction().showToast({
+        message: msg,
+        duration: 1600,
+      });
+    } catch (_err) {
+      // ignore
+    }
+  }
+
   private async openNow(): Promise<void> {
+    if (this.item.failed || !FileActionService.fileExists(this.item.path)) {
+      this.showToast(this.item.isFolder ? '文件夹不存在，可能已被移动或删除' : '文件不存在，可能已被移动或删除');
+      return;
+    }
     const context: common.UIAbilityContext = this.getUIContext().getHostContext() as common.UIAbilityContext;
     const ok: boolean = await FileActionService.openFile(context, this.item.path, this.item.isFolder);
     if (!ok) {
-      try {
-        this.getUIContext().getPromptAction().showToast({
-          message: '未找到可打开此文件的应用',
-          duration: 1600,
-        });
-      } catch (_err) {
-        // ignore
+      this.showToast(this.item.isFolder ? '打开文件夹失败' : '未找到可打开此文件的应用');
+    }
+  }
+
+  private async previewNow(): Promise<void> {
+    if (this.item.isFolder) {
+      return;
+    }
+    if (this.item.failed || !FileActionService.fileExists(this.item.path)) {
+      this.showToast('文件不存在，可能已被移动或删除');
+      return;
+    }
+    const context: common.UIAbilityContext = this.getUIContext().getHostContext() as common.UIAbilityContext;
+    const ok: boolean = await FileActionService.previewFile(context, this.item.path, this.item.hit.name);
+    if (!ok) {
+      this.showToast('该文件类型暂不支持系统快速预览');
+    }
+  }
+
+  private async locateNow(): Promise<void> {
+    if (this.item.failed || !FileActionService.fileExists(this.item.path)) {
+      this.showToast(this.item.isFolder ? '文件夹不存在，可能已被移动或删除' : '文件不存在，可能已被移动或删除');
+      return;
+    }
+    const context: common.UIAbilityContext = this.getUIContext().getHostContext() as common.UIAbilityContext;
+    const ok: boolean = await FileActionService.locateParent(context, this.item.path, this.item.isFolder);
+    if (!ok) {
+      this.showToast('打开所在目录失败');
+    }
+  }
+
+  private async copyPathNow(): Promise<void> {
+    const ok: boolean = await FileActionService.copyPath(this.item.path);
+    this.showToast(ok ? '已复制文件路径' : '复制路径失败');
+  }
+
+  private async shareNow(): Promise<void> {
+    if (this.item.isFolder) {
+      return;
+    }
+    if (this.item.failed || !FileActionService.fileExists(this.item.path)) {
+      this.showToast('文件不存在，可能已被移动或删除');
+      return;
+    }
+    const context: common.UIAbilityContext = this.getUIContext().getHostContext() as common.UIAbilityContext;
+    const ok: boolean = await FileActionService.shareFile(context, this.item.path, this.item.hit.name);
+    if (!ok) {
+      this.showToast('拉起系统分享失败');
+    }
+  }
+
+  @Builder
+  private rowContextMenu() {
+    Menu() {
+      MenuItem({ content: this.item.isFolder ? '打开文件夹' : '打开文件' })
+        .onClick(() => {
+          this.openNow();
+        })
+      if (!this.item.isFolder) {
+        MenuItem({ content: '快速预览' })
+          .onClick(() => {
+            this.previewNow();
+          })
+      }
+      MenuItem({ content: '在文件管理器中定位' })
+        .onClick(() => {
+          this.locateNow();
+        })
+      MenuItem({ content: '复制文件路径' })
+        .onClick(() => {
+          this.copyPathNow();
+        })
+      if (!this.item.isFolder) {
+        MenuItem({ content: '分享' })
+          .onClick(() => {
+            this.shareNow();
+          })
       }
     }
   }
@@ -130,7 +221,7 @@ export struct ResultRow {
                   .fontColor(segment.highlight ? AppColor.textEmphasize : AppColor.textPrimary)
                   .fontWeight(segment.highlight ? FontWeight.Bold : FontWeight.Medium)
               },
-              (segment: HighlightSegment, idx: number) => `${idx}_${segment.text}`)
+              (segment: HighlightSegment, idx: number) => `${idx}_${segment.highlight ? 1 : 0}_${segment.text}`)
           }
           .fontSize(AppText.body)
           .maxLines(1)
@@ -204,6 +295,11 @@ export struct ResultRow {
       } else {
         this.lastClickAt = now;
       }
+    })
+    .bindContextMenu(this.rowContextMenu(), ResponseType.RightClick, {
+      aboutToAppear: () => {
+        this.onSelect();
+      },
     })
   }
 }

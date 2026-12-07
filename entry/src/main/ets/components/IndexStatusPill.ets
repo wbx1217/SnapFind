@@ -14,6 +14,7 @@ const DONE_FLASH_MS: number = 1000;
 @ComponentV2
 export struct IndexStatusPill {
   @Param authorized: boolean = false;
+  @Param selectedCount: number = 0;
   @Param scanning: boolean = false;
   @Param calibrating: boolean = false;
   @Param indexedCount: number = 0;
@@ -55,7 +56,9 @@ export struct IndexStatusPill {
   }
 
   private canClick(): boolean {
-    return this.authorized && !this.isVisualBusy() && !this.doneFlash;
+    // 后台校准阶段（calibrating）允许随时手动重扫，仅在命名空间扫描或完成闪现期间禁用。
+    const scanHold: boolean = this.visualHold && !this.calibrating;
+    return this.authorized && this.selectedCount > 0 && !this.scanning && !scanHold && !this.doneFlash;
   }
 
   /** 启动至少一圈的视觉刷新态（用户点击刷新时立即调用）。 */
@@ -211,7 +214,7 @@ export struct IndexStatusPill {
               .animation({ duration: 240, curve: Curve.EaseOut })
           )
       } else {
-        Text(`共 ${this.indexedCount} 项`)
+        Text(this.selectedCount === 0 ? '未选目录' : `共 ${this.indexedCount} 项`)
           .fontSize(AppText.caption)
           .fontWeight(FontWeight.Medium)
           .fontColor(AppColor.textSecondary)

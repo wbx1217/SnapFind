@@ -128,11 +128,21 @@ struct Index {
     }
   }
 
+  private focusSearch(): void {
+    try {
+      this.getUIContext().getFocusController().requestFocus(MAIN_SEARCH_ID);
+    } catch (err) {
+      const e = err as BusinessError;
+      hilog.warn(LOG_DOMAIN, LOG_TAG, `focusSearch requestFocus failed: ${e.code} ${e.message}`);
+    }
+  }
+
   private closeScopeSheet(): void {
     this.getUIContext().animateTo({ duration: 220, curve: Curve.Friction }, () => {
       this.showScopeSheet = false;
       this.scopeInitialSetup = false;
     });
+    this.focusWorkspace();
   }
 
   private requestCloseScopeSheet(): void {
@@ -370,8 +380,9 @@ struct Index {
     }
   }
 
-  /** 打开当前选中项；若尚未选中但列表非空，自动选中并打开首项。 */
+  /** 打开当前选中项；先冲刷挂起的防抖查询，避免快速输入后按 Enter 误开旧结果。 */
   private openCurrentSelection(): boolean {
+    this.vm.flushPendingSearch();
     let target: ResultItem | null = this.vm.selectedItem;
     if (target === null && this.vm.hits.length > 0) {
       const first: ResultItem = this.vm.hits[0];
@@ -405,34 +416,39 @@ struct Index {
     }
   }
 
+  private showToast(msg: string): void {
+    try {
+      this.getUIContext().getPromptAction().showToast({
+        message: msg,
+        duration: 1600,
+      });
+    } catch (_err) {
+      // ignore
+    }
+  }
+
   private async openSelectedByKey(item: ResultItem): Promise<void> {
+    const isFolder: boolean = item.isFolder;
+    if (item.failed || !FileActionService.fileExists(item.path)) {
+      this.showToast(isFolder ? '文件夹不存在，可能已被移动或删除' : '文件不存在，可能已被移动或删除');
+      return;
+    }
     const context: common.UIAbilityContext = this.getUIContext().getHostContext() as common.UIAbilityContext;
-    const isFolder: boolean = (item.hit.kind & KIND_FOLDER) !== 0;
     const ok: boolean = await FileActionService.openFile(context, item.path, isFolder);
     if (!ok) {
-      try {
-        this.getUIContext().getPromptAction().showToast({
-          message: '未找到可打开此文件的应用',
-          duration: 1600,
-        });
-      } catch (_err) {
-        // ignore
-      }
+      this.showToast(isFolder ? '打开文件夹失败' : '未找到可打开此文件的应用');
     }
   }
 
   private async previewSelectedByKey(item: ResultItem): Promise<void> {
+    if (item.failed || !FileActionService.fileExists(item.path)) {
+      this.showToast('文件不存在，可能已被移动或删除');
+      return;
+    }
     const context: common.UIAbilityContext = this.getUIContext().getHostContext() as common.UIAbilityContext;
     const ok: boolean = await FileActionService.previewFile(context, item.path, item.hit.name);
     if (!ok) {
-      try {
-        this.getUIContext().getPromptAction().showToast({
-          message: '该文件类型暂不支持系统快速预览',
-          duration: 1600,
-        });
-      } catch (_err) {
-        // ignore
-      }
+      this.showToast('该文件类型暂不支持系统快速预览');
     }
   }
 
@@ -535,11 +551,16 @@ struct Index {
           Row({ space: AppSpace.sm }) {
             IndexStatusPill({
               authorized: this.vm.authorized,
+              selectedCount: this.vm.selectedCount,
               scanning: this.vm.scanning,
               calibrating: this.vm.calibrating,
               indexedCount: this.vm.indexedCount,
               onRescan: (): boolean => {
-                return this.vm.rescan();
+                const ok: boolean = this.vm.rescan();
+                if (!ok && this.vm.authorized && this.vm.selectedCount > 0 && !this.vm.scanning) {
+                  this.showToast('刷新触发失败，请稍后重试');
+                }
+                return ok;
               },
               onDoneReveal: () => {
                 this.vm.playScanDoneSound();
@@ -620,6 +641,9 @@ struct Index {
                 onInteract: () => {
                   this.focusWorkspace();
                 },
+                onEditScope: () => {
+                  this.openDirectory();
+                },
               })
             }
             .height('100%')
@@ -664,6 +688,9 @@ struct Index {
                 item: this.vm.selectedItem,
                 selectedPath: this.vm.selectedPath,
                 paneWidth: this.previewWidth(),
+                onInteract: () => {
+                  this.focusWorkspace();
+                },
               })
             }
             .height('100%')
@@ -723,7 +750,9 @@ struct Index {
       .width('100%')
       .height('100%')
       .onAppear(() => {
-        this.focusWorkspace();
+        if (!this.showScopeSheet) {
+          this.focusSearch();
+        }
       })
       .onAreaChange((_oldVal: Area, newVal: Area) => {
         this.handleWindowResize(Number(newVal.width));

@@ -17,6 +17,7 @@ import {
   KIND_AUDIO,
   KIND_CODE,
   KIND_DOCUMENT,
+  KIND_FOLDER,
   KIND_IMAGE,
   KIND_VIDEO
 } from '../common/constants/SearchKinds';
@@ -73,6 +74,9 @@ export function kindOfExt(ext: string): number {
  * 认不出的后缀一律相容，避免系统表限制了用户的自定义扩展名。
  */
 export function extMatchesMask(ext: string, typeMask: number): boolean {
+  if (typeMask === KIND_FOLDER) {
+    return false;
+  }
   const kind: number = kindOfExt(ext);
   return kind === 0 || (kind & typeMask) !== 0;
 }

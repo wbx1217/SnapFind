@@ -64,21 +64,29 @@ export class ScanRootManager {
     const snapshot: SelectionSnapshot = await this.selectionStore.load();
     this.customExcludeNames = snapshot.customExcludeNames;
     this.disabledDefaults = snapshot.disabledDefaults;
+    // 未授权（或持久化权限已失效）时，清空当前内存勾选，避免侧边栏与引擎残留旧目录。
+    if (this.authorized === null) {
+      this.selection.load([], []);
+      return;
+    }
+    const root: string = this.authorized.path;
     // 只认「用户是否提交过」，不认数组是否为空：空选择是合法结果（清空范围），
     // 若按长度判断会被误当成首次使用而回落成默认三目录。
     if (snapshot.saved) {
       // 根不再作为可选项：旧数据里的 includes=[根] 在这里展开成默认子目录，
       // 与目录页保持同一套规则，否则两边算出的扫描参数会不一致。
-      const root: string = this.getAuthorizedPath();
-      this.selection.load(
-        expandRootInclude(snapshot.includes, root, this.rootRepository.defaultIncludes(root)),
-        snapshot.excludes
+      // 同时按当前授权根过滤，避免用户重新授权到其他目录后残留越界路径。
+      const expanded: string[] = expandRootInclude(
+        snapshot.includes,
+        root,
+        this.rootRepository.defaultIncludes(root)
       );
+      const validIncludes: string[] = expanded.filter((p: string): boolean => SelectionModel.isUnder(p, root));
+      const validExcludes: string[] = snapshot.excludes.filter((p: string): boolean => SelectionModel.isUnder(p, root));
+      this.selection.load(validIncludes, validExcludes);
       return;
     }
-    const defaults: string[] = this.authorized === null
-      ? []
-      : this.rootRepository.defaultIncludes(this.authorized.path);
+    const defaults: string[] = this.rootRepository.defaultIncludes(root);
     this.selection.load(defaults, []);
   }
 

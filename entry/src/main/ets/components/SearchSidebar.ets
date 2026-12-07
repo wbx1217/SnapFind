@@ -14,8 +14,10 @@ export struct SearchSidebar {
   @Require @Param vm: SearchViewModel;
   @Param sidebarWidth: number = 216;
   @Event onInteract: () => void = (): void => {};
+  @Event onEditScope: () => void = (): void => {};
 
   @Local hoveredMask: number = -1;
+  @Local hoveredRootPath: string = '';
 
   build() {
     Column() {
@@ -73,6 +75,15 @@ export struct SearchSidebar {
                 .height(32)
                 .padding({ left: AppSpace.sm, right: AppSpace.sm })
                 .borderRadius(8)
+                .accessibilityText(rootPath)
+                .backgroundColor(this.hoveredRootPath === rootPath ? AppColor.hover : Color.Transparent)
+                .onHover((isHover: boolean) => {
+                  this.hoveredRootPath = isHover ? rootPath : '';
+                })
+                .onClick(() => {
+                  this.onInteract();
+                  this.onEditScope();
+                })
               }, (rootPath: string): string => rootPath)
             }
           }

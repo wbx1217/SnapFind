@@ -18,11 +18,14 @@ export struct PreviewPane {
   @Param item: ResultItem | null = null;
   @Param selectedPath: string = '';
   @Param paneWidth: number = 276;
+  @Event onInteract: () => void = (): void => {};
 
   @Local locateBounce: number = 0;
   @Local shareBounce: number = 0;
   @Local copied: boolean = false;
   private copyResetTimer: number = -1;
+  private disposed: boolean = false;
+  private sharing: boolean = false;
 
   @Monitor('selectedPath')
   onSelectionChanged(): void {
@@ -37,6 +40,7 @@ export struct PreviewPane {
   }
 
   aboutToDisappear(): void {
+    this.disposed = true;
     if (this.copyResetTimer >= 0) {
       clearTimeout(this.copyResetTimer);
       this.copyResetTimer = -1;
@@ -67,15 +71,25 @@ export struct PreviewPane {
   }
 
   private async handleOpen(item: ResultItem): Promise<void> {
-    const isFolder: boolean = (item.hit.kind & KIND_FOLDER) !== 0;
+    this.onInteract();
+    const isFolder: boolean = item.isFolder;
+    if (item.failed || !FileActionService.fileExists(item.path)) {
+      this.showToast(isFolder ? '文件夹不存在，可能已被移动或删除' : '文件不存在，可能已被移动或删除');
+      return;
+    }
     const ok: boolean = await FileActionService.openFile(this.hostContext(), item.path, isFolder);
     if (!ok) {
-      this.showToast('未找到可打开此文件的应用');
+      this.showToast(isFolder ? '打开文件夹失败' : '未找到可打开此文件的应用');
     }
   }
 
   private async handlePreview(item: ResultItem): Promise<void> {
-    if ((item.hit.kind & KIND_FOLDER) !== 0) {
+    this.onInteract();
+    if (item.isFolder) {
+      return;
+    }
+    if (item.failed || !FileActionService.fileExists(item.path)) {
+      this.showToast('文件不存在，可能已被移动或删除');
       return;
     }
     const ok: boolean = await FileActionService.previewFile(this.hostContext(), item.path, item.hit.name);
@@ -85,6 +99,11 @@ export struct PreviewPane {
   }
 
   private async handleLocate(item: ResultItem): Promise<void> {
+    this.onInteract();
+    if (item.failed || !FileActionService.fileExists(item.path)) {
+      this.showToast(item.isFolder ? '文件夹不存在，可能已被移动或删除' : '文件不存在，可能已被移动或删除');
+      return;
+    }
     this.locateBounce++;
     const ok: boolean = await FileActionService.locateParent(this.hostContext(), item.path, item.isFolder);
     if (!ok) {
@@ -93,8 +112,12 @@ export struct PreviewPane {
   }
 
   private async handleCopy(item: ResultItem): Promise<void> {
+    this.onInteract();
     const targetPath: string = item.path;
     const ok: boolean = await FileActionService.copyPath(targetPath);
+    if (this.disposed) {
+      return;
+    }
     if (!ok) {
       this.showToast('复制路径失败');
       return;
@@ -113,14 +136,27 @@ export struct PreviewPane {
   }
 
   private async handleShare(item: ResultItem): Promise<void> {
+    this.onInteract();
+    if (this.sharing) {
+      return;
+    }
     if (item.isFolder) {
       this.showToast('暂不支持直接分享文件夹');
       return;
     }
+    if (item.failed || !FileActionService.fileExists(item.path)) {
+      this.showToast('文件不存在，可能已被移动或删除');
+      return;
+    }
+    this.sharing = true;
     this.shareBounce++;
-    const ok: boolean = await FileActionService.shareFile(this.hostContext(), item.path, item.hit.name);
-    if (!ok) {
-      this.showToast('拉起系统分享失败');
+    try {
+      const ok: boolean = await FileActionService.shareFile(this.hostContext(), item.path, item.hit.name);
+      if (!ok && !this.disposed) {
+        this.showToast('拉起系统分享失败');
+      }
+    } finally {
+      this.sharing = false;
     }
   }
 
@@ -237,9 +273,9 @@ export struct PreviewPane {
           // 下部：两层轻盈操作区（第 1 行：打开文件 3 + 快速预览 2；第 2 行：位置 / 复制路径 / 分享 纯图标）
           Column({ space: 8 }) {
             Row({ space: 8 }) {
-              // 主操作「打开文件」（干净纯平系统品牌色，去渐变去阴影，与全应用极简语言统一）
+              // 主操作「打开文件 / 打开文件夹」（干净纯平系统品牌色，去渐变去阴影，与全应用极简语言统一）
               Row() {
-                Text('打开文件')
+                Text(this.item.isFolder ? '打开文件夹' : '打开文件')
                   .fontSize(AppText.body)
                   .fontWeight(FontWeight.Medium)
                   .fontColor(AppColor.textOnBrand)

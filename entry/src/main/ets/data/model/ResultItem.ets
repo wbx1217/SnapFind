@@ -48,21 +48,23 @@ export class ResultItem {
    * 大部分行的区间根本没变，无脑赋值会让整屏可见行每次都重绘。
    */
   update(hit: SearchHit): boolean {
-    const metaSame: boolean = this.hit.name === hit.name
-      && this.hit.kind === hit.kind
-      && this.hit.size === hit.size
-      && this.hit.mtime === hit.mtime;
-    if (metaSame && sameRanges(this.ranges, hit.ranges)) {
-      // 值没变但确认状态可能变了（旧值 → 已校准，或校准 → stat 失败），也要写回：
-      // 否则行上的弱化显示 / 占位符不会随 failed 切换。
-      if (this.hit.verified !== hit.verified || this.hit.failed !== hit.failed) {
-        this.hit = hit;
-        return true;
-      }
+    const metaChanged: boolean = this.hit.name !== hit.name
+      || this.hit.kind !== hit.kind
+      || this.hit.size !== hit.size
+      || this.hit.mtime !== hit.mtime
+      || this.hit.verified !== hit.verified
+      || this.hit.failed !== hit.failed;
+    const rangesChanged: boolean = !sameRanges(this.ranges, hit.ranges);
+    if (!metaChanged && !rangesChanged) {
       return false;
     }
-    this.hit = hit;
-    this.ranges = hit.ranges;
+    // 仅在元信息/确认状态变化时才重写 @Trace hit，避免仅高亮区间变化时连带刷新图标、大小、时间等绑定。
+    if (metaChanged) {
+      this.hit = hit;
+    }
+    if (rangesChanged) {
+      this.ranges = hit.ranges;
+    }
     return true;
   }
 

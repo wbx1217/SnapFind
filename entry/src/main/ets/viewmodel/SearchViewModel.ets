@@ -3,7 +3,7 @@ import { BusinessError } from '@kit.BasicServicesKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { EngineStatus, FileMeta, SearchHit } from 'libfilesearch.so';
 import { DEFAULT_DISPLAY_COUNT, LOG_DOMAIN, LOG_TAG, HYDRATE_BUFFER, HYDRATE_MAX, MAX_RESULTS, PROGRESS_POLL_MS, RESCAN_MIN_INTERVAL_MS, SEARCH_DEBOUNCE_MS } from '../common/constants/AppConfig';
-import { KIND_ALL, SORT_NAME, SortOrder } from '../common/constants/SearchKinds';
+import { KIND_ALL, KIND_FOLDER, SORT_NAME, SortOrder } from '../common/constants/SearchKinds';
 import { PreferenceStore } from '../data/repository/PreferenceStore';
 import { SearchRepository } from '../data/repository/SearchRepository';
 import { SoundFeedbackService } from '../data/service/SoundFeedbackService';
@@ -132,6 +132,13 @@ export class SearchViewModel {
   private lastRescanAt: number = 0;
   /** 偏好持久化（显示数量、排序方式）。初始化前为 null。 */
   private prefs: PreferenceStore | null = null;
+  /** 冷启动异步读盘完成前，用户是否已主动修改过显示数量或排序。 */
+  private userSetDisplayCount: boolean = false;
+  private userSetSortOrder: boolean = false;
+  /** 授权流程并发去重锁，防止多入口同时拉起系统 Picker。 */
+  private authInFlight: Promise<boolean> | null = null;
+  /** 最近一次搜索的原始命中集（上限 MAX_RESULTS），切换显示条数时直接切片，免跨 NAPI 重查。 */
+  private lastRawHits: SearchHit[] = [];
   /** 扫描完成时的轻柔提示音服务。 */
   private soundFeedback: SoundFeedbackService | null = null;
 
@@ -150,8 +157,15 @@ export class SearchViewModel {
     this.prefs = new PreferenceStore(context);
     const ok: boolean = await this.prefs.initialize();
     if (ok && !this.destroyed) {
-      this.displayCount = await this.prefs.readDisplayCount(DEFAULT_DISPLAY_COUNT);
-      this.sortOrder = await this.prefs.readSortOrder(SortOrder.defaultOrder());
+      if (!this.userSetDisplayCount) {
+        this.displayCount = await this.prefs.readDisplayCount(DEFAULT_DISPLAY_COUNT);
+      }
+      if (!this.userSetSortOrder) {
+        this.sortOrder = await this.prefs.readSortOrder(SortOrder.defaultOrder());
+      }
+      if (this.userSetDisplayCount || this.userSetSortOrder) {
+        this.persistPrefs();
+      }
     }
 
     if (this.destroyed) {
@@ -220,6 +234,15 @@ export class SearchViewModel {
     this.scheduleSearch();
   }
 
+  /** 立即冲刷待执行的防抖搜索（如用户快速打字后立刻按 Enter 打开首条结果）。 */
+  flushPendingSearch(): void {
+    if (this.searchTimer >= 0) {
+      clearTimeout(this.searchTimer);
+      this.searchTimer = -1;
+      this.doSearch(true);
+    }
+  }
+
   /**
    * 切换类型胶囊。
    *
@@ -230,8 +253,8 @@ export class SearchViewModel {
   onFilterChanged(mask: number): void {
     this.activeMask = mask;
     // 与 onExtFilterChanged 对称：胶囊与后缀冲突时，让后动手的那个让路 ——
-    // 这里用户刚点了胶囊，所以清后缀而不是改胶囊。
-    if (this.extFilter.length > 0 && !this.maskMatchesAnyExt(this.extFilter)) {
+    // 这里用户刚点了胶囊，所以清后缀而不是改胶囊；切到「文件夹」时一律清掉后缀。
+    if (this.extFilter.length > 0 && (mask === KIND_FOLDER || !this.maskMatchesAnyExt(this.extFilter))) {
       this.extFilter = [];
     }
     this.doSearch(true);
@@ -357,11 +380,24 @@ export class SearchViewModel {
    * 但要回顶——用户缩了列表长度，原滚动位置可能已经越界。
    */
   onDisplayCountChanged(count: number): void {
+    this.userSetDisplayCount = true;
     if (count === this.displayCount) {
       return;
     }
     this.displayCount = count;
-    this.doSearch(true);
+    if (this.engineStarted && this.selectedCount > 0) {
+      if (this.searchTimer >= 0) {
+        clearTimeout(this.searchTimer);
+        this.searchTimer = -1;
+        this.doSearch(true);
+      } else if (this.lastRawHits.length > 0) {
+        const visible: SearchHit[] = this.lastRawHits.slice(0, this.displayCount);
+        this.applyHits(visible);
+        this.scrollResetToken++;
+      } else {
+        this.doSearch(true);
+      }
+    }
     this.persistPrefs();
   }
 
@@ -370,18 +406,31 @@ export class SearchViewModel {
     if (this.rootManager === null) {
       return false;
     }
-    const ok: boolean = await this.rootManager.authorize();
-    if (this.destroyed || this.rootManager === null) {
-      return false;
+    if (this.authInFlight !== null) {
+      return this.authInFlight;
     }
-    if (ok) {
-      await this.rootManager.reloadSelection();
-      if (this.destroyed) {
+    const run = async (): Promise<boolean> => {
+      if (this.rootManager === null) {
         return false;
       }
-    }
-    this.syncSelection();
-    return ok;
+      const ok: boolean = await this.rootManager.authorize();
+      if (this.destroyed || this.rootManager === null) {
+        return false;
+      }
+      if (ok) {
+        await this.rootManager.reloadSelection();
+        if (this.destroyed) {
+          return false;
+        }
+      }
+      this.syncSelection();
+      return ok;
+    };
+    const pending: Promise<boolean> = run().finally(() => {
+      this.authInFlight = null;
+    });
+    this.authInFlight = pending;
+    return pending;
   }
 
   /**
@@ -417,43 +466,58 @@ export class SearchViewModel {
    */
   rescan(): boolean {
     const now: number = Date.now();
-    if (this.scanning || now - this.lastRescanAt < RESCAN_MIN_INTERVAL_MS) {
-      hilog.info(LOG_DOMAIN, LOG_TAG, 'rescan ignored: scanning or throttled');
+    if (!this.authorized || this.selectedCount === 0 || this.scanning || now - this.lastRescanAt < RESCAN_MIN_INTERVAL_MS) {
+      hilog.info(LOG_DOMAIN, LOG_TAG, 'rescan ignored: unauthorized, empty scope, scanning or throttled');
       return false;
     }
-    this.lastRescanAt = now;
-    this.applyScanConfig(true);
-    return true;
+    const started: boolean = this.applyScanConfig(true);
+    if (started) {
+      this.lastRescanAt = now;
+    }
+    return started;
   }
 
   /**
    * 唯一的扫描入口：冷启动、目录页返回、重新授权三条路径都收敛到这里。
+   * 返回 true 表示确实启动了一轮新的扫描。
    *
    * 配置与上次生效值相同就直接返回。用户只进目录页看一眼又退出来时，
    * 重扫是纯浪费：虽然增量扫描不再清空索引、列表不会闪，但整棵树仍要
    * 重新遍历一遍，没必要为「什么都没改」付这个 I/O。
    */
-  private applyScanConfig(force: boolean): void {
+  private applyScanConfig(force: boolean): boolean {
     if (this.rootManager === null) {
-      return;
+      return false;
     }
     const next: ScanConfig = this.rootManager.getScanConfig();
-    // 未启动引擎且没有范围：保持现状，等用户授权后再拉起。
-    // 但【已启动后清空范围】必须真的提交下去：用户把目录全取消是合法操作，
-    // 若在这里 return，引擎会继续持有旧 roots，列表仍显示已取消目录里的文件。
-    // 提交空 roots 后扫描无根可遍历，Rust 侧会走「无可遍历根」保护：
-    // 保留旧索引、不提交删除，UI 至少不会看到假结果。
+    // 未启动引擎且没有范围：保持现状，等用户勾选目录后再拉起。
     if (next.isEmpty() && !this.engineStarted) {
-      return;
+      this.clearResults();
+      return false;
     }
     const applied: ScanConfig | null = this.appliedConfig;
     if (!force && applied !== null && applied.equals(next)) {
       hilog.info(LOG_DOMAIN, LOG_TAG, `scan config unchanged (${next.describe()}), skip rescan`);
-      return;
+      return false;
     }
     try {
+      if (next.isEmpty()) {
+        // 已启动引擎后把全部目录取消勾选：同步空配置并立即清空界面结果与扫描态，
+        // 避免界面残留旧目录文件导致「尚未选择搜索范围」空态不可达。
+        SearchRepository.updateRoots([], next.excludeNames, next.excludePaths);
+        this.appliedConfig = next;
+        this.clearResults();
+        this.scanning = false;
+        this.calibrating = false;
+        this.metaDone = 0;
+        this.metaTotal = 0;
+        this.stopProgressPolling();
+        hilog.info(LOG_DOMAIN, LOG_TAG, 'scan config cleared (0 roots)');
+        return false;
+      }
       if (this.engineStarted) {
         SearchRepository.updateRoots(next.roots, next.excludeNames, next.excludePaths);
+        this.startProgressPolling();
       } else {
         // cacheDir 只在首次 init 时给：快照就知道该写哪儿了。
         // 用沙箱 cacheDir 而不是 hmdfs 路径 —— 后者单次 I/O 走 FUSE，慢两个数量级。
@@ -480,10 +544,22 @@ export class SearchViewModel {
       this.metaDone = 0;
       this.metaTotal = 0;
       hilog.info(LOG_DOMAIN, LOG_TAG, `scan config applied (${next.describe()})`);
+      return true;
     } catch (err) {
       const e = err as BusinessError;
       hilog.error(LOG_DOMAIN, LOG_TAG, `apply scan config failed: ${e.code}`);
+      return false;
     }
+  }
+
+  private clearResults(): void {
+    this.lastRawHits = [];
+    this.hits = [];
+    this.resultCount = 0;
+    this.totalMatched = 0;
+    this.selectedItem = null;
+    this.selectedPath = '';
+    this.searchCostMs = 0;
   }
 
   private syncSelection(): void {
@@ -494,6 +570,9 @@ export class SearchViewModel {
     this.authorizedPath = this.rootManager.getAuthorizedPath();
     this.selectedCount = this.rootManager.getSelectedCount();
     this.scanRoots = sortScanRoots(this.rootManager.getScanRoots(), this.authorizedPath);
+    if (!this.authorized || this.selectedCount === 0) {
+      this.clearResults();
+    }
   }
 
   private startProgressPolling(): void {
@@ -509,6 +588,13 @@ export class SearchViewModel {
     }, PROGRESS_POLL_MS) as number;
   }
 
+  private stopProgressPolling(): void {
+    if (this.progressTimer >= 0) {
+      clearInterval(this.progressTimer);
+      this.progressTimer = -1;
+    }
+  }
+
   /**
    * 搜索并刷新列表。
    *
@@ -517,7 +603,15 @@ export class SearchViewModel {
    * 引擎推进（扫描增量、校准完成）→ 保持在原位。
    */
   private doSearch(userInitiated: boolean = false): void {
+    if (this.searchTimer >= 0) {
+      clearTimeout(this.searchTimer);
+      this.searchTimer = -1;
+    }
     if (!this.engineStarted) {
+      return;
+    }
+    if (this.selectedCount === 0) {
+      this.clearResults();
       return;
     }
     const startedAt: number = Date.now();
@@ -538,6 +632,7 @@ export class SearchViewModel {
     // 亚毫秒（0 ms）由 formatDuration() 渲染为「<1 ms」。
     this.searchCostMs = Math.max(0, Date.now() - startedAt);
     this.totalMatched = result.totalMatched;
+    this.lastRawHits = result.hits;
     // 截到用户选择的显示数量。注意 resultCount 反映的是**渲染规模**，
     // totalMatched 才是命中总数 —— 状态栏两个都显示，用户能看出被截了。
     const wasEmpty: boolean = this.hits.length === 0;
@@ -566,6 +661,7 @@ export class SearchViewModel {
    * 按大小默认升序会把一堆 0 字节文件顶在最前，用户第一眼看到的就是垃圾。
    */
   onSortChanged(field: number): void {
+    this.userSetSortOrder = true;
     if (this.sortOrder.field === field) {
       this.sortOrder = SortOrder.of(field, !this.sortOrder.asc);
     } else {
@@ -702,6 +798,10 @@ export class SearchViewModel {
    * 刷新时**不传 userInitiated** —— 引擎推进不是用户操作，列表要保持原地。
    */
   private observeStatus(status: EngineStatus): void {
+    // 原生层异常降级返回 EMPTY_STATUS（revision = -1），直接跳过，避免清零计数并破坏 lastRevision 基线。
+    if (status.revision < 0) {
+      return;
+    }
     const scanning: boolean = status.scanning;
     const calibrating: boolean = status.calibrating;
     const count: number = status.count;
@@ -767,6 +867,10 @@ export class SearchViewModel {
       // 关键：不传 userInitiated，列表保持在用户当前滚动位置，只是数据变新。
       this.doSearch();
     }
+    // 扫描与元数据校准均结束后停止 500ms 轮询，避免空闲或后台期持续跨 NAPI 唤醒。
+    if (!scanning && !calibrating) {
+      this.stopProgressPolling();
+    }
   }
 
   private scheduleSearch(): void {
@@ -777,6 +881,9 @@ export class SearchViewModel {
       // 与 progressTimer 一样的复位约定：执行完就把 id 清掉，
       // 避免后续 clearTimeout 一个已失效的 id。
       this.searchTimer = -1;
+      if (this.destroyed) {
+        return;
+      }
       this.doSearch(true);
     }, SEARCH_DEBOUNCE_MS) as number;
   }

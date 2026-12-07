@@ -34,7 +34,10 @@ export class DirectoryTreeViewModel {
   @Trace authorizedPath: string = '';
   @Trace rootLabel: string = '';
   @Trace checkedCount: number = 0;
+  /** 顶层提示（权限缺失、目录截断、保存失败），在抽屉顶部可见区域展示。 */
   @Trace message: string = '';
+  /** 自定义排除输入框的内联校验错误，编辑输入时自动清空。 */
+  @Trace customExcludeError: string = '';
   @Trace customExcludeNames: string[] = [];
   @Trace disabledDefaults: string[] = [];
   @Trace newExcludeName: string = '';
@@ -72,8 +75,15 @@ export class DirectoryTreeViewModel {
     this.customExcludeNames = snapshot.customExcludeNames;
     this.disabledDefaults = snapshot.disabledDefaults;
     // 与主页同一判据：提交过就尊重原有选择（哪怕是空），只有从未提交过才用默认目录。
+    // 同时按当前授权根过滤，避免用户重新授权到其他目录后残留越界路径。
     if (snapshot.saved) {
-      this.model.load(snapshot.includes, snapshot.excludes);
+      const validIncludes: string[] = snapshot.includes.filter(
+        (p: string): boolean => SelectionModel.isUnder(p, authorized.path)
+      );
+      const validExcludes: string[] = snapshot.excludes.filter(
+        (p: string): boolean => SelectionModel.isUnder(p, authorized.path)
+      );
+      this.model.load(validIncludes, validExcludes);
     } else {
       this.model.load(this.defaultRepository.defaultIncludes(authorized.path), []);
     }
@@ -252,18 +262,25 @@ export class DirectoryTreeViewModel {
     this.refreshDirty();
   }
 
+  onNewExcludeNameChanged(value: string): void {
+    this.newExcludeName = value;
+    if (this.customExcludeError.length > 0) {
+      this.customExcludeError = '';
+    }
+  }
+
   addCustomName(): void {
     const check: AddExcludeCheck = ExcludePolicy.checkAddCustom(
       this.customExcludeNames, this.includedLeafNames(), this.newExcludeName);
     if (!check.ok) {
-      this.message = check.reason;
+      this.customExcludeError = check.reason;
       return;
     }
     const nextCustom: string[] = this.customExcludeNames.slice();
     nextCustom.push(this.newExcludeName.trim());
     this.customExcludeNames = nextCustom;
     this.newExcludeName = '';
-    this.message = '';
+    this.customExcludeError = '';
     this.refreshBlocked();
     this.rebuild();
     this.refreshDirty();
@@ -414,7 +431,7 @@ export class DirectoryTreeViewModel {
    * 失败时保留页面与 dirty 状态，让用户能重试，而不是带着"以为保存了"的错觉返回。
    */
   async save(): Promise<boolean> {
-    if (this.selectionStore === null) {
+    if (!this.ready || this.selectionStore === null) {
       return false;
     }
     const snapshot: SelectionSnapshot = this.snapshotOf();

@@ -31,6 +31,8 @@ export struct ResultList {
       const e = err as BusinessError;
       hilog.debug(LOG_DOMAIN, LOG_TAG, `scroll reset skipped: ${e.code}`);
     }
+    // 列表已在 index 0 时 scrollToIndex(0) 不会触发 onScrollIndex，这里主动水合新首屏。
+    this.vm.hydrateVisible(0, VISIBLE_GUESS);
   }
 
   private hasActiveFilter(): boolean {
@@ -138,6 +140,31 @@ export struct ResultList {
           .onClick(() => {
             this.onRequestAuth();
           })
+        }
+        .width('100%')
+        .layoutWeight(1)
+        .justifyContent(FlexAlign.Center)
+      } else if (this.vm.selectedCount === 0) {
+        Column({ space: AppSpace.sm }) {
+          Stack() {
+            SymbolGlyph($r('sys.symbol.folder'))
+              .fontSize(26)
+              .fontColor([AppColor.iconSecondary])
+          }
+          .width(60)
+          .height(60)
+          .borderRadius(30)
+          .backgroundColor(AppColor.fill)
+
+          Text(this.emptyTitle())
+            .fontSize(AppText.section)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(AppColor.textPrimary)
+            .margin({ top: AppSpace.xs })
+
+          Text(this.emptySubtitle())
+            .fontSize(AppText.caption)
+            .fontColor(AppColor.textSecondary)
         }
         .width('100%')
         .layoutWeight(1)

@@ -43,6 +43,10 @@ export struct DirectoryScopeSheet {
     this.vm.initialize(this.getUIContext().getHostContext() as common.UIAbilityContext);
   }
 
+  private canSaveHighlight(): boolean {
+    return this.vm.ready && (this.initialSetup || this.vm.dirty);
+  }
+
   build() {
     Column() {
       // 1. 顶部标题与操作栏（取消 / 保存直接收敛在右上角，无叉号、无底栏）
@@ -113,27 +117,29 @@ export struct DirectoryScopeSheet {
           Text(this.initialSetup ? '开始扫描' : '保存')
             .fontSize(AppText.caption)
             .fontWeight(FontWeight.Medium)
-            .fontColor((this.initialSetup || this.vm.dirty) ? Color.White : AppColor.textTertiary)
+            .fontColor(this.canSaveHighlight() ? Color.White : AppColor.textTertiary)
         }
         .height(30)
         .padding({ left: 14, right: 14 })
         .borderRadius(9)
         .justifyContent(FlexAlign.Center)
-        .backgroundColor((this.initialSetup || this.vm.dirty) ? Color.Transparent : AppColor.subtleSurface)
-        .linearGradient((this.initialSetup || this.vm.dirty) ? {
+        .backgroundColor(this.canSaveHighlight() ? Color.Transparent : AppColor.subtleSurface)
+        .linearGradient(this.canSaveHighlight() ? {
           direction: GradientDirection.Bottom,
           colors: [['#3B82F6', 0.0], ['#2563EB', 1.0]],
         } : undefined)
         .border({
-          width: (this.initialSetup || this.vm.dirty) ? 0 : 0.6,
+          width: this.canSaveHighlight() ? 0 : 0.6,
           color: AppColor.cardBorder,
         })
-        .shadow((this.initialSetup || this.vm.dirty) ? {
+        .shadow(this.canSaveHighlight() ? {
           radius: 6,
           color: 'rgba(37, 99, 235, 0.14)',
           offsetY: 2,
         } : undefined)
-        .hoverEffect((this.initialSetup || this.vm.dirty) ? HoverEffect.Highlight : HoverEffect.None)
+        .opacity(this.vm.ready ? 1.0 : 0.55)
+        .enabled(this.vm.ready)
+        .hoverEffect(this.canSaveHighlight() ? HoverEffect.Highlight : HoverEffect.None)
         .onClick(() => {
           this.onSaveAndClose();
         })
@@ -142,6 +148,25 @@ export struct DirectoryScopeSheet {
       .height(54)
       .padding({ left: AppSpace.lg, right: AppSpace.lg })
       .border({ width: { bottom: 0.5 }, color: { bottom: AppColor.cardBorder } })
+
+      // 顶层状态提示条（保存失败、授权缺失、单层目录截断等始终可见，不会被右侧滚动折叠）
+      if (this.vm.message.length > 0) {
+        Row({ space: AppSpace.xs }) {
+          SymbolGlyph($r('sys.symbol.info_circle'))
+            .fontSize(13)
+            .fontColor([AppColor.warning])
+          Text(this.vm.message)
+            .fontSize(12)
+            .fontColor(AppColor.warning)
+            .layoutWeight(1)
+            .maxLines(2)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+        }
+        .width('100%')
+        .padding({ left: AppSpace.lg, right: AppSpace.lg, top: 8, bottom: 8 })
+        .backgroundColor(AppColor.subtleSurface)
+        .border({ width: { bottom: 0.5 }, color: { bottom: AppColor.cardBorder } })
+      }
 
       // 2. 主体等高双栏：统一极轻通透底，仅以柔和细边框分隔「目录选择」与「排除规则」
       Row({ space: AppSpace.md }) {
@@ -263,8 +288,11 @@ export struct DirectoryScopeSheet {
     .clip(true)
   }
 
-  /** 请求关闭：无改动直接收起，有未保存改动时先二次确认（防重复弹窗）。 */
+  /** 请求关闭：无改动直接收起，有未保存改动时先二次确认（防重复弹窗与保存期并发关闭）。 */
   private requestClose(): void {
+    if (this.saving) {
+      return;
+    }
     if (!this.vm.dirty) {
       this.onClose();
       return;
@@ -290,9 +318,9 @@ export struct DirectoryScopeSheet {
     });
   }
 
-  /** 提交保存并通知主界面刷新索引范围（防双击重入）。 */
+  /** 提交保存并通知主界面刷新索引范围（防初始化前误点与双击重入）。 */
   private async onSaveAndClose(): Promise<void> {
-    if (this.saving) {
+    if (!this.vm.ready || this.saving || this.closeDialogOpen) {
       return;
     }
     if (!this.vm.dirty && !this.initialSetup) {
@@ -352,7 +380,7 @@ export struct DirectoryScopeSheet {
           this.vm.onExpand(node);
         })
 
-        this.checkBox(node)
+        this.checkBox(node, this.vm.stateOf(node))
 
         Text(node.name)
           .fontSize(AppText.body)
@@ -426,14 +454,14 @@ export struct DirectoryScopeSheet {
   }
 
   @Builder
-  private checkBox(node: TreeNode) {
+  private checkBox(node: TreeNode, state: string) {
     Stack() {
       Stack() {
-        if (this.vm.stateOf(node) === STATE_CHECKED) {
+        if (state === STATE_CHECKED) {
           SymbolGlyph($r('sys.symbol.checkmark'))
             .fontSize(11)
             .fontColor([AppColor.textOnBrand])
-        } else if (this.vm.stateOf(node) === STATE_PARTIAL) {
+        } else if (state === STATE_PARTIAL) {
           SymbolGlyph($r('sys.symbol.minus'))
             .fontSize(11)
             .fontColor([AppColor.textOnBrand])
@@ -443,10 +471,10 @@ export struct DirectoryScopeSheet {
       .height(18)
       .borderRadius(AppRadius.checkBox)
       .borderWidth(1.4)
-      .borderColor(this.vm.stateOf(node) === STATE_CHECKED || this.vm.stateOf(node) === STATE_PARTIAL
+      .borderColor(state === STATE_CHECKED || state === STATE_PARTIAL
         ? AppColor.brand
         : AppColor.iconSecondary)
-      .backgroundColor(this.vm.stateOf(node) === STATE_CHECKED || this.vm.stateOf(node) === STATE_PARTIAL
+      .backgroundColor(state === STATE_CHECKED || state === STATE_PARTIAL
         ? AppColor.brand
         : Color.Transparent)
     }
@@ -574,7 +602,7 @@ export struct DirectoryScopeSheet {
           .placeholderColor(AppColor.textTertiary)
           .placeholderFont({ size: AppText.caption })
           .onChange((value: string) => {
-            this.vm.newExcludeName = value;
+            this.vm.onNewExcludeNameChanged(value);
           })
           .onSubmit(() => {
             this.vm.addCustomName();
@@ -597,8 +625,8 @@ export struct DirectoryScopeSheet {
       }
       .width('100%')
 
-      if (this.vm.message.length > 0) {
-        Text(this.vm.message)
+      if (this.vm.customExcludeError.length > 0) {
+        Text(this.vm.customExcludeError)
           .fontSize(11)
           .fontColor(AppColor.warning)
           .width('100%')

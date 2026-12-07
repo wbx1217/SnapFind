@@ -2,7 +2,7 @@ import { common, OpenLinkOptions, Want, wantConstant } from '@kit.AbilityKit';
 import { uniformTypeDescriptor } from '@kit.ArkData';
 import { window } from '@kit.ArkUI';
 import { BusinessError, pasteboard } from '@kit.BasicServicesKit';
-import { fileUri } from '@kit.CoreFileKit';
+import { fileIo, fileUri } from '@kit.CoreFileKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { filePreview } from '@kit.PreviewKit';
 import { harmonyShare, systemShare } from '@kit.ShareKit';
@@ -17,6 +17,19 @@ export class FileActionService {
   private static normalizePath(rawPath: string): string {
     const collapsed: string = rawPath.replace(/\/+/g, '/');
     return collapsed.length > 1 ? collapsed.replace(/\/+$/, '') : collapsed;
+  }
+
+  /** 判断本地文件或目录是否仍存在，用于区分「已删除/移动」与「无打开方式/不支持预览」。 */
+  static fileExists(path: string): boolean {
+    const cleanPath: string = FileActionService.normalizePath(path);
+    if (cleanPath.length === 0) {
+      return false;
+    }
+    try {
+      return fileIo.accessSync(cleanPath);
+    } catch (_err) {
+      return false;
+    }
   }
 
   /** 根据文件名后缀通过 UTD 解析精确 MIME Type，便于系统路由到 WPS 等默认应用。 */
@@ -193,6 +206,8 @@ export class FileActionService {
   private static knockCleanup: (() => void) | null = null;
   /** 递增会话号：避免 clearActiveKnockShare() 或并发 shareFile() 在 await 期间被旧回调反注册。 */
   private static knockSessionId: number = 0;
+  /** 分享拉起中的重入锁：防止连点「分享」导致第二次 show() 失败并误清第一次的碰一碰会话。 */
+  private static shareInFlight: boolean = false;
 
   /** 解绑当前处于激活态的碰一碰分享监听。 */
   static clearActiveKnockShare(): void {
@@ -271,6 +286,10 @@ export class FileActionService {
 
   /** 调用鸿蒙系统 ShareKit 分享文件，并与面板生命周期同步启停碰一碰分享。 */
   static async shareFile(context: common.UIAbilityContext, path: string, title: string): Promise<boolean> {
+    if (FileActionService.shareInFlight) {
+      return true;
+    }
+    FileActionService.shareInFlight = true;
     let controller: systemShare.ShareController | null = null;
     let onDismiss: (() => void) | null = null;
     try {
@@ -314,6 +333,8 @@ export class FileActionService {
       const e = err as BusinessError;
       hilog.error(LOG_DOMAIN, LOG_TAG, `shareFile failed: code=${e.code} msg=${e.message} path=${path}`);
       return false;
+    } finally {
+      FileActionService.shareInFlight = false;
     }
   }
 
