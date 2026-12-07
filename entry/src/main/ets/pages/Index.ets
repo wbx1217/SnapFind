@@ -242,8 +242,8 @@ struct Index {
 
   /**
    * 搜索框前置按键拦截（优先于输入法与 Search 内部处理）：
-   * ArkUI Search 获焦时会吞掉 ↑/↓（用于光标移动），导致外层 Stack.onKeyEvent 收不到。
-   * 在这里提前拦截 ↑/↓、Esc 与 Ctrl+Shift+C，其余打字/选词/左右键一律放行（返回 false）。
+   * 仅拦截「无任何修饰键」的 ↑/↓ 与 Esc，严格放行 Ctrl/Alt/Shift/Meta(Logo) 一切组合键
+   * （如 Ctrl+C/V/A/X/Z、Shift+↑/↓、Ctrl+Space、Logo+↑/↓ 等），避免与系统或编辑快捷键冲突。
    */
   private handleSearchPreImeKey(event: KeyEvent): boolean {
     if (event.type !== KeyType.Down || this.showScopeSheet) {
@@ -251,21 +251,23 @@ struct Index {
     }
 
     let ctrlPressed: boolean = false;
+    let altPressed: boolean = false;
     let shiftPressed: boolean = false;
+    const metaPressed: boolean = event.metaKey !== 0;
     try {
-      ctrlPressed = event.getModifierKeyState !== undefined && event.getModifierKeyState(['Ctrl']);
-      shiftPressed = event.getModifierKeyState !== undefined && event.getModifierKeyState(['Shift']);
+      if (event.getModifierKeyState !== undefined) {
+        ctrlPressed = event.getModifierKeyState(['Ctrl']);
+        altPressed = event.getModifierKeyState(['Alt']);
+        shiftPressed = event.getModifierKeyState(['Shift']);
+      }
     } catch (_err) {
       ctrlPressed = false;
+      altPressed = false;
       shiftPressed = false;
     }
 
-    if (ctrlPressed && shiftPressed && event.keyCode === KeyCode.KEYCODE_C) {
-      const target: ResultItem | null = this.vm.selectedItem;
-      if (target !== null) {
-        this.copySelectedPathByKey(target);
-        return true;
-      }
+    // 任意修饰键按下时全部交由输入法、文本框或系统处理，绝不抢占。
+    if (ctrlPressed || altPressed || shiftPressed || metaPressed) {
       return false;
     }
 
@@ -293,35 +295,49 @@ struct Index {
   }
 
   /**
-   * 桌面端键盘快捷键：
+   * 桌面端键盘快捷键（严格隔离 Alt / Meta(Logo) 及修饰键，绝不与系统快捷键或文本编辑快捷键冲突）：
    * - Ctrl + F：聚焦搜索框
-   * - Ctrl + Shift + C：复制当前选中搜索结果的完整文件路径
-   * - Esc：半模态开着时关闭半模态；焦点在自定义后缀框时失焦；有搜索词时清空搜索词；否则让搜索框失焦
-   * - ↑ / ↓：切换选中结果并滚动至视口内（若焦点仍在搜索框则自动移交至工作台，紧接着可直接 Space 预览 / Enter 打开）
-   * - Enter：用默认应用打开当前选中文件/目录（搜索框内由 onSubmit 承接，自定义后缀框内让给提交后缀，互不重复）
-   * - Space：非文本输入态下调用系统 PreviewKit 快速预览当前选中文件
+   * - Ctrl + Shift + C：非文本编辑态下复制当前选中搜索结果的完整文件路径
+   * - Esc（无修饰键）：半模态开着时关闭半模态；焦点在自定义后缀框时失焦；有搜索词时清空搜索词；否则让搜索框失焦
+   * - ↑ / ↓（无修饰键）：切换选中结果并滚动至视口内
+   * - Enter（无修饰键）：工作台获焦时用默认应用打开当前选中文件/目录
+   * - Space（无修饰键）：工作台获焦时调用系统 PreviewKit 快速预览当前选中文件
    */
   private handleKeyEvent(event: KeyEvent): void {
     if (event.type !== KeyType.Down) {
       return;
     }
-    // 右侧半模态打开时，Esc 触发安全关闭，其余快捷键不穿透到主列表。
+
+    let ctrlPressed: boolean = false;
+    let altPressed: boolean = false;
+    let shiftPressed: boolean = false;
+    const metaPressed: boolean = event.metaKey !== 0;
+    try {
+      if (event.getModifierKeyState !== undefined) {
+        ctrlPressed = event.getModifierKeyState(['Ctrl']);
+        altPressed = event.getModifierKeyState(['Alt']);
+        shiftPressed = event.getModifierKeyState(['Shift']);
+      }
+    } catch (_err) {
+      ctrlPressed = false;
+      altPressed = false;
+      shiftPressed = false;
+    }
+
+    // 严禁拦截任何带 Alt 或系统 Logo(Meta) 键的组合快捷键。
+    if (altPressed || metaPressed) {
+      return;
+    }
+
+    const noModifier: boolean = !ctrlPressed && !shiftPressed;
+
+    // 右侧半模态打开时，仅无修饰键 Esc 触发安全关闭，其余快捷键不穿透到主列表。
     if (this.showScopeSheet) {
-      if (event.keyCode === KeyCode.KEYCODE_ESCAPE) {
+      if (noModifier && event.keyCode === KeyCode.KEYCODE_ESCAPE) {
         this.requestCloseScopeSheet();
         event.stopPropagation();
       }
       return;
-    }
-
-    let ctrlPressed: boolean = false;
-    let shiftPressed: boolean = false;
-    try {
-      ctrlPressed = event.getModifierKeyState !== undefined && event.getModifierKeyState(['Ctrl']);
-      shiftPressed = event.getModifierKeyState !== undefined && event.getModifierKeyState(['Shift']);
-    } catch (_err) {
-      ctrlPressed = false;
-      shiftPressed = false;
     }
 
     if (ctrlPressed && shiftPressed && event.keyCode === KeyCode.KEYCODE_C) {
@@ -340,6 +356,11 @@ struct Index {
         // ignore focus error
       }
       event.stopPropagation();
+      return;
+    }
+
+    // 以下均为纯单键快捷键，存在 Ctrl/Shift 修饰键时一律放行（保护 Ctrl+Space、Shift+↑/↓、Ctrl+C/V/A 等）。
+    if (!noModifier) {
       return;
     }
 
@@ -575,6 +596,7 @@ struct Index {
               .placeholderColor(AppColor.textTertiary)
               .placeholderFont({ size: AppText.body })
               .textFont({ size: AppText.body })
+              .copyOption(CopyOptions.LocalDevice)
               .onFocus(() => {
                 this.searchInputFocused = true;
               })

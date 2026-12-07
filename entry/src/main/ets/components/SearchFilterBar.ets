@@ -5,6 +5,8 @@ import { KIND_CATEGORIES, KindCategorySpec } from '../common/util/FileKindIcon';
 import { extsMatchMask } from '../domain/ExtTable';
 import { SearchViewModel } from '../viewmodel/SearchViewModel';
 
+const CUSTOM_EXT_INPUT_ID: string = 'custom_ext_input';
+
 /**
  * 紧凑筛选与排序工具条：
  * - 左侧：独立裁剪（clip）的可横向滚动后缀胶囊区（窄窗自动在胶囊区内横向滚动，永不与右侧图标重叠）；
@@ -219,6 +221,7 @@ export struct SearchFilterBar {
                   .fontSize(11)
                   .fontColor([AppColor.textTertiary])
                 TextInput({ text: this.customInput, placeholder: '自定义后缀 回车' })
+                  .id(CUSTOM_EXT_INPUT_ID)
                   .width(104)
                   .height(24)
                   .padding(0)
@@ -227,6 +230,7 @@ export struct SearchFilterBar {
                   .placeholderColor(AppColor.textTertiary)
                   .fontColor(AppColor.textPrimary)
                   .backgroundColor(Color.Transparent)
+                  .copyOption(CopyOptions.LocalDevice)
                   .enterKeyType(EnterKeyType.Done)
                   .onChange((val: string) => {
                     this.customInput = val;
@@ -246,6 +250,13 @@ export struct SearchFilterBar {
               .borderRadius(13)
               .backgroundColor(AppColor.surface)
               .border({ width: 0.8, color: AppColor.divider, style: BorderStyle.Dashed })
+              .onClick(() => {
+                try {
+                  this.getUIContext().getFocusController().requestFocus(CUSTOM_EXT_INPUT_ID);
+                } catch (_err) {
+                  // ignore
+                }
+              })
             }
           }
           .padding({ right: 6 })

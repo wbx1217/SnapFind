@@ -539,6 +539,7 @@ export struct DirectoryScopeSheet {
           .padding({ left: AppSpace.sm, right: AppSpace.sm })
           .placeholderColor(AppColor.textTertiary)
           .placeholderFont({ size: AppText.caption })
+          .copyOption(CopyOptions.LocalDevice)
           .onChange((value: string) => {
             this.vm.onNewExcludeNameChanged(value);
           })
