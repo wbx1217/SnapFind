@@ -10,6 +10,7 @@ import { SoundFeedbackService } from '../data/service/SoundFeedbackService';
 import { ResultItem } from '../data/model/ResultItem';
 import { normalizeExtInput } from '../domain/ExtFilter';
 import { extsMatchMask } from '../domain/ExtTable';
+import { sortScanRoots } from '../common/util/FileKindIcon';
 import { MERGE_DROP, MERGE_NEW, planMerge } from '../domain/ResultMerge';
 import { ScanConfig } from '../domain/ScanConfig';
 import { ScanRootManager } from '../domain/ScanRootManager';
@@ -486,7 +487,7 @@ export class SearchViewModel {
     this.authorized = this.rootManager.isAuthorized();
     this.authorizedPath = this.rootManager.getAuthorizedPath();
     this.selectedCount = this.rootManager.getSelectedCount();
-    this.scanRoots = this.rootManager.getScanRoots().slice();
+    this.scanRoots = sortScanRoots(this.rootManager.getScanRoots(), this.authorizedPath);
   }
 
   private startProgressPolling(): void {

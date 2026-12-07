@@ -169,6 +169,55 @@ export function scanRootLabel(path: string): string {
   return leaf.length > 0 ? leaf : path;
 }
 
+/**
+ * 侧边栏「索引目录」展示排序：
+ * 1. 授权根目录直属的「桌面 → 文档 → 下载」固定置顶，建立稳定肌肉记忆；
+ * 2. 其余自选目录按展示名称忽略大小写自然升序，同名时按完整路径兜底保证顺序确定。
+ */
+export function sortScanRoots(roots: string[], authorizedPath: string): string[] {
+  const authPrefix: string = authorizedPath.replace(/\/+$/, '');
+  const sorted: string[] = roots.slice();
+  sorted.sort((a: string, b: string): number => {
+    const rankDiff: number = pinnedRootRank(a, authPrefix) - pinnedRootRank(b, authPrefix);
+    if (rankDiff !== 0) {
+      return rankDiff;
+    }
+    const labelA: string = scanRootLabel(a);
+    const labelB: string = scanRootLabel(b);
+    const nameDiff: number = labelA.toLowerCase().localeCompare(labelB.toLowerCase());
+    if (nameDiff !== 0) {
+      return nameDiff;
+    }
+    return a.localeCompare(b);
+  });
+  return sorted;
+}
+
+function pinnedRootRank(path: string, authPrefix: string): number {
+  const clean: string = path.replace(/\/+$/, '');
+  if (authPrefix.length > 0) {
+    const prefix: string = `${authPrefix}/`;
+    if (!clean.startsWith(prefix)) {
+      return 3;
+    }
+    const rel: string = clean.slice(prefix.length);
+    if (rel.includes('/')) {
+      return 3;
+    }
+  }
+  const low: string = leafName(clean).toLowerCase();
+  if (low === 'desktop') {
+    return 0;
+  }
+  if (low === 'documents') {
+    return 1;
+  }
+  if (low === 'download' || low === 'downloads') {
+    return 2;
+  }
+  return 3;
+}
+
 function leafName(path: string): string {
   const idx: number = path.lastIndexOf('/');
   return idx >= 0 ? path.slice(idx + 1) : path;

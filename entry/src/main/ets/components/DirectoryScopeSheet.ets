@@ -63,10 +63,11 @@ export struct DirectoryScopeSheet {
               .fontSize(11)
               .fontColor(AppColor.textSecondary)
             if (this.vm.dirty) {
-              Circle()
+              Row()
                 .width(5)
                 .height(5)
-                .fill(AppColor.brand)
+                .borderRadius(2.5)
+                .backgroundColor(AppColor.brand)
               Text('未保存')
                 .fontSize(11)
                 .fontWeight(FontWeight.Medium)

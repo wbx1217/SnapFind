@@ -293,7 +293,10 @@ export class DirectoryTreeViewModel {
     const rawDirs: DirNode[] = DirectoryTreeRepository.listDirs(node.path, names);
     const truncated: boolean = rawDirs.length > DirectoryTreeRepository.PAGE_LIMIT;
     const dirs: DirNode[] = truncated ? rawDirs.slice(0, DirectoryTreeRepository.PAGE_LIMIT) : rawDirs;
-    node.children = dirs.map((dir: DirNode): TreeNode =>
+    // 系统固定排除目录（appdata / Trash / Recent）不可选，直接从目录树中隐藏，避免无意义的禁选提示。
+    const visibleDirs: DirNode[] = dirs.filter((dir: DirNode): boolean =>
+      ExcludePolicy.blockSource(dir.name, this.disabledDefaults, this.customExcludeNames) !== BLOCK_SOURCE_SYSTEM);
+    node.children = visibleDirs.map((dir: DirNode): TreeNode =>
       new TreeNode(`${node.path}/${dir.name}`, dir.name, node.depth + 1, dir.blocked));
     node.loaded = true;
     if (truncated) {

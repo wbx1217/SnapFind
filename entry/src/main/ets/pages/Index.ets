@@ -483,7 +483,7 @@ struct Index {
 
             if (this.vm.initialized && !this.vm.authorized) {
               Row({ space: 5 }) {
-                Circle().width(6).height(6).fill(AppColor.warning)
+                Row().width(6).height(6).borderRadius(3).backgroundColor(AppColor.warning)
                 Text('未授权')
                   .fontSize(AppText.micro)
                   .fontColor(AppColor.textSecondary)
