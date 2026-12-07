@@ -122,6 +122,15 @@ export class ExcludePolicy {
     if (name.length === 0) {
       return { ok: false, reason: '请输入要排除的目录名。' };
     }
+    if (name.indexOf('/') >= 0 || name.indexOf('\\') >= 0) {
+      return { ok: false, reason: '仅支持单个目录名，不能包含路径分隔符（/ 或 \\）。' };
+    }
+    if (name.indexOf('*') >= 0 || name.indexOf('?') >= 0) {
+      return { ok: false, reason: '暂不支持通配符（* 或 ?），请输入精确目录名。' };
+    }
+    if (name.startsWith('.')) {
+      return { ok: false, reason: '以「.」开头的隐藏目录已默认跳过，无需添加。' };
+    }
     if (ExcludePolicy.containsName(customNames, name)) {
       return { ok: false, reason: `「${name}」已在自定义名单中。` };
     }

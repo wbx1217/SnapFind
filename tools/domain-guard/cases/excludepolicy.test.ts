@@ -93,4 +93,18 @@ describe('ExcludePolicy / 新增自定义项校验', () => {
   it('首尾空格被裁剪后再判定重复', () => {
     expect(ExcludePolicy.checkAddCustom(['mytemp'], [], '  mytemp  ').ok).assertFalse();
   });
+
+  it('包含路径分隔符被拒绝', () => {
+    expect(ExcludePolicy.checkAddCustom([], [], 'Documents/temp').ok).assertFalse();
+    expect(ExcludePolicy.checkAddCustom([], [], 'a\\b').ok).assertFalse();
+  });
+
+  it('包含通配符被拒绝', () => {
+    expect(ExcludePolicy.checkAddCustom([], [], '*.log').ok).assertFalse();
+    expect(ExcludePolicy.checkAddCustom([], [], 'temp?').ok).assertFalse();
+  });
+
+  it('以点开头的隐藏目录被拒绝', () => {
+    expect(ExcludePolicy.checkAddCustom([], [], '.git').ok).assertFalse();
+  });
 });
