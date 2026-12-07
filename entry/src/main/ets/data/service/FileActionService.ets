@@ -61,28 +61,28 @@ export class FileActionService {
     if (isFolder) {
       return FileActionService.openDirectory(context, cleanPath);
     }
-    const uri: string = fileUri.getUriFromPath(cleanPath);
     const mimeType: string = FileActionService.resolveMimeType(cleanPath);
-
-    // 关键：本应用通过 Picker 持久化持有的是 READ_MODE，因此跨应用临时授权 flags 必须严格使用
-    // FLAG_AUTH_READ_URI_PERMISSION（若附加 WRITE 标志，UPMS 会因调用方无写权限而整条拒绝授权，
-    // 导致目标应用拉起后读不到文件、停在主页或提示「该文件可能已移动或重命名」）。
-    const want: Want = {
-      action: 'ohos.want.action.viewData',
-      uri: uri,
-      flags: wantConstant.Flags.FLAG_AUTH_READ_URI_PERMISSION,
-    };
-    if (mimeType.length > 0) {
-      want.type = mimeType;
-    }
+    let uri: string = '';
     try {
-      hilog.info(LOG_DOMAIN, LOG_TAG, `openFile start: type=${mimeType} uri=${uri}`);
+      uri = fileUri.getUriFromPath(cleanPath);
+      // 关键：本应用通过 Picker 持久化持有的是 READ_MODE，因此跨应用临时授权 flags 必须严格使用
+      // FLAG_AUTH_READ_URI_PERMISSION（若附加 WRITE 标志，UPMS 会因调用方无写权限而整条拒绝授权，
+      // 导致目标应用拉起后读不到文件、停在主页或提示「该文件可能已移动或重命名」）。
+      const want: Want = {
+        action: 'ohos.want.action.viewData',
+        uri: uri,
+        flags: wantConstant.Flags.FLAG_AUTH_READ_URI_PERMISSION,
+      };
+      if (mimeType.length > 0) {
+        want.type = mimeType;
+      }
+      hilog.info(LOG_DOMAIN, LOG_TAG, `openFile start: type=${mimeType}`);
       await context.startAbility(want);
       return true;
     } catch (err) {
       const e = err as BusinessError;
-      hilog.warn(LOG_DOMAIN, LOG_TAG, `openFile with type failed (${e.code}): ${e.message}, retry without type`);
-      if (mimeType.length === 0) {
+      hilog.warn(LOG_DOMAIN, LOG_TAG, `openFile with type failed (${e.code}), retry without type`);
+      if (mimeType.length === 0 || uri.length === 0) {
         return false;
       }
       try {
@@ -95,7 +95,7 @@ export class FileActionService {
         return true;
       } catch (err2) {
         const e2 = err2 as BusinessError;
-        hilog.error(LOG_DOMAIN, LOG_TAG, `openFile failed: code=${e2.code} msg=${e2.message} path=${cleanPath}`);
+        hilog.error(LOG_DOMAIN, LOG_TAG, `openFile failed: code=${e2.code}`);
         return false;
       }
     }
@@ -108,23 +108,27 @@ export class FileActionService {
     focusName: string = ''
   ): Promise<boolean> {
     const cleanTarget: string = FileActionService.normalizePath(targetPath);
-    const targetUri: string = fileUri.getUriFromPath(cleanTarget);
-    const params: Record<string, Object> = focusName.length > 0
-      ? { 'fileUri': targetUri, 'fileName': focusName }
-      : { 'fileUri': targetUri };
+    let params: Record<string, Object> = {};
     try {
+      const targetUri: string = fileUri.getUriFromPath(cleanTarget);
+      params = focusName.length > 0
+        ? { 'fileUri': targetUri, 'fileName': focusName }
+        : { 'fileUri': targetUri };
       // 官方推荐 openLink + filemanager://openDirectory + parameters.fileUri
       // 传入文件本身 URI 时，文件管理器会自动停在父目录并调用 jumpToFocusFile 高亮选中该文件。
       const options: OpenLinkOptions = {
         appLinkingOnly: false,
         parameters: params,
       };
-      hilog.info(LOG_DOMAIN, LOG_TAG, `openDirectory openLink: uri=${targetUri} focus=${focusName}`);
+      hilog.info(LOG_DOMAIN, LOG_TAG, `openDirectory openLink (hasFocus=${focusName.length > 0})`);
       await context.openLink('filemanager://openDirectory', options);
       return true;
     } catch (err) {
       const e = err as BusinessError;
-      hilog.warn(LOG_DOMAIN, LOG_TAG, `openDirectory openLink failed (${e.code}): ${e.message}, try startAbility`);
+      hilog.warn(LOG_DOMAIN, LOG_TAG, `openDirectory openLink failed (${e.code}), try startAbility`);
+      if (Object.keys(params).length === 0) {
+        return false;
+      }
       try {
         const fallbackWant: Want = {
           bundleName: 'com.huawei.hmos.filemanager',
@@ -135,7 +139,7 @@ export class FileActionService {
         return true;
       } catch (err2) {
         const e2 = err2 as BusinessError;
-        hilog.error(LOG_DOMAIN, LOG_TAG, `openDirectory explicit failed: code=${e2.code} msg=${e2.message}`);
+        hilog.error(LOG_DOMAIN, LOG_TAG, `openDirectory explicit failed: code=${e2.code}`);
         return false;
       }
     }
@@ -147,7 +151,7 @@ export class FileActionService {
       const cleanPath: string = FileActionService.normalizePath(path);
       const uri: string = fileUri.getUriFromPath(cleanPath);
       const can: boolean = await filePreview.canPreview(context, uri);
-      hilog.info(LOG_DOMAIN, LOG_TAG, `previewFile canPreview=${can} title=${title}`);
+      hilog.info(LOG_DOMAIN, LOG_TAG, `previewFile canPreview=${can}`);
       if (!can) {
         return false;
       }
@@ -157,11 +161,11 @@ export class FileActionService {
         mimeType: FileActionService.resolveMimeType(cleanPath),
       };
       await filePreview.openPreview(context, info);
-      hilog.info(LOG_DOMAIN, LOG_TAG, `previewFile opened: ${title}`);
+      hilog.info(LOG_DOMAIN, LOG_TAG, 'previewFile opened');
       return true;
     } catch (err) {
       const e = err as BusinessError;
-      hilog.error(LOG_DOMAIN, LOG_TAG, `previewFile failed: code=${e.code} msg=${e.message} path=${path}`);
+      hilog.error(LOG_DOMAIN, LOG_TAG, `previewFile failed: code=${e.code}`);
       return false;
     }
   }
@@ -181,10 +185,8 @@ export class FileActionService {
     const leaf: string = idx >= 0 ? cleanPath.slice(idx + 1) : cleanPath;
     if (isFolder) {
       const parent: string = idx > 0 ? cleanPath.slice(0, idx) : cleanPath;
-      hilog.info(LOG_DOMAIN, LOG_TAG, `locateParent(folder): parent=${parent} focus=${leaf}`);
       return FileActionService.openDirectory(context, parent, leaf);
     }
-    hilog.info(LOG_DOMAIN, LOG_TAG, `locateParent(file): target=${cleanPath} focus=${leaf}`);
     return FileActionService.openDirectory(context, cleanPath, leaf);
   }
 
@@ -315,7 +317,7 @@ export class FileActionService {
       ctrl.on('dismiss', dismissHandler);
       await FileActionService.activateKnockShare(context, sharedData);
 
-      hilog.info(LOG_DOMAIN, LOG_TAG, `shareFile show: utd=${utd} title=${title}`);
+      hilog.info(LOG_DOMAIN, LOG_TAG, `shareFile show: utd=${utd}`);
       await ctrl.show(context, {
         selectionMode: systemShare.SelectionMode.SINGLE,
         previewMode: systemShare.SharePreviewMode.DETAIL,
@@ -331,7 +333,7 @@ export class FileActionService {
       }
       FileActionService.clearActiveKnockShare();
       const e = err as BusinessError;
-      hilog.error(LOG_DOMAIN, LOG_TAG, `shareFile failed: code=${e.code} msg=${e.message} path=${path}`);
+      hilog.error(LOG_DOMAIN, LOG_TAG, `shareFile failed: code=${e.code}`);
       return false;
     } finally {
       FileActionService.shareInFlight = false;

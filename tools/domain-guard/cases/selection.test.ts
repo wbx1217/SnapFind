@@ -125,3 +125,23 @@ describe('SelectionModel / 幂等（dirty 判定的前提）', () => {
     expect(m.getExcludes()).assertArray(['/u/Desktop/tmp']);
   });
 });
+
+describe('SelectionModel / 名字级排除冲突裁剪与段名提取', () => {
+  it('includedSegmentNames 同时提取中间祖先段与末级段（不含授权根自身）', () => {
+    const m = new SelectionModel();
+    m.load(['/storage/Users/currentUser/Projects/demo/src'], []);
+    const segs = m.includedSegmentNames('/storage/Users/currentUser');
+    expect(segs).assertSet(['Projects', 'demo', 'src']);
+  });
+
+  it('pruneByExcludedNames 剔除末级或中间段命中排除名单的已选路径（忽略大小写）', () => {
+    const m = new SelectionModel();
+    m.load(
+      ['/u/Desktop', '/u/node_modules', '/u/Projects/Node_Modules/pkg'],
+      ['/u/Desktop/temp_cache']
+    );
+    m.pruneByExcludedNames('/u', ['node_modules', 'TEMP_CACHE']);
+    expect(m.getIncludes()).assertArray(['/u/Desktop']);
+    expect(m.getExcludes()).assertArray([]);
+  });
+});

@@ -13,14 +13,26 @@ const KEY_LABEL: string = 'root_label';
 /** 授权根的本地持久化，只存 uri/path/label，不涉及任何文件内容。 */
 export class RootAuthStore {
   private context: common.UIAbilityContext;
+  private storePromise: Promise<preferences.Preferences> | null = null;
+  private writeChain: Promise<void> = Promise.resolve();
 
   constructor(context: common.UIAbilityContext) {
     this.context = context;
   }
 
+  private getStore(): Promise<preferences.Preferences> {
+    if (this.storePromise === null) {
+      this.storePromise = preferences.getPreferences(this.context, STORE_NAME).catch((err: Object) => {
+        this.storePromise = null;
+        throw err as Error;
+      });
+    }
+    return this.storePromise;
+  }
+
   async load(): Promise<AuthorizedRoot | null> {
     try {
-      const store: preferences.Preferences = await preferences.getPreferences(this.context, STORE_NAME);
+      const store: preferences.Preferences = await this.getStore();
       const uri: string = store.getSync(KEY_URI, '') as string;
       const rawPath: string = store.getSync(KEY_PATH, '') as string;
       const label: string = store.getSync(KEY_LABEL, '') as string;
@@ -37,29 +49,37 @@ export class RootAuthStore {
     }
   }
 
-  async save(root: AuthorizedRoot): Promise<void> {
-    try {
-      const store: preferences.Preferences = await preferences.getPreferences(this.context, STORE_NAME);
-      await store.put(KEY_URI, root.uri);
-      await store.put(KEY_PATH, root.path);
-      await store.put(KEY_LABEL, root.label);
-      await store.flush();
-    } catch (err) {
-      const e = err as BusinessError;
-      hilog.error(LOG_DOMAIN, LOG_TAG, `auth store save failed: ${e.code}`);
-    }
+  save(root: AuthorizedRoot): Promise<void> {
+    const next: Promise<void> = this.writeChain.then(async (): Promise<void> => {
+      try {
+        const store: preferences.Preferences = await this.getStore();
+        store.putSync(KEY_URI, root.uri);
+        store.putSync(KEY_PATH, root.path);
+        store.putSync(KEY_LABEL, root.label);
+        await store.flush();
+      } catch (err) {
+        const e = err as BusinessError;
+        hilog.error(LOG_DOMAIN, LOG_TAG, `auth store save failed: ${e.code}`);
+      }
+    });
+    this.writeChain = next;
+    return next;
   }
 
-  async clear(): Promise<void> {
-    try {
-      const store: preferences.Preferences = await preferences.getPreferences(this.context, STORE_NAME);
-      await store.delete(KEY_URI);
-      await store.delete(KEY_PATH);
-      await store.delete(KEY_LABEL);
-      await store.flush();
-    } catch (err) {
-      const e = err as BusinessError;
-      hilog.error(LOG_DOMAIN, LOG_TAG, `auth store clear failed: ${e.code}`);
-    }
+  clear(): Promise<void> {
+    const next: Promise<void> = this.writeChain.then(async (): Promise<void> => {
+      try {
+        const store: preferences.Preferences = await this.getStore();
+        store.deleteSync(KEY_URI);
+        store.deleteSync(KEY_PATH);
+        store.deleteSync(KEY_LABEL);
+        await store.flush();
+      } catch (err) {
+        const e = err as BusinessError;
+        hilog.error(LOG_DOMAIN, LOG_TAG, `auth store clear failed: ${e.code}`);
+      }
+    });
+    this.writeChain = next;
+    return next;
   }
 }

@@ -52,6 +52,8 @@ pub struct FileIndex {
     meta_done: AtomicUsize,
     /// 索引内容版本号：`u32` 与 JS number 一一对应。
     revision: AtomicU32,
+    /// 持久化数据代数：命名空间提交、校准或水合写入新元数据时递增，用于跳过无变化的重复快照落盘。
+    persist_version: AtomicU64,
 }
 
 impl FileIndex {
@@ -67,7 +69,18 @@ impl FileIndex {
             gen_atomic: AtomicU64::new(0),
             meta_done: AtomicUsize::new(0),
             revision: AtomicU32::new(0),
+            persist_version: AtomicU64::new(0),
         }
+    }
+
+    #[inline]
+    pub fn persist_version(&self) -> u64 {
+        self.persist_version.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn bump_persist_version(&self) {
+        self.persist_version.fetch_add(1, Ordering::AcqRel);
     }
 
     pub fn len(&self) -> usize {
@@ -182,6 +195,7 @@ impl FileIndex {
         if changed {
             self.bump_revision();
         }
+        self.bump_persist_version();
         drop(guard);
         // 在写锁外释放旧索引，避免释放数十 MB 时阻塞并发搜索读锁。
         drop(old_store);
@@ -202,6 +216,7 @@ impl FileIndex {
         let guard = self.data.read();
         if guard.generation == gen {
             self.meta_done.fetch_add(done, Ordering::Relaxed);
+            self.bump_persist_version();
         }
     }
 
@@ -213,6 +228,7 @@ impl FileIndex {
         }
         guard.calibrating = false;
         self.meta_done.store(guard.meta_total, Ordering::Relaxed);
+        self.bump_persist_version();
         true
     }
 

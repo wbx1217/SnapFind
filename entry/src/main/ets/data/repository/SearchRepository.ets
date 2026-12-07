@@ -5,31 +5,34 @@ import { LOG_DOMAIN, LOG_TAG } from '../../common/constants/AppConfig';
 import { SortOrder } from '../../common/constants/SearchKinds';
 import { SearchEngineBridge } from '../native/SearchEngineBridge';
 
-/** 搜索失败时的空结果，字段与 SearchResult 对齐，避免调用方到处判空。 */
-const EMPTY_RESULT: SearchResult = {
-  hits: [],
-  totalMatched: 0,
-  truncated: false,
-  count: 0,
-  scanning: false
-};
+/** 搜索失败时的空结果工厂：每次返回全新对象，防止调用方原地修改数组污染全局兜底值。 */
+function emptyResult(): SearchResult {
+  return {
+    hits: [],
+    totalMatched: 0,
+    truncated: false,
+    count: 0,
+    scanning: false
+  };
+}
 
 /**
- * 状态读取失败时的兜底值。
+ * 状态读取失败时的兜底值工厂。
  *
- * `revision: -1` 是刻意的：`observeProgress` 用 `lastRevision >= 0` 判断
- * 「是否已建立基线」，返回 -1 会让下一次成功读到的 revision 走「有变化」分支重查，
- * 而不是被误判成「没变化」而永远不刷新。
+ * `revision: -1` 是刻意的：`observeStatus` 识别 `< 0` 跳过异常帧，
+ * 避免清零计数或破坏 `lastRevision` 基线。
  */
-const EMPTY_STATUS: EngineStatus = {
-  scanning: false,
-  calibrating: false,
-  metaDone: 0,
-  metaTotal: 0,
-  count: 0,
-  revision: -1,
-  roots: []
-};
+function emptyStatus(): EngineStatus {
+  return {
+    scanning: false,
+    calibrating: false,
+    metaDone: 0,
+    metaTotal: 0,
+    count: 0,
+    revision: -1,
+    roots: []
+  };
+}
 
 /** 仓储层：对上层隐藏 .so 细节，并统一处理原生调用失败。 */
 export class SearchRepository {
@@ -69,7 +72,7 @@ export class SearchRepository {
     } catch (err) {
       const e = err as BusinessError;
       hilog.error(LOG_DOMAIN, LOG_TAG, `getStatus failed: ${e.code}`);
-      return EMPTY_STATUS;
+      return emptyStatus();
     }
   }
 
@@ -85,7 +88,7 @@ export class SearchRepository {
     } catch (err) {
       const e = err as BusinessError;
       hilog.error(LOG_DOMAIN, LOG_TAG, `search failed: ${e.code}`);
-      return EMPTY_RESULT;
+      return emptyResult();
     }
   }
 

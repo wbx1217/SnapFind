@@ -59,7 +59,7 @@ export class RootAuthService {
         path: path,
         label: RootAuthService.labelOf(path),
       };
-      hilog.info(LOG_DOMAIN, LOG_TAG, `root authorized: ${path}`);
+      hilog.info(LOG_DOMAIN, LOG_TAG, 'root authorized');
       return root;
     } catch (err) {
       const e = err as BusinessError;

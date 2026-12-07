@@ -14,12 +14,14 @@ pub struct Hydrated {
 }
 
 /// 同步为指定 path 补齐元数据（上限 `HYDRATE_LIMIT` 条）。
+/// 返回 `(水合结果, 本次是否向索引写入了新的 verified 元数据)`。
 ///
 /// 通过 `IndexStore::find_by_path` O(1) 定位到 `doc_id`，
 /// 锁外执行 `symlink_metadata` 并通过 `MetaCell::store` 无锁写回。
 /// 已确认/已失败的条目直接返回当前原子值，避免重复 syscall。
-pub fn hydrate_paths(store: &IndexStore, paths: &[String], gen: u64) -> Vec<Hydrated> {
+pub fn hydrate_paths(store: &IndexStore, paths: &[String], gen: u64) -> (Vec<Hydrated>, bool) {
     let mut out = Vec::with_capacity(paths.len().min(HYDRATE_LIMIT));
+    let mut mutated = false;
     for path in paths.iter().take(HYDRATE_LIMIT) {
         let Some(idx) = store.find_by_path(path.as_str()) else {
             continue;
@@ -41,6 +43,7 @@ pub fn hydrate_paths(store: &IndexStore, paths: &[String], gen: u64) -> Vec<Hydr
         match read_meta(path.as_str()) {
             Some((size, mtime)) => {
                 cell.store(size, mtime, gen);
+                mutated = true;
                 out.push(Hydrated {
                     path: path.clone(),
                     size,
@@ -62,7 +65,7 @@ pub fn hydrate_paths(store: &IndexStore, paths: &[String], gen: u64) -> Vec<Hydr
             }
         }
     }
-    out
+    (out, mutated)
 }
 
 #[cfg(test)]
@@ -96,7 +99,8 @@ mod tests {
         b.push_path(&p, KIND_DOCUMENT, 0, 0);
         let store = b.finish();
 
-        let out = hydrate_paths(&store, &[p], 7);
+        let (out, mutated) = hydrate_paths(&store, &[p], 7);
+        assert!(mutated);
         assert_eq!(out.len(), 1);
         assert!(out[0].verified);
         assert!(!out[0].failed);
@@ -114,7 +118,8 @@ mod tests {
         b.push_path(&p, KIND_DOCUMENT, 1234, 999);
         let store = b.finish();
 
-        let out = hydrate_paths(&store, &[p], 7);
+        let (out, mutated) = hydrate_paths(&store, &[p], 7);
+        assert!(!mutated);
         assert_eq!(out.len(), 1);
         assert!(!out[0].verified);
         assert!(out[0].failed);
@@ -138,7 +143,7 @@ mod tests {
         let many: Vec<String> = (0..(HYDRATE_LIMIT + 20))
             .map(|i| paths[i % paths.len()].clone())
             .collect();
-        let out = hydrate_paths(&store, &many, 1);
+        let (out, _) = hydrate_paths(&store, &many, 1);
         assert_eq!(out.len(), HYDRATE_LIMIT);
 
         let _ = std::fs::remove_dir_all(&dir);

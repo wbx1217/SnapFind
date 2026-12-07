@@ -83,8 +83,13 @@ describe('formatExtInput', () => {
 describe('ExtTable', () => {
   it('认识的扩展名给出类型位', () => {
     expect(kindOfExt('pdf')).assertEqual(1 << 0);
+    expect(kindOfExt('csv')).assertEqual(1 << 0);
+    expect(kindOfExt('log')).assertEqual(1 << 0);
     expect(kindOfExt('png')).assertEqual(1 << 1);
     expect(kindOfExt('rs')).assertEqual(1 << 5);
+    expect(kindOfExt('ets')).assertEqual(1 << 5);
+    expect(kindOfExt('vue')).assertEqual(1 << 5);
+    expect(kindOfExt('svelte')).assertEqual(1 << 5);
     expect(kindOfExt('PDF')).assertEqual(1 << 0);
   });
 

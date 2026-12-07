@@ -142,11 +142,8 @@ export class SearchViewModel {
   /** 扫描完成时的轻柔提示音服务。 */
   private soundFeedback: SoundFeedbackService | null = null;
 
-  /**
-   * 冷启动初始化：返回 `true` 表示刚刚完成首次「个人」目录授权，
-   * 调用方应紧接着展示目录范围选择页，让用户确认个人目录下要索引的文件夹（同时后台已先按默认范围开扫）。
-   */
-  async initialize(context: common.UIAbilityContext): Promise<boolean> {
+  /** 冷启动初始化：恢复偏好、校验持久化授权并在已授权时启动引擎扫描。 */
+  async initialize(context: common.UIAbilityContext): Promise<void> {
     // 快照固定放沙箱 cacheDir：它是「可重建数据」，系统空间紧张时允许清理，
     // 清掉也只是下次启动慢一点，语义正好对得上。
     this.cacheDir = context.cacheDir;
@@ -169,24 +166,19 @@ export class SearchViewModel {
     }
 
     if (this.destroyed) {
-      return false;
+      return;
     }
     this.rootManager = new ScanRootManager(context);
     await this.rootManager.initialize();
     if (this.destroyed || this.rootManager === null) {
-      return false;
+      return;
     }
     this.syncSelection();
     this.initialized = true;
     if (!this.authorized) {
-      return false;
-    }
-    if (this.rootManager.isFreshlyAuthorized()) {
-      // 首次授权完成后不提前开扫，先由调用方打开目录选择页，待用户点击「保存并返回」后再正式启动扫描。
-      return true;
+      return;
     }
     this.applyScanConfig(false);
-    return false;
   }
 
   /** 把当前偏好写回磁盘。失败静默：下次启动回到默认值，不影响本会话。 */

@@ -153,4 +153,61 @@ export class SelectionModel {
     this.includes = keptIncludes;
     this.excludes = keptExcludes;
   }
+
+  /** 提取 path 在 rootPath 之下的相对路径各段名称。 */
+  static relativeSegments(path: string, rootPath: string): string[] {
+    let rel: string = path;
+    if (rootPath.length > 0) {
+      if (path === rootPath) {
+        return [];
+      }
+      const prefix: string = rootPath.endsWith('/') ? rootPath : `${rootPath}/`;
+      if (path.startsWith(prefix)) {
+        rel = path.substring(prefix.length);
+      }
+    }
+    return rel.split('/').filter((seg: string): boolean => seg.length > 0);
+  }
+
+  /** 收集当前所有已选路径（在授权根之下）涉及的全部目录段名，供新增自定义排除规则做冲突校验。 */
+  includedSegmentNames(rootPath: string): string[] {
+    const seen: Set<string> = new Set<string>();
+    const out: string[] = [];
+    for (const inc of this.includes) {
+      for (const seg of SelectionModel.relativeSegments(inc, rootPath)) {
+        const lower: string = seg.toLowerCase();
+        if (!seen.has(lower)) {
+          seen.add(lower);
+          out.push(seg);
+        }
+      }
+    }
+    return out;
+  }
+
+  /**
+   * 剔除相对路径段命中生效排除名单（忽略大小写）的已选与挖洞路径，
+   * 消除「目录树上已被规则置灰未勾选，但 includes 里仍保留并传给引擎扫描」的自相矛盾。
+   */
+  pruneByExcludedNames(rootPath: string, excludedNames: string[]): void {
+    if (excludedNames.length === 0 || (this.includes.length === 0 && this.excludes.length === 0)) {
+      return;
+    }
+    const blockedLower: Set<string> = new Set<string>();
+    for (const name of excludedNames) {
+      if (name.length > 0) {
+        blockedLower.add(name.toLowerCase());
+      }
+    }
+    if (blockedLower.size === 0) {
+      return;
+    }
+    const hitsBlocked = (p: string): boolean => {
+      const segs: string[] = SelectionModel.relativeSegments(p, rootPath);
+      return segs.some((s: string): boolean => blockedLower.has(s.toLowerCase()));
+    };
+    this.includes = this.includes.filter((p: string): boolean => !hitsBlocked(p));
+    this.excludes = this.excludes.filter((p: string): boolean => !hitsBlocked(p));
+    this.normalize();
+  }
 }

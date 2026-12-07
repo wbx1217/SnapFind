@@ -62,6 +62,7 @@ function decodeStringList(raw: string, normalizePaths: boolean = false): string[
     // 兼容老版本 '\n' 拼接格式
     items = raw.split('\n');
   }
+  const seen: Set<string> = new Set<string>();
   for (const item of items) {
     if (item.length === 0) {
       continue;
@@ -69,10 +70,12 @@ function decodeStringList(raw: string, normalizePaths: boolean = false): string[
     if (normalizePaths) {
       const collapsed: string = item.replace(/\/+/g, '/');
       const cleaned: string = collapsed.length > 1 ? collapsed.replace(/\/+$/, '') : collapsed;
-      if (cleaned.length > 0 && !result.includes(cleaned)) {
+      if (cleaned.length > 0 && !seen.has(cleaned)) {
+        seen.add(cleaned);
         result.push(cleaned);
       }
-    } else {
+    } else if (!seen.has(item)) {
+      seen.add(item);
       result.push(item);
     }
   }
@@ -82,17 +85,21 @@ function decodeStringList(raw: string, normalizePaths: boolean = false): string[
 /** 勾选结果、排除名单开关的本地持久化。 */
 export class SelectionStore {
   private context: common.UIAbilityContext;
-  private cachedStore: preferences.Preferences | null = null;
+  private storePromise: Promise<preferences.Preferences> | null = null;
+  private saveChain: Promise<void> = Promise.resolve();
 
   constructor(context: common.UIAbilityContext) {
     this.context = context;
   }
 
-  private async getStore(): Promise<preferences.Preferences> {
-    if (this.cachedStore === null) {
-      this.cachedStore = await preferences.getPreferences(this.context, STORE_NAME);
+  private getStore(): Promise<preferences.Preferences> {
+    if (this.storePromise === null) {
+      this.storePromise = preferences.getPreferences(this.context, STORE_NAME).catch((err: Object) => {
+        this.storePromise = null;
+        throw err as Error;
+      });
     }
-    return this.cachedStore;
+    return this.storePromise;
   }
 
   async load(): Promise<SelectionSnapshot> {
@@ -141,21 +148,25 @@ export class SelectionStore {
    * 写盘并 flush。返回是否成功：目录页「保存并返回」要靠它决定能不能离开页面，
    * 静默失败会让用户以为改动已生效，回到主页却按旧配置扫描。
    */
-  async save(snapshot: SelectionSnapshot): Promise<boolean> {
-    try {
-      const store: preferences.Preferences = await this.getStore();
-      await store.put(KEY_SCHEMA, SCHEMA_VERSION);
-      await store.put(KEY_INCLUDES, JSON.stringify(snapshot.includes));
-      await store.put(KEY_EXCLUDES, JSON.stringify(snapshot.excludes));
-      await store.put(KEY_EXCLUDE_NAMES, JSON.stringify(snapshot.customExcludeNames));
-      await store.put(KEY_DISABLED_DEFAULTS, JSON.stringify(snapshot.disabledDefaults));
-      await store.put(KEY_SAVED, snapshot.saved ? '1' : '0');
-      await store.flush();
-      return true;
-    } catch (err) {
-      const e = err as BusinessError;
-      hilog.error(LOG_DOMAIN, LOG_TAG, `selection save failed: ${e.code}`);
-      return false;
-    }
+  save(snapshot: SelectionSnapshot): Promise<boolean> {
+    const task: Promise<boolean> = this.saveChain.then(async (): Promise<boolean> => {
+      try {
+        const store: preferences.Preferences = await this.getStore();
+        store.putSync(KEY_SCHEMA, SCHEMA_VERSION);
+        store.putSync(KEY_INCLUDES, JSON.stringify(snapshot.includes));
+        store.putSync(KEY_EXCLUDES, JSON.stringify(snapshot.excludes));
+        store.putSync(KEY_EXCLUDE_NAMES, JSON.stringify(snapshot.customExcludeNames));
+        store.putSync(KEY_DISABLED_DEFAULTS, JSON.stringify(snapshot.disabledDefaults));
+        store.putSync(KEY_SAVED, snapshot.saved ? '1' : '0');
+        await store.flush();
+        return true;
+      } catch (err) {
+        const e = err as BusinessError;
+        hilog.error(LOG_DOMAIN, LOG_TAG, `selection save failed: ${e.code}`);
+        return false;
+      }
+    });
+    this.saveChain = task.then((): void => {});
+    return task;
   }
 }

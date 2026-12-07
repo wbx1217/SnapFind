@@ -42,6 +42,10 @@ struct Index {
   private userToggledPanes: boolean = false;
   private searchInputFocused: boolean = false;
   private customExtFocused: boolean = false;
+  private workspaceFocused: boolean = false;
+  private disposed: boolean = false;
+  private authorizing: boolean = false;
+  private openingDirectory: boolean = false;
 
   private handleDirectorySaved(): void {
     hilog.info(LOG_DOMAIN, LOG_TAG, 'handleDirectorySaved callback triggered');
@@ -57,10 +61,12 @@ struct Index {
   }
 
   aboutToAppear(): void {
+    this.disposed = false;
     this.initApp();
   }
 
   aboutToDisappear(): void {
+    this.disposed = true;
     FileActionService.clearActiveKnockShare();
     this.vm.destroy();
   }
@@ -68,27 +74,25 @@ struct Index {
   private async initApp(): Promise<void> {
     const started: number = Date.now();
     hilog.info(LOG_DOMAIN, LOG_TAG, 'Index initApp start');
-    const freshlyAuthorized: boolean = await this.vm.initialize(
+    await this.vm.initialize(
       this.getUIContext().getHostContext() as common.UIAbilityContext
     );
-    hilog.info(LOG_DOMAIN, LOG_TAG,
-      `Index initApp done in ${Date.now() - started}ms, authorized=${this.vm.authorized}, freshly=${freshlyAuthorized}`);
-    if (freshlyAuthorized) {
-      this.openScopeSheet(true);
+    if (this.disposed) {
+      return;
     }
+    hilog.info(LOG_DOMAIN, LOG_TAG,
+      `Index initApp done in ${Date.now() - started}ms, authorized=${this.vm.authorized}`);
   }
 
-  private authorizing: boolean = false;
-
   private async requestAuthorize(): Promise<void> {
-    if (this.authorizing) {
+    if (this.authorizing || this.openingDirectory || this.disposed) {
       return;
     }
     this.authorizing = true;
     try {
       hilog.info(LOG_DOMAIN, LOG_TAG, 'requestAuthorize start');
       const ok: boolean = await this.vm.authorizeRoot();
-      if (ok) {
+      if (ok && !this.disposed && !this.showScopeSheet) {
         this.openScopeSheet(true);
       }
     } finally {
@@ -150,14 +154,21 @@ struct Index {
   }
 
   private async openDirectory(): Promise<void> {
+    if (this.disposed) {
+      return;
+    }
     if (this.showScopeSheet) {
       this.requestCloseScopeSheet();
       return;
     }
+    if (this.openingDirectory || this.authorizing) {
+      return;
+    }
+    this.openingDirectory = true;
     try {
       const wasAuthorized: boolean = this.vm.authorized;
       const ok: boolean = await this.vm.ensureAuthorized();
-      if (!ok) {
+      if (!ok || this.disposed || this.showScopeSheet) {
         return;
       }
       this.openScopeSheet(!wasAuthorized);
@@ -165,6 +176,8 @@ struct Index {
     } catch (err) {
       const e = err as BusinessError;
       hilog.error(LOG_DOMAIN, LOG_TAG, `openDirectory failed: ${e.code} ${e.message}`);
+    } finally {
+      this.openingDirectory = false;
     }
   }
 
@@ -363,15 +376,18 @@ struct Index {
       return;
     }
 
+    // 仅当焦点位于工作台锚点（非搜索框、非后缀输入框、也非 Tab 聚焦的其他可点击控件）时，
+    // 才由全局承接 Enter 打开与 Space 快速预览，防止按钮获焦按键时双重触发。
     if ((event.keyCode === KeyCode.KEYCODE_ENTER || event.keyCode === KeyCode.KEYCODE_NUMPAD_ENTER)
-      && !this.searchInputFocused && !this.customExtFocused) {
+      && this.workspaceFocused && !this.searchInputFocused && !this.customExtFocused) {
       if (this.openCurrentSelection()) {
         event.stopPropagation();
       }
       return;
     }
 
-    if (event.keyCode === KeyCode.KEYCODE_SPACE && !this.searchInputFocused && !this.customExtFocused) {
+    if (event.keyCode === KeyCode.KEYCODE_SPACE
+      && this.workspaceFocused && !this.searchInputFocused && !this.customExtFocused) {
       const target: ResultItem | null = this.vm.selectedItem;
       if (target !== null && (target.hit.kind & KIND_FOLDER) === 0) {
         this.previewSelectedByKey(target);
@@ -462,6 +478,12 @@ struct Index {
         .opacity(0)
         .hitTestBehavior(HitTestMode.None)
         .focusable(true)
+        .onFocus(() => {
+          this.workspaceFocused = true;
+        })
+        .onBlur(() => {
+          this.workspaceFocused = false;
+        })
 
         Column() {
         // 顶部 2in1 一体化搜索与状态栏
@@ -506,6 +528,7 @@ struct Index {
               }
               .padding({ left: 9, right: 9, top: 4, bottom: 4 })
               .borderRadius(12)
+              .accessibilityText('尚未授权个人目录，点击授权')
               .backgroundColor(AppColor.fill)
               .onClick(() => {
                 this.requestAuthorize();
@@ -583,6 +606,7 @@ struct Index {
             .height(32)
             .padding({ left: 10, right: 10 })
             .borderRadius(10)
+            .accessibilityText('切换预览面板')
             .backgroundColor(AppColor.surface)
             .border({ width: 0.6, color: AppColor.cardBorder })
             .hoverEffect(HoverEffect.Highlight)
@@ -612,6 +636,7 @@ struct Index {
             .height(32)
             .padding({ left: 10, right: 10 })
             .borderRadius(10)
+            .accessibilityText('管理索引范围')
             .backgroundColor(AppColor.surface)
             .border({ width: 0.6, color: AppColor.cardBorder })
             .hoverEffect(HoverEffect.Highlight)
@@ -716,7 +741,7 @@ struct Index {
           Column()
             .width('100%')
             .height('100%')
-            .backgroundColor('rgba(15, 23, 42, 0.20)')
+            .backgroundColor(AppColor.scrim)
             .transition(
               TransitionEffect.OPACITY
                 .animation({ duration: 220, curve: Curve.EaseOut })

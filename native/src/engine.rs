@@ -28,6 +28,10 @@ pub struct SearchEngine {
     /// 单调递增的快照请求序号：后发先至时旧任务自动跳过。
     snapshot_seq: AtomicU64,
     last_save_ms: AtomicU64,
+    /// 最近一次已成功落盘（或从匹配快照恢复）的 `FileIndex::persist_version()` 与 `config_hash`。
+    /// 用于在 PC 端频繁切换窗口（`onBackground -> flushSnapshot`）时 O(1) 跳过无变化的重复写盘。
+    saved_persist_version: AtomicU64,
+    saved_config_hash: AtomicU64,
 }
 
 impl SearchEngine {
@@ -38,6 +42,8 @@ impl SearchEngine {
             snapshot_io_lock: Mutex::new(()),
             snapshot_seq: AtomicU64::new(0),
             last_save_ms: AtomicU64::new(0),
+            saved_persist_version: AtomicU64::new(0),
+            saved_config_hash: AtomicU64::new(0),
         }
     }
 
@@ -120,6 +126,9 @@ impl SearchEngine {
             return;
         }
         if self.index.restore(loaded.store) {
+            if loaded.config_matches {
+                self.saved_config_hash.store(hash, Ordering::Release);
+            }
             crate::log_info!(
                 "snapshot restored {} entries in {}ms (config_match={})",
                 count,
@@ -127,6 +136,18 @@ impl SearchEngine {
                 loaded.config_matches
             );
         }
+    }
+
+    /// 检查自上次成功落盘以来索引数据或配置是否发生过变化。
+    fn has_unsaved_changes(&self, cfg: &EngineConfig) -> bool {
+        let cur_ver = self.index.persist_version();
+        // 从未建过索引且未落过盘（例如未授权态切后台），无需创建空快照。
+        if cur_ver == 0 && self.index.is_empty() && self.saved_config_hash.load(Ordering::Acquire) == 0 {
+            return false;
+        }
+        let hash = snapshot::config_hash(&cfg.roots, &cfg.exclude_names, &cfg.exclude_paths);
+        cur_ver != self.saved_persist_version.load(Ordering::Acquire)
+            || hash != self.saved_config_hash.load(Ordering::Acquire)
     }
 
     fn now_ms() -> u64 {
@@ -185,15 +206,26 @@ impl SearchEngine {
         let Some(path) = Self::snapshot_path_from(&cfg.cache_dir) else {
             return;
         };
+        if !self.has_unsaved_changes(&cfg) {
+            return;
+        }
+        // 在取 store 之前先采样版本号：保存期间并发发生的校准写入会使 persist_version > snap_ver，
+        // 保证后续落盘不会被误跳过。
+        let snap_ver = self.index.persist_version();
         let store = self.index.current_store();
         let hash = snapshot::config_hash(&cfg.roots, &cfg.exclude_names, &cfg.exclude_paths);
         let started = std::time::Instant::now();
         match snapshot::save(&path, &store, hash, now as i64) {
-            Ok(()) => crate::log_info!(
-                "snapshot saved {} entries in {}ms",
-                store.len(),
-                started.elapsed().as_millis()
-            ),
+            Ok(()) => {
+                self.saved_persist_version
+                    .fetch_max(snap_ver, Ordering::AcqRel);
+                self.saved_config_hash.store(hash, Ordering::Release);
+                crate::log_info!(
+                    "snapshot saved {} entries in {}ms",
+                    store.len(),
+                    started.elapsed().as_millis()
+                );
+            }
             Err(err) => crate::log_warn!("snapshot save failed: kind={:?}", err.kind()),
         }
     }
@@ -202,7 +234,7 @@ impl SearchEngine {
     pub fn save_snapshot(self: &Arc<Self>, force: bool) {
         {
             let cfg = self.config.read();
-            if cfg.cache_dir.is_empty() {
+            if cfg.cache_dir.is_empty() || !self.has_unsaved_changes(&cfg) {
                 return;
             }
         }
@@ -220,11 +252,11 @@ impl SearchEngine {
         }
     }
 
-    /// 同步落盘（供 `flushSnapshot` 在应用退后台前调用，确保落盘完成后再返回）。
+    /// 同步落盘（供 `flushSnapshot` 在应用退后台前调用，无变更时 O(1) 直接跳过）。
     pub fn flush_snapshot_sync(&self) {
         {
             let cfg = self.config.read();
-            if cfg.cache_dir.is_empty() {
+            if cfg.cache_dir.is_empty() || !self.has_unsaved_changes(&cfg) {
                 return;
             }
         }
@@ -250,7 +282,11 @@ impl SearchEngine {
         if store.is_empty() {
             return Vec::new();
         }
-        crate::hydrate::hydrate_paths(&store, paths, gen)
+        let (out, mutated) = crate::hydrate::hydrate_paths(&store, paths, gen);
+        if mutated {
+            self.index.bump_persist_version();
+        }
+        out
     }
 }
 
@@ -282,4 +318,52 @@ fn entry_allowed_by_config(path: &str, cfg: &EngineConfig) -> bool {
         }
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::IndexBuilder;
+
+    #[test]
+    fn flush_snapshot_skips_when_index_unchanged() {
+        let cache = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target/test-tmp")
+            .join(format!("engine_flush_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&cache);
+        std::fs::create_dir_all(&cache).unwrap();
+        let snap_path = cache.join(snapshot::SNAPSHOT_FILE);
+
+        let engine = SearchEngine::new();
+        {
+            let mut cfg = engine.config.write();
+            cfg.roots = vec!["/a".to_string()];
+            cfg.cache_dir = cache.to_string_lossy().into_owned();
+        }
+        // 未建索引的空引擎退后台不写空快照。
+        engine.flush_snapshot_sync();
+        assert!(!snap_path.exists());
+
+        // 提交一代索引后首次 flush 写盘成功。
+        let g = engine.index.begin_generation();
+        let mut b = IndexBuilder::with_capacity(1);
+        b.push_path("/a/hello.txt", 1, 10, 100);
+        engine.index.commit_namespace(g, b.finish(), true).unwrap();
+        engine.index.finish_calibration(g);
+
+        engine.flush_snapshot_sync();
+        assert!(snap_path.exists());
+
+        // 把磁盘上的快照删掉，再调一次 flush：因为内存 persist_version 与 config_hash 未变，应 O(1) 跳过不重写真文件。
+        std::fs::remove_file(&snap_path).unwrap();
+        engine.flush_snapshot_sync();
+        assert!(!snap_path.exists(), "无变更时重复退后台不应再次写盘");
+
+        // 一旦有新的元数据写入（bump_persist_version），下次 flush 必须再次落盘。
+        engine.index.bump_persist_version();
+        engine.flush_snapshot_sync();
+        assert!(snap_path.exists());
+
+        let _ = std::fs::remove_dir_all(&cache);
+    }
 }

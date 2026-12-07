@@ -23,8 +23,6 @@ export class ScanRootManager {
   private readonly rootRepository: ScanRootRepository = new ScanRootRepository();
   private readonly selection: SelectionModel = new SelectionModel();
   private authorized: AuthorizedRoot | null = null;
-  /** 本次冷启动是否为首次自动授权（用于首次授权后引导用户确认个人目录下的索引范围）。 */
-  private freshlyAuthorized: boolean = false;
   private customExcludeNames: string[] = [];
   private disabledDefaults: string[] = [];
 
@@ -42,21 +40,16 @@ export class ScanRootManager {
    *    由用户主动点击后再拉起系统授权弹窗并打开目录范围抽屉。
    */
   async initialize(): Promise<void> {
-    this.freshlyAuthorized = false;
     this.authorized = await this.authStore.load();
     if (this.authorized !== null) {
       const activated: boolean = await this.authService.activate(this.authorized.uri);
       if (!activated) {
-        hilog.warn(LOG_DOMAIN, LOG_TAG, 'persisted root permission expired, waiting for user re-auth');
+        hilog.warn(LOG_DOMAIN, LOG_TAG, 'persisted root permission expired, clearing stale auth record');
         this.authorized = null;
+        await this.authStore.clear();
       }
     }
     await this.reloadSelection();
-  }
-
-  /** 是否在本次冷启动刚刚完成首次授权。 */
-  isFreshlyAuthorized(): boolean {
-    return this.freshlyAuthorized;
   }
 
   /** 目录页保存后重新加载勾选结果与名单开关。 */
@@ -84,10 +77,12 @@ export class ScanRootManager {
       const validIncludes: string[] = expanded.filter((p: string): boolean => SelectionModel.isUnder(p, root));
       const validExcludes: string[] = snapshot.excludes.filter((p: string): boolean => SelectionModel.isUnder(p, root));
       this.selection.load(validIncludes, validExcludes);
+      this.selection.pruneByExcludedNames(root, this.getExcludeNames());
       return;
     }
     const defaults: string[] = this.rootRepository.defaultIncludes(root);
     this.selection.load(defaults, []);
+    this.selection.pruneByExcludedNames(root, this.getExcludeNames());
   }
 
   isAuthorized(): boolean {

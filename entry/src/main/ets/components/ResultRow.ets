@@ -8,7 +8,6 @@ import { ResultItem } from '../data/model/ResultItem';
 import { FileActionService } from '../data/service/FileActionService';
 
 const HOVER_FADE_IN_MS: number = 80;
-const HOVER_FADE_OUT_MS: number = 0;
 /** 仅对首屏视口内前 14 条应用错峰入场动效，超出首屏的滚动复用行零延迟，保证 120Hz 满帧滚动。 */
 const STAGGER_VISIBLE_LIMIT: number = 14;
 const STAGGER_STEP_MS: number = 18;
@@ -278,11 +277,15 @@ export struct ResultRow {
     .opacity(this.enterOpacity)
     .translate({ y: this.enterOffsetY })
     .onHover((isHover: boolean) => {
+      if (!isHover) {
+        this.hovered = false;
+        return;
+      }
       this.getUIContext().animateTo({
-        duration: isHover ? HOVER_FADE_IN_MS : HOVER_FADE_OUT_MS,
+        duration: HOVER_FADE_IN_MS,
         curve: Curve.Sharp,
       }, () => {
-        this.hovered = isHover;
+        this.hovered = true;
       });
     })
     .onClick(() => {

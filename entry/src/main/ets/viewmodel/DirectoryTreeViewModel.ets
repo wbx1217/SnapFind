@@ -43,6 +43,7 @@ export class DirectoryTreeViewModel {
   @Trace newExcludeName: string = '';
   @Trace effectiveCount: number = 0;
   @Trace ready: boolean = false;
+  @Trace hasAuthorizedRoot: boolean = false;
   /** 与进入页面时的基线有差异才为 true。不是「点过」而是「改成了什么」。 */
   @Trace dirty: boolean = false;
   /** 已展开的排除名单分组 id；默认为空，即全部分组收起。 */
@@ -64,10 +65,12 @@ export class DirectoryTreeViewModel {
 
     const authorized: AuthorizedRoot | null = await this.authStore.load();
     if (authorized === null) {
+      this.hasAuthorizedRoot = false;
       this.message = '尚未授权目录，请先返回并选择个人目录。';
       this.ready = true;
       return;
     }
+    this.hasAuthorizedRoot = true;
     this.authorizedPath = authorized.path;
     this.rootLabel = authorized.label;
 
@@ -92,6 +95,7 @@ export class DirectoryTreeViewModel {
     this.root.expanded = true;
     await this.loadChildren(this.root);
     this.expandRootSelection(authorized.path);
+    this.model.pruneByExcludedNames(authorized.path, this.effectiveNames());
     this.rebuild();
     // 记录基线：之后的 dirty 一律由「当前状态 vs 这份基线」算出。
     this.baseline = this.snapshotOf();
@@ -255,6 +259,9 @@ export class DirectoryTreeViewModel {
       (item: string) => item.toLowerCase() !== name.toLowerCase());
     if (!enabled) {
       next.push(name);
+    } else {
+      // 重新开启某条默认排除规则时，同步清理已选集合中命中该名字的目录，保持树显示与实际扫描一致。
+      this.model.pruneByExcludedNames(this.authorizedPath, [name]);
     }
     this.disabledDefaults = next;
     this.refreshBlocked();
@@ -271,7 +278,7 @@ export class DirectoryTreeViewModel {
 
   addCustomName(): void {
     const check: AddExcludeCheck = ExcludePolicy.checkAddCustom(
-      this.customExcludeNames, this.includedLeafNames(), this.newExcludeName);
+      this.customExcludeNames, this.model.includedSegmentNames(this.authorizedPath), this.newExcludeName);
     if (!check.ok) {
       this.customExcludeError = check.reason;
       return;
@@ -299,10 +306,6 @@ export class DirectoryTreeViewModel {
   }
 
   // —— 内部 ——
-
-  private includedLeafNames(): string[] {
-    return this.model.getIncludes().map((path: string) => leafName(path));
-  }
 
   /** 单目录超过一页时提示，避免用户以为目录是空的。 */
   private async loadChildren(node: TreeNode): Promise<void> {
@@ -431,7 +434,7 @@ export class DirectoryTreeViewModel {
    * 失败时保留页面与 dirty 状态，让用户能重试，而不是带着"以为保存了"的错觉返回。
    */
   async save(): Promise<boolean> {
-    if (!this.ready || this.selectionStore === null) {
+    if (!this.ready || !this.hasAuthorizedRoot || this.selectionStore === null) {
       return false;
     }
     const snapshot: SelectionSnapshot = this.snapshotOf();

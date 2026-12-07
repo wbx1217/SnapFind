@@ -30,7 +30,7 @@ function build(): Map<string, number> {
     }
   };
   put(
-    ['doc', 'docx', 'pdf', 'txt', 'md', 'xls', 'xlsx', 'ppt', 'pptx', 'rtf', 'odt', 'wps', 'epub', 'mobi'],
+    ['doc', 'docx', 'pdf', 'txt', 'md', 'xls', 'xlsx', 'ppt', 'pptx', 'rtf', 'odt', 'wps', 'epub', 'mobi', 'csv', 'log'],
     KIND_DOCUMENT
   );
   put(
@@ -51,9 +51,9 @@ function build(): Map<string, number> {
   );
   put(
     [
-      'rs', 'c', 'cc', 'cpp', 'h', 'hpp', 'java', 'js', 'ts', 'tsx', 'jsx', 'py', 'go', 'rb', 'php',
-      'html', 'css', 'scss', 'json', 'xml', 'yaml', 'yml', 'toml', 'sh', 'bat', 'ps1', 'sql',
-      'swift', 'kt', 'dart'
+      'rs', 'c', 'cc', 'cpp', 'h', 'hpp', 'java', 'js', 'ts', 'tsx', 'jsx', 'ets', 'vue', 'svelte',
+      'py', 'go', 'rb', 'php', 'html', 'css', 'scss', 'json', 'xml', 'yaml', 'yml', 'toml', 'sh',
+      'bat', 'ps1', 'sql', 'swift', 'kt', 'dart'
     ],
     KIND_CODE
   );

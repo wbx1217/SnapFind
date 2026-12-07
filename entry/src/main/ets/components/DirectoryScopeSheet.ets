@@ -30,7 +30,9 @@ export struct DirectoryScopeSheet {
   @Local hoveredGroupId: string = '';
   @Local hoveredExcludeName: string = '';
   private closeDialogOpen: boolean = false;
+  private blockedDialogOpen: boolean = false;
   private saving: boolean = false;
+  private disposed: boolean = false;
 
   @Monitor('closeRequestToken')
   onExternalCloseRequest(): void {
@@ -40,11 +42,20 @@ export struct DirectoryScopeSheet {
   }
 
   aboutToAppear(): void {
+    this.disposed = false;
     this.vm.initialize(this.getUIContext().getHostContext() as common.UIAbilityContext);
   }
 
+  aboutToDisappear(): void {
+    this.disposed = true;
+  }
+
+  private canSave(): boolean {
+    return this.vm.ready && this.vm.hasAuthorizedRoot;
+  }
+
   private canSaveHighlight(): boolean {
-    return this.vm.ready && (this.initialSetup || this.vm.dirty);
+    return this.canSave() && (this.initialSetup || this.vm.dirty);
   }
 
   build() {
@@ -137,8 +148,8 @@ export struct DirectoryScopeSheet {
           color: 'rgba(37, 99, 235, 0.14)',
           offsetY: 2,
         } : undefined)
-        .opacity(this.vm.ready ? 1.0 : 0.55)
-        .enabled(this.vm.ready)
+        .opacity(this.canSave() ? 1.0 : 0.55)
+        .enabled(this.canSave())
         .hoverEffect(this.canSaveHighlight() ? HoverEffect.Highlight : HoverEffect.None)
         .onClick(() => {
           this.onSaveAndClose();
@@ -201,11 +212,14 @@ export struct DirectoryScopeSheet {
             .justifyContent(FlexAlign.Center)
           } else {
             List() {
-              ForEach(this.vm.visible, (node: TreeNode) => {
-                ListItem() {
-                  this.treeRow(node)
-                }
-              }, (node: TreeNode) => node.path)
+              Repeat<TreeNode>(this.vm.visible)
+                .each((ri: RepeatItem<TreeNode>) => {
+                  ListItem() {
+                    this.treeRow(ri.item)
+                  }
+                })
+                .key((node: TreeNode): string => node.path)
+                .virtualScroll()
             }
             .width('100%')
             .layoutWeight(1)
@@ -290,14 +304,14 @@ export struct DirectoryScopeSheet {
 
   /** 请求关闭：无改动直接收起，有未保存改动时先二次确认（防重复弹窗与保存期并发关闭）。 */
   private requestClose(): void {
-    if (this.saving) {
+    if (this.saving || this.disposed) {
       return;
     }
     if (!this.vm.dirty) {
       this.onClose();
       return;
     }
-    if (this.closeDialogOpen) {
+    if (this.closeDialogOpen || this.blockedDialogOpen) {
       return;
     }
     this.closeDialogOpen = true;
@@ -310,7 +324,7 @@ export struct DirectoryScopeSheet {
       ],
     }).then((result: promptAction.ShowDialogSuccessResponse) => {
       this.closeDialogOpen = false;
-      if (result.index === 1) {
+      if (!this.disposed && result.index === 1) {
         this.onClose();
       }
     }).catch(() => {
@@ -318,9 +332,9 @@ export struct DirectoryScopeSheet {
     });
   }
 
-  /** 提交保存并通知主界面刷新索引范围（防初始化前误点与双击重入）。 */
+  /** 提交保存并通知主界面刷新索引范围（防初始化前误点、未授权态误存与双击重入）。 */
   private async onSaveAndClose(): Promise<void> {
-    if (!this.vm.ready || this.saving || this.closeDialogOpen) {
+    if (!this.canSave() || this.saving || this.closeDialogOpen || this.blockedDialogOpen || this.disposed) {
       return;
     }
     if (!this.vm.dirty && !this.initialSetup) {
@@ -330,7 +344,7 @@ export struct DirectoryScopeSheet {
     this.saving = true;
     try {
       const ok: boolean = await this.vm.save();
-      if (ok) {
+      if (ok && !this.disposed) {
         this.onSaved();
         this.onClose();
       }
@@ -436,6 +450,10 @@ export struct DirectoryScopeSheet {
       }
       return;
     }
+    if (this.blockedDialogOpen || this.closeDialogOpen || this.saving || this.disposed) {
+      return;
+    }
+    this.blockedDialogOpen = true;
     const source: string = this.vm.isBlockedByDefault(node.name) ? '默认排除项' : '自定义排除名单';
     this.getUIContext().getPromptAction().showDialog({
       title: '该目录当前被排除',
@@ -445,11 +463,12 @@ export struct DirectoryScopeSheet {
         { text: '关闭排除并纳入', color: AppColor.textEmphasize },
       ],
     }).then((result: promptAction.ShowDialogSuccessResponse) => {
-      if (result.index === 1) {
+      this.blockedDialogOpen = false;
+      if (!this.disposed && result.index === 1) {
         this.vm.includeBlockedDirectory(node);
       }
     }).catch(() => {
-      // ignore
+      this.blockedDialogOpen = false;
     });
   }
 
