@@ -20,7 +20,6 @@ const WORKSPACE_FOCUS_ID: string = 'workspace_focus_anchor';
 
 /** 响应式断点（鸿蒙 2in1 宽窗最佳实践）：窄窗自动收起副栏、全屏宽窗适度加宽栏宽与搜索框。 */
 const BP_COMPACT: number = 820;
-const BP_CENTER_SEARCH: number = 980;
 const BP_WIDE: number = 1280;
 
 /**
@@ -213,12 +212,19 @@ struct Index {
     return 480;
   }
 
-  private useCenteredSearch(): boolean {
-    return this.windowWidth >= BP_CENTER_SEARCH;
-  }
-
-  private centeredSearchWidth(): number {
-    return Math.min(this.searchMaxWidth(), Math.max(300, this.windowWidth - 620));
+  /**
+   * 顶栏左区宽度（始终返回确定数值，确保侧边栏展开/收起时可平滑补间动画）：
+   * - 侧边栏展开时与 sidebarWidth() 严格等宽，使右侧搜索框左边缘与下方结果列像素级纵轴对齐；
+   * - 侧边栏收起时平滑收拢至按钮 + 标题（及未授权胶囊）的紧凑宽度。
+   */
+  private topbarLeftWidth(): number {
+    if (this.vm.showSidebar) {
+      return this.sidebarWidth();
+    }
+    if (this.vm.initialized && !this.vm.authorized) {
+      return 164;
+    }
+    return 98;
   }
 
   private handleWindowResize(width: number): void {
@@ -495,9 +501,9 @@ struct Index {
         })
 
         Column() {
-        // 顶部 2in1 一体化搜索与状态栏
-        Row({ space: AppSpace.md }) {
-          // 左侧：侧边栏开关 + 标题（宽窗下与右区等权撑开，锁死搜索框绝对居中）
+        // 顶部 2in1 一体化搜索与状态栏（左区与侧边栏同宽，搜索框左边缘与结果列垂直对齐）
+        Row() {
+          // 左侧：侧边栏开关 + 标题（展开态宽度 = sidebarWidth，与下方侧边栏内边距及右分割线纵轴对齐）
           Row({ space: AppSpace.sm }) {
             Stack() {
               SymbolGlyph($r('sys.symbol.line_3_horizontal'))
@@ -527,6 +533,7 @@ struct Index {
               .fontSize(AppText.section)
               .fontWeight(FontWeight.Bold)
               .fontColor(AppColor.textPrimary)
+              .maxLines(1)
 
             if (this.vm.initialized && !this.vm.authorized) {
               Row({ space: 5 }) {
@@ -534,6 +541,7 @@ struct Index {
                 Text('未授权')
                   .fontSize(AppText.micro)
                   .fontColor(AppColor.textSecondary)
+                  .maxLines(1)
               }
               .padding({ left: 9, right: 9, top: 4, bottom: 4 })
               .borderRadius(12)
@@ -544,10 +552,13 @@ struct Index {
               })
             }
           }
-          .layoutWeight(this.useCenteredSearch() ? 1 : 0)
+          .width(this.topbarLeftWidth())
+          .height('100%')
+          .padding({ left: AppSpace.md, right: AppSpace.sm })
           .justifyContent(FlexAlign.Start)
+          .alignItems(VerticalAlign.Center)
 
-          // 中间：居中自适应胶囊搜索框（宽窗定宽锁死居中，窄窗自动弹性填充）
+          // 中间：左锚定搜索框（左留 AppSpace.md 与下方结果列表卡片左边界像素级对齐，永不被右侧推挤）
           Row() {
             Search({
               value: this.vm.query,
@@ -578,9 +589,10 @@ struct Index {
               })
               .onKeyPreIme((event: KeyEvent): boolean => this.handleSearchPreImeKey(event))
           }
-          .width(this.useCenteredSearch() ? this.centeredSearchWidth() : undefined)
-          .layoutWeight(this.useCenteredSearch() ? 0 : 1)
-          .justifyContent(FlexAlign.Center)
+          .layoutWeight(1)
+          .padding({ left: AppSpace.md, right: AppSpace.md })
+          .justifyContent(FlexAlign.Start)
+          .alignItems(VerticalAlign.Center)
 
           // 右侧：一体化索引状态/重扫翻页胶囊（在预览左边）+ 预览 + 目录管理
           Row({ space: AppSpace.sm }) {
@@ -661,12 +673,11 @@ struct Index {
               this.openDirectory();
             })
           }
-          .layoutWeight(this.useCenteredSearch() ? 1 : 0)
           .justifyContent(FlexAlign.End)
         }
         .width('100%')
         .height(56)
-        .padding({ left: AppSpace.lg, right: AppSpace.lg })
+        .padding({ right: AppSpace.lg })
         .backgroundBlurStyle(BlurStyle.COMPONENT_THICK, {
           policy: BlurStyleActivePolicy.ALWAYS_ACTIVE,
         })
