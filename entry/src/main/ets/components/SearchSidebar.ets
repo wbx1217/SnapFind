@@ -1,4 +1,5 @@
-import { AppColor, AppSpace, AppText } from '../common/theme/AppTheme';
+import { KIND_ALL } from '../common/constants/SearchKinds';
+import { AppColor, AppRadius, AppSpace, AppText } from '../common/theme/AppTheme';
 import {
   KIND_CATEGORIES, KindCategorySpec, scanRootColors, scanRootLabel, scanRootSymbol,
 } from '../common/util/FileKindIcon';
@@ -13,8 +14,14 @@ import { SearchViewModel } from '../viewmodel/SearchViewModel';
 export struct SearchSidebar {
   @Require @Param vm: SearchViewModel;
   @Param sidebarWidth: number = 216;
+  /** 空间分布模式：分类/目录项只联动 TreemapViewModel，不改列表筛选。 */
+  @Param treemapMode: boolean = false;
+  @Param treemapMask: number = KIND_ALL;
+  @Param treemapRoot: string = '';
   @Event onInteract: () => void = (): void => {};
   @Event onEditScope: () => void = (): void => {};
+  @Event onTreemapCategory: (mask: number) => void = (_mask: number): void => {};
+  @Event onTreemapRoot: (path: string) => void = (_path: string): void => {};
 
   @Local hoveredMask: number = -1;
   @Local hoveredRootPath: string = '';
@@ -76,7 +83,11 @@ export struct SearchSidebar {
                 .padding({ left: AppSpace.sm, right: AppSpace.sm })
                 .borderRadius(8)
                 .accessibilityText(rootPath)
-                .backgroundColor(this.hoveredRootPath === rootPath ? AppColor.hover : Color.Transparent)
+                .backgroundColor(
+                  (this.treemapMode && this.treemapRoot === rootPath)
+                    ? AppColor.select
+                    : (this.hoveredRootPath === rootPath ? AppColor.hover : Color.Transparent)
+                )
                 .onHover((isHover: boolean) => {
                   if (isHover) {
                     this.hoveredRootPath = rootPath;
@@ -86,7 +97,11 @@ export struct SearchSidebar {
                 })
                 .onClick(() => {
                   this.onInteract();
-                  this.onEditScope();
+                  if (this.treemapMode) {
+                    this.onTreemapRoot(rootPath);
+                  } else {
+                    this.onEditScope();
+                  }
                 })
               }, (rootPath: string): string => rootPath)
             }
@@ -99,6 +114,27 @@ export struct SearchSidebar {
       .align(Alignment.Top)
       .scrollBar(BarState.Off)
       .layoutWeight(1)
+
+      // 空间模式专属：键位提示收敛在左下角，不新增底部状态栏。
+      if (this.treemapMode) {
+        Column({ space: 4 }) {
+          Text('快捷操作')
+            .fontSize(AppText.micro)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(AppColor.textTertiary)
+            .width('100%')
+          this.keyRow('滚轮上 / 下', '缩放')
+          this.keyRow('单击', '选中瓦片')
+          this.keyRow('双击 / Enter', '下钻或打开')
+          this.keyRow('右键', '文件菜单')
+          this.keyRow('Space', '快速预览')
+          this.keyRow('Backspace', '返回上一层')
+        }
+        .width('100%')
+        .padding(AppSpace.sm)
+        .borderRadius(AppRadius.card)
+        .backgroundColor(AppColor.fill)
+      }
     }
     .width(this.sidebarWidth)
     .height('100%')
@@ -110,6 +146,28 @@ export struct SearchSidebar {
   }
 
   @Builder
+  private keyRow(key: string, action: string) {
+    Row() {
+      Text(key)
+        .fontSize(AppText.micro)
+        .fontColor(AppColor.textSecondary)
+        .maxLines(1)
+      Text(action)
+        .fontSize(AppText.micro)
+        .fontColor(AppColor.textTertiary)
+        .maxLines(1)
+        .layoutWeight(1)
+        .textAlign(TextAlign.End)
+    }
+    .width('100%')
+    .height(20)
+  }
+
+  private isCategoryActive(mask: number): boolean {
+    return this.treemapMode ? this.treemapMask === mask : this.vm.activeMask === mask;
+  }
+
+  @Builder
   private categoryItem(cat: KindCategorySpec) {
     Row({ space: AppSpace.sm }) {
       SymbolGlyph(cat.symbol)
@@ -118,12 +176,12 @@ export struct SearchSidebar {
         .fontColor(cat.colors)
         .symbolEffect(
           new ScaleSymbolEffect(EffectScope.WHOLE, EffectDirection.UP),
-          this.vm.activeMask === cat.mask
+          this.isCategoryActive(cat.mask)
         )
       Text(cat.label)
         .fontSize(AppText.body)
-        .fontWeight(this.vm.activeMask === cat.mask ? FontWeight.Medium : FontWeight.Regular)
-        .fontColor(this.vm.activeMask === cat.mask ? AppColor.textEmphasize : AppColor.textPrimary)
+        .fontWeight(this.isCategoryActive(cat.mask) ? FontWeight.Medium : FontWeight.Regular)
+        .fontColor(this.isCategoryActive(cat.mask) ? AppColor.textEmphasize : AppColor.textPrimary)
         .layoutWeight(1)
     }
     .width('100%')
@@ -131,12 +189,12 @@ export struct SearchSidebar {
     .padding({ left: AppSpace.sm, right: AppSpace.sm })
     .borderRadius(10)
     .backgroundColor(
-      this.vm.activeMask === cat.mask
+      this.isCategoryActive(cat.mask)
         ? AppColor.select
         : (this.hoveredMask === cat.mask ? AppColor.hover : Color.Transparent)
     )
     .border({
-      width: this.vm.activeMask === cat.mask ? 0.6 : 0,
+      width: this.isCategoryActive(cat.mask) ? 0.6 : 0,
       color: AppColor.selectBorder,
     })
     .onHover((isHover: boolean) => {
@@ -144,7 +202,11 @@ export struct SearchSidebar {
     })
     .onClick(() => {
       this.onInteract();
-      this.vm.onFilterChanged(cat.mask);
+      if (this.treemapMode) {
+        this.onTreemapCategory(cat.mask);
+      } else {
+        this.vm.onFilterChanged(cat.mask);
+      }
     })
   }
 }

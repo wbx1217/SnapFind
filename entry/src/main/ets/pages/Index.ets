@@ -2,18 +2,25 @@ import { common } from '@kit.AbilityKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { KeyCode } from '@kit.InputKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
-import { LOG_DOMAIN, LOG_TAG } from '../common/constants/AppConfig';
-import { KIND_FOLDER } from '../common/constants/SearchKinds';
+import { EngineStatus } from 'libfilesearch.so';
+import {
+  LOG_DOMAIN, LOG_TAG, TREEMAP_ANIM_ZOOM_IN, TREEMAP_ANIM_ZOOM_OUT
+} from '../common/constants/AppConfig';
+import { KIND_ALL, KIND_FOLDER } from '../common/constants/SearchKinds';
 import { AppColor, AppRadius, AppSpace, AppText } from '../common/theme/AppTheme';
+import { Breadcrumb, buildBreadcrumbs, parentPathOf } from '../domain/TreemapViewport';
 import { DirectoryScopeSheet } from '../components/DirectoryScopeSheet';
 import { IndexStatusPill } from '../components/IndexStatusPill';
 import { PreviewPane } from '../components/PreviewPane';
 import { ResultList } from '../components/ResultList';
 import { SearchFilterBar } from '../components/SearchFilterBar';
 import { SearchSidebar } from '../components/SearchSidebar';
+import { TreemapCanvas } from '../components/TreemapCanvas';
+import { TreemapInspector } from '../components/TreemapInspector';
 import { ResultItem } from '../data/model/ResultItem';
 import { FileActionService } from '../data/service/FileActionService';
 import { SearchViewModel } from '../viewmodel/SearchViewModel';
+import { TreemapViewModel } from '../viewmodel/TreemapViewModel';
 
 const MAIN_SEARCH_ID: string = 'main_search_input';
 const WORKSPACE_FOCUS_ID: string = 'workspace_focus_anchor';
@@ -33,6 +40,9 @@ const BP_WIDE: number = 1280;
 @ComponentV2
 struct Index {
   @Local vm: SearchViewModel = new SearchViewModel();
+  @Local treemapVm: TreemapViewModel = new TreemapViewModel();
+  /** 0 = 搜索列表，1 = 空间分布。 */
+  @Local viewMode: number = 0;
   @Local windowWidth: number = 1080;
   @Local showScopeSheet: boolean = false;
   @Local scopeInitialSetup: boolean = false;
@@ -45,6 +55,10 @@ struct Index {
   private disposed: boolean = false;
   private authorizing: boolean = false;
   private openingDirectory: boolean = false;
+  /** 同一份引擎状态既喂列表也喂空间视图；保存引用以便销毁时精确反注册。 */
+  private statusListener: (status: EngineStatus) => void = (status: EngineStatus): void => {
+    this.treemapVm.onEngineStatus(status);
+  };
 
   private handleDirectorySaved(): void {
     hilog.info(LOG_DOMAIN, LOG_TAG, 'handleDirectorySaved callback triggered');
@@ -61,12 +75,15 @@ struct Index {
 
   aboutToAppear(): void {
     this.disposed = false;
+    this.vm.onStatus(this.statusListener);
     this.initApp();
   }
 
   aboutToDisappear(): void {
     this.disposed = true;
+    this.vm.offStatus(this.statusListener);
     FileActionService.clearActiveKnockShare();
+    this.treemapVm.destroy();
     this.vm.destroy();
   }
 
@@ -220,10 +237,36 @@ struct Index {
     if (this.vm.showSidebar) {
       return this.sidebarWidth();
     }
+    // 收起侧栏时仍要给模式胶囊留位置，避免搜索框压到「空间分布」上。
+    const pillWidth: number = this.windowWidth >= BP_WIDE ? 116 : 80;
     if (this.vm.initialized && !this.vm.authorized) {
-      return 164;
+      return 164 + pillWidth;
     }
-    return 98;
+    return 98 + pillWidth;
+  }
+
+  /** 列表 / 空间分布切换：离开空间模式立即停掉重算，回来时以当前尺寸重画。 */
+  private switchViewMode(mode: number): void {
+    if (this.viewMode === mode) {
+      return;
+    }
+    this.viewMode = mode;
+    this.focusWorkspace();
+    if (mode === 1) {
+      this.treemapVm.onQueryChanged(this.vm.query);
+      this.treemapVm.setActive(true);
+      this.treemapVm.onWindowWidthChanged(this.windowWidth);
+    } else {
+      this.treemapVm.setActive(false);
+    }
+  }
+
+  private treemapRootChanged(path: string): void {
+    const currentLength: number = this.treemapVm.currentRootPath.length;
+    const animation: number = path.length < currentLength
+      ? TREEMAP_ANIM_ZOOM_OUT
+      : TREEMAP_ANIM_ZOOM_IN;
+    this.treemapVm.setRootPath(path, animation);
   }
 
   private handleWindowResize(width: number): void {
@@ -237,6 +280,7 @@ struct Index {
     if (!this.userToggledPanes && prevCompact !== nextCompact) {
       this.vm.showPreview = !nextCompact;
     }
+    this.treemapVm.onWindowWidthChanged(width);
   }
 
   /**
@@ -290,6 +334,39 @@ struct Index {
       return true;
     }
 
+    return false;
+  }
+
+  /**
+   * 空间分布模式的单键操作。调用方已保证：无 Ctrl/Alt/Meta/Shift、输入框未聚焦、半模态未打开。
+   * Meta 只查 event.metaKey，绝不调用 getModifierKeyState('Meta')（会抛 401）。
+   */
+  private handleTreemapKey(event: KeyEvent): boolean {
+    const vm: TreemapViewModel = this.treemapVm;
+    if (event.keyCode === KeyCode.KEYCODE_DEL) {
+      this.treemapRootChanged(parentPathOf(vm.currentRootPath, this.vm.scanRoots));
+      return true;
+    }
+    if (event.keyCode === KeyCode.KEYCODE_ENTER || event.keyCode === KeyCode.KEYCODE_NUMPAD_ENTER) {
+      vm.requestOpenSelected();
+      return true;
+    }
+    if (event.keyCode === KeyCode.KEYCODE_SPACE) {
+      vm.requestPreviewSelected();
+      return true;
+    }
+    if (event.keyCode === KeyCode.KEYCODE_0 || event.keyCode === KeyCode.KEYCODE_NUMPAD_0) {
+      vm.requestZoomReset();
+      return true;
+    }
+    if (event.keyCode === KeyCode.KEYCODE_ESCAPE) {
+      if (vm.zoomScale > 1.03) {
+        vm.requestZoomReset();
+      } else {
+        vm.onCategoryChanged(KIND_ALL);
+      }
+      return true;
+    }
     return false;
   }
 
@@ -360,6 +437,14 @@ struct Index {
 
     // 以下均为纯单键快捷键，存在 Ctrl/Shift 修饰键时一律放行（保护 Ctrl+Space、Shift+↑/↓、Ctrl+C/V/A 等）。
     if (!noModifier) {
+      return;
+    }
+
+    // 空间模式接管无修饰单键；输入框聚焦时不抢，Esc 仍走下面的「清空搜索词」分支。
+    if (this.viewMode === 1 && !this.searchInputFocused && !this.customExtFocused) {
+      if (this.handleTreemapKey(event)) {
+        event.stopPropagation();
+      }
       return;
     }
 
@@ -502,6 +587,220 @@ struct Index {
     }
   }
 
+  /** 顶栏左侧的视图切换胶囊：宽窗用全称，窄窗缩写，总宽仍由 topbarLeftWidth 决定。 */
+  @Builder
+  private modeSwitch() {
+    Row() {
+      Row() {
+        Text(this.windowWidth >= BP_WIDE ? '搜索列表' : '列表')
+          .fontSize(AppText.micro)
+          .fontWeight(this.viewMode === 0 ? FontWeight.Medium : FontWeight.Regular)
+          .fontColor(this.viewMode === 0 ? AppColor.textEmphasize : AppColor.textSecondary)
+          .maxLines(1)
+      }
+      .height(28)
+      .padding({ left: 9, right: 9 })
+      .borderRadius(AppRadius.pill)
+      .backgroundColor(this.viewMode === 0 ? AppColor.select : Color.Transparent)
+      .onClick(() => {
+        this.switchViewMode(0);
+      })
+
+      Row() {
+        Text(this.windowWidth >= BP_WIDE ? '空间分布' : '空间')
+          .fontSize(AppText.micro)
+          .fontWeight(this.viewMode === 1 ? FontWeight.Medium : FontWeight.Regular)
+          .fontColor(this.viewMode === 1 ? AppColor.textEmphasize : AppColor.textSecondary)
+          .maxLines(1)
+      }
+      .height(28)
+      .padding({ left: 9, right: 9 })
+      .borderRadius(AppRadius.pill)
+      .backgroundColor(this.viewMode === 1 ? AppColor.select : Color.Transparent)
+      .onClick(() => {
+        this.switchViewMode(1);
+      })
+    }
+    .height(32)
+    .padding(2)
+    .borderRadius(AppRadius.pill)
+    .backgroundColor(AppColor.fill)
+    .border({ width: 0.6, color: AppColor.cardBorder })
+  }
+
+  @Builder
+  private sidebarPane(treemap: boolean) {
+    if (this.vm.showSidebar) {
+      Column() {
+        SearchSidebar({
+          vm: this.vm,
+          sidebarWidth: this.sidebarWidth(),
+          treemapMode: treemap,
+          treemapMask: this.treemapVm.categoryMask,
+          treemapRoot: this.treemapVm.currentRootPath,
+          onInteract: () => {
+            this.focusWorkspace();
+          },
+          onEditScope: () => {
+            this.openDirectory();
+          },
+          onTreemapCategory: (mask: number) => {
+            const next: number = mask === KIND_ALL ? KIND_ALL
+              : (this.treemapVm.categoryMask === mask ? KIND_ALL : mask);
+            this.treemapVm.onCategoryChanged(next);
+            this.focusWorkspace();
+          },
+          onTreemapRoot: (path: string) => {
+            this.treemapRootChanged(path);
+          },
+        })
+      }
+      .height('100%')
+      .transition(
+        TransitionEffect.move(TransitionEdge.START)
+          .combine(TransitionEffect.OPACITY)
+          .animation({ duration: 240, curve: Curve.Friction })
+      )
+    }
+  }
+
+  @Builder
+  private treemapToolbar() {
+    Row({ space: AppSpace.sm }) {
+      Scroll() {
+        Row({ space: 4 }) {
+          ForEach(
+            buildBreadcrumbs(this.treemapVm.currentRootPath, this.vm.scanRoots),
+            (crumb: Breadcrumb) => {
+              Text(crumb.name)
+                .fontSize(AppText.caption)
+                .fontColor(AppColor.textSecondary)
+                .maxLines(1)
+                .padding({ left: 6, right: 6, top: 4, bottom: 4 })
+                .borderRadius(AppRadius.pill)
+                .onClick(() => {
+                  this.treemapRootChanged(crumb.path);
+                })
+            },
+            (crumb: Breadcrumb): string => crumb.path
+          )
+        }
+      }
+      .scrollBar(BarState.Off)
+      .layoutWeight(1)
+      .align(Alignment.Start)
+
+      // 放大态才出现：动态值直接写在 Text 内，不能当 @Builder 参数传（V2 值传递不会刷新）。
+      if (this.treemapVm.zoomScale > 1.03) {
+        Row() {
+          Text(`${this.treemapVm.zoomScale.toFixed(1)}× 重置`)
+            .fontSize(AppText.micro)
+            .fontColor(AppColor.textEmphasize)
+            .maxLines(1)
+        }
+        .height(28)
+        .padding({ left: 10, right: 10 })
+        .borderRadius(AppRadius.pill)
+        .backgroundColor(AppColor.select)
+        .border({ width: 0.6, color: AppColor.selectBorder })
+        .accessibilityText('重置缩放')
+        .onClick(() => {
+          this.treemapVm.requestZoomReset();
+        })
+      }
+
+      Row() {
+        Text(this.treemapVm.metric === 0 ? '按体积' : '按文件数')
+          .fontSize(AppText.micro)
+          .fontColor(AppColor.textSecondary)
+          .maxLines(1)
+      }
+      .height(28)
+      .padding({ left: 10, right: 10 })
+      .borderRadius(AppRadius.pill)
+      .backgroundColor(AppColor.surface)
+      .border({ width: 0.6, color: AppColor.cardBorder })
+      .onClick(() => {
+        this.treemapVm.setMetric(this.treemapVm.metric === 0 ? 1 : 0);
+      })
+
+      Row() {
+        Text(`层级 ${this.treemapVm.maxDepth}`)
+          .fontSize(AppText.micro)
+          .fontColor(AppColor.textSecondary)
+          .maxLines(1)
+      }
+      .height(28)
+      .padding({ left: 10, right: 10 })
+      .borderRadius(AppRadius.pill)
+      .backgroundColor(AppColor.surface)
+      .border({ width: 0.6, color: AppColor.cardBorder })
+      .onClick(() => {
+        const next: number = this.treemapVm.maxDepth >= 4 ? 1 : this.treemapVm.maxDepth + 1;
+        this.treemapVm.setMaxDepth(next);
+      })
+    }
+    .width('100%')
+    .height(36)
+  }
+
+  /** 空间分布工作区：侧栏 + （面包屑/Canvas）+ 可折叠详情栏。 */
+  @Builder
+  private treemapWorkspace() {
+    Row() {
+      this.sidebarPane(true)
+
+      Column({ space: AppSpace.sm }) {
+        this.treemapToolbar()
+        Stack() {
+          TreemapCanvas({
+            vm: this.treemapVm,
+            paintToken: this.treemapVm.paintToken,
+            animationToken: this.treemapVm.animationToken,
+            animationKind: this.treemapVm.animationKind,
+            drillSourceRect: this.treemapVm.drillSourceRect,
+            zoomResetToken: this.treemapVm.zoomResetToken,
+            actionToken: this.treemapVm.actionToken,
+            actionKind: this.treemapVm.actionKind,
+            indexedRoots: this.vm.scanRoots,
+            onInteract: () => {
+              this.focusWorkspace();
+            },
+          })
+        }
+        .width('100%')
+        .layoutWeight(1)
+      }
+      .layoutWeight(1)
+      .height('100%')
+      .padding(AppSpace.md)
+
+      if (this.treemapVm.inspectorVisible) {
+        Column() {
+          TreemapInspector({
+            vm: this.treemapVm,
+            onInteract: () => {
+              this.focusWorkspace();
+            },
+            onToggle: () => {
+              this.treemapVm.toggleInspector();
+            },
+          })
+        }
+        .height('100%')
+        .transition(
+          TransitionEffect.move(TransitionEdge.END)
+            .combine(TransitionEffect.OPACITY)
+            .animation({ duration: 240, curve: Curve.Friction })
+        )
+      }
+    }
+    .width('100%')
+    .layoutWeight(1)
+    .backgroundColor(AppColor.pageAlt)
+    .clip(true)
+  }
+
   build() {
     Stack({ alignContent: Alignment.End }) {
       // 1×1 极低透明且不拦截点击的焦点承接锚点（非零尺寸 + 非零透明度，确保 ArkUI requestFocus 稳定成功）
@@ -564,6 +863,8 @@ struct Index {
                 this.requestAuthorize();
               })
             }
+
+            this.modeSwitch()
           }
           .width(this.topbarLeftWidth())
           .height('100%')
@@ -575,7 +876,9 @@ struct Index {
           Row() {
             Search({
               value: this.vm.query,
-              placeholder: '搜索文件名，空格分隔多词（如：鸿蒙 pdf）…',
+              placeholder: this.viewMode === 1
+                ? '在空间分布中过滤高亮...'
+                : '搜索文件名，空格分隔多词（如：鸿蒙 pdf）…',
               controller: this.searchController,
             })
               .id(MAIN_SEARCH_ID)
@@ -597,9 +900,14 @@ struct Index {
               })
               .onChange((value: string) => {
                 this.vm.onQueryChanged(value);
+                this.treemapVm.onQueryChanged(value);
               })
               .onSubmit(() => {
-                this.openCurrentSelection();
+                if (this.viewMode === 1) {
+                  this.focusWorkspace();
+                } else {
+                  this.openCurrentSelection();
+                }
               })
               .onKeyPreIme((event: KeyEvent): boolean => this.handleSearchPreImeKey(event))
           }
@@ -610,6 +918,28 @@ struct Index {
 
           // 右侧：一体化索引状态/重扫翻页胶囊（在预览左边）+ 预览 + 目录管理
           Row({ space: AppSpace.sm }) {
+            if (this.viewMode === 1) {
+              Row({ space: 5 }) {
+                SymbolGlyph($r('sys.symbol.chevron_left'))
+                  .fontSize(14)
+                  .fontColor([AppColor.iconSecondary])
+                if (this.windowWidth >= BP_COMPACT) {
+                  Text('详情')
+                    .fontSize(AppText.caption)
+                    .fontColor(AppColor.textSecondary)
+                }
+              }
+              .height(32)
+              .padding({ left: 10, right: 10 })
+              .borderRadius(10)
+              .accessibilityText('切换空间分布详情栏')
+              .backgroundColor(AppColor.surface)
+              .border({ width: 0.6, color: AppColor.cardBorder })
+              .onClick(() => {
+                this.treemapVm.toggleInspector();
+              })
+            }
+
             IndexStatusPill({
               authorized: this.vm.authorized,
               selectedCount: this.vm.selectedCount,
@@ -697,81 +1027,66 @@ struct Index {
         })
         .border({ width: { bottom: 0.5 }, color: { bottom: AppColor.cardBorder } })
 
-        // 主体三栏工作区（撑满剩余全部高度，左右侧栏带推拉滑入/滑出动效）
-        Row() {
-          if (this.vm.showSidebar) {
-            Column() {
-              SearchSidebar({
+        // 主体工作区：列表三栏与空间分布三栏互斥，模式切换不互相污染状态。
+        if (this.viewMode === 1) {
+          this.treemapWorkspace()
+        } else {
+          Row() {
+            this.sidebarPane(false)
+
+            // 中间：后缀筛选条 + 卡片式结果表
+            Column({ space: AppSpace.sm }) {
+              SearchFilterBar({
                 vm: this.vm,
-                sidebarWidth: this.sidebarWidth(),
+                onCustomFocusChange: (focused: boolean) => {
+                  this.customExtFocused = focused;
+                },
                 onInteract: () => {
                   this.focusWorkspace();
                 },
-                onEditScope: () => {
-                  this.openDirectory();
+              })
+              ResultList({
+                vm: this.vm,
+                listScroller: this.listScroller,
+                scrollResetToken: this.vm.scrollResetToken,
+                onRequestAuth: () => {
+                  this.requestAuthorize();
+                },
+                onRowInteract: () => {
+                  this.focusWorkspace();
                 },
               })
             }
+            .layoutWeight(1)
             .height('100%')
-            .transition(
-              TransitionEffect.move(TransitionEdge.START)
-                .combine(TransitionEffect.OPACITY)
-                .animation({ duration: 240, curve: Curve.Friction })
-            )
-          }
+            .padding(AppSpace.md)
 
-          // 中间：后缀筛选条 + 卡片式结果表
-          Column({ space: AppSpace.sm }) {
-            SearchFilterBar({
-              vm: this.vm,
-              onCustomFocusChange: (focused: boolean) => {
-                this.customExtFocused = focused;
-              },
-              onInteract: () => {
-                this.focusWorkspace();
-              },
-            })
-            ResultList({
-              vm: this.vm,
-              listScroller: this.listScroller,
-              scrollResetToken: this.vm.scrollResetToken,
-              onRequestAuth: () => {
-                this.requestAuthorize();
-              },
-              onRowInteract: () => {
-                this.focusWorkspace();
-              },
-            })
+            // 右侧：可折叠快速预览面板（从右侧平滑推入/收回）
+            if (this.vm.showPreview) {
+              Column() {
+                PreviewPane({
+                  item: this.vm.selectedItem,
+                  selectedPath: this.vm.selectedPath,
+                  paneWidth: this.previewWidth(),
+                  onInteract: () => {
+                    this.focusWorkspace();
+                  },
+                })
+              }
+              .height('100%')
+              .padding({ top: AppSpace.md, bottom: AppSpace.md, right: AppSpace.md })
+              .transition(
+                TransitionEffect.move(TransitionEdge.END)
+                  .combine(TransitionEffect.OPACITY)
+                  .animation({ duration: 240, curve: Curve.Friction })
+              )
+            }
           }
+          .width('100%')
           .layoutWeight(1)
-          .height('100%')
-          .padding(AppSpace.md)
-
-          // 右侧：可折叠快速预览面板（从右侧平滑推入/收回）
-          if (this.vm.showPreview) {
-            Column() {
-              PreviewPane({
-                item: this.vm.selectedItem,
-                selectedPath: this.vm.selectedPath,
-                paneWidth: this.previewWidth(),
-                onInteract: () => {
-                  this.focusWorkspace();
-                },
-              })
-            }
-            .height('100%')
-            .padding({ top: AppSpace.md, bottom: AppSpace.md, right: AppSpace.md })
-            .transition(
-              TransitionEffect.move(TransitionEdge.END)
-                .combine(TransitionEffect.OPACITY)
-                .animation({ duration: 240, curve: Curve.Friction })
-            )
-          }
+          .backgroundColor(AppColor.pageAlt)
+          .clip(true)
         }
-        .width('100%')
-        .layoutWeight(1)
-        .backgroundColor(AppColor.pageAlt)
-        .clip(true)
       }
         .width('100%')
         .height('100%')
