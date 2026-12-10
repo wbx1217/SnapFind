@@ -123,6 +123,8 @@ export class SearchViewModel {
   private lastRevision: number = -1;
   private progressTimer: number = -1;
   private searchTimer: number = -1;
+  /** 引擎状态观察器：空间分布视图借同一条 500ms 轮询拿校准进度，不另起定时器。 */
+  private statusListeners: ((status: EngineStatus) => void)[] = [];
   /** 本轮扫描的起始时刻；0 表示当前没有计时中的扫描。 */
   private scanStartedAt: number = 0;
   private scanCostRecorded: boolean = false;
@@ -205,8 +207,23 @@ export class SearchViewModel {
     this.applyScanConfig(false);
   }
 
+  /** 注册引擎状态观察器；传回的是原生快照本身，调用方只读不缓存。 */
+  onStatus(listener: (status: EngineStatus) => void): void {
+    if (!this.destroyed && this.statusListeners.indexOf(listener) < 0) {
+      this.statusListeners.push(listener);
+    }
+  }
+
+  offStatus(listener: (status: EngineStatus) => void): void {
+    const idx: number = this.statusListeners.indexOf(listener);
+    if (idx >= 0) {
+      this.statusListeners.splice(idx, 1);
+    }
+  }
+
   destroy(): void {
     this.destroyed = true;
+    this.statusListeners = [];
     if (this.progressTimer >= 0) {
       clearInterval(this.progressTimer);
       this.progressTimer = -1;
@@ -852,6 +869,10 @@ export class SearchViewModel {
     if (wasScanning || namesChanged || calibrationDone) {
       // 关键：不传 userInitiated，列表保持在用户当前滚动位置，只是数据变新。
       this.doSearch();
+    }
+    // 转发给空间分布视图：校准进度的自动重算挂在列表已有的轮询上，零额外定时器。
+    for (const listener of this.statusListeners) {
+      listener(status);
     }
     // 扫描与元数据校准均结束后停止 500ms 轮询，避免空闲或后台期持续跨 NAPI 唤醒。
     if (!scanning && !calibrating) {

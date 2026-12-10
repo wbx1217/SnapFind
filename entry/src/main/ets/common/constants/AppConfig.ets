@@ -47,3 +47,17 @@ export const HYDRATE_BUFFER: number = 8;
  * 64 × 136µs ≈ 8.7ms，在 16.7ms 帧预算内。
  */
 export const HYDRATE_MAX: number = 64;
+
+/** 空间分布：校准期间的布局刷新节流（每 1500ms 一次，结束瞬间再来一次）。 */
+export const TREEMAP_CALIBRATION_REFRESH_MS: number = 1500;
+/** 空间分布：相机最大放大倍率。 */
+export const TREEMAP_MAX_SCALE: number = 8;
+/** 空间分布：滚轮穿层冷却，防止一次连续滚动连跳两层。 */
+export const TREEMAP_DRILL_COOLDOWN_MS: number = 320;
+/** 空间分布：通知画布的动效种类，0 表示无需动效。 */
+export const TREEMAP_ANIM_NONE: number = 0;
+export const TREEMAP_ANIM_ZOOM_IN: number = 1;
+export const TREEMAP_ANIM_ZOOM_OUT: number = 2;
+export const TREEMAP_ANIM_MORPH: number = 3;
+/** 空间分布：宽窗默认展开详情栏，低于此宽度自动收起。 */
+export const TREEMAP_INSPECTOR_MIN_WIDTH: number = 980;

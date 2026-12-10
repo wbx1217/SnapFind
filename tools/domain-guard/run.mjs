@@ -7,7 +7,7 @@ execFileSync(process.execPath, [path.join(here, 'build.mjs')], { stdio: 'inherit
 
 const SUITES = [
   'selection', 'scanconfig', 'excludepolicy', 'selectiondiff', 'treestate', 'rootexpansion',
-  'resultmerge', 'extfilter', 'formatduration', 'formatmtime', 'formatsize',
+  'resultmerge', 'extfilter', 'formatduration', 'formatmtime', 'formatsize', 'treemapviewport',
 ];
 
 for (const name of SUITES) {

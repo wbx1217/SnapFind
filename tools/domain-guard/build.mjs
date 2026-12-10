@@ -24,6 +24,7 @@ const SEEDS = [
   'domain/ResultMerge.ets',
   'domain/ExtFilter.ets',
   'domain/ExtTable.ets',
+  'domain/TreemapViewport.ets',
   'common/util/FormatUtils.ets',
   'common/util/HighlightUtils.ets',
 ];
