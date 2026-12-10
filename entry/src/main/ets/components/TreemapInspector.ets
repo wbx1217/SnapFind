@@ -191,58 +191,77 @@ export struct TreemapInspector {
     })
   }
 
-  @Builder
-  private actionButton(label: string, brand: boolean, action: () => void) {
-    Row() {
-      Text(label)
-        .fontSize(AppText.caption)
-        .fontColor(brand ? AppColor.textOnBrand : AppColor.textPrimary)
-        .maxLines(1)
-    }
-    .layoutWeight(1)
-    .height(34)
-    .borderRadius(AppRadius.pill)
-    .backgroundColor(brand ? AppColor.brand : AppColor.subtleSurface)
-    .border({ width: brand ? 0 : 0.6, color: AppColor.cardBorder })
-    .justifyContent(FlexAlign.Center)
-    .onClick(() => {
-      this.onInteract();
-      action();
-    })
+  private selectedName(): string {
+    return this.vm.selectedTile !== null ? this.vm.selectedTile.name : '';
   }
 
-  @Builder
-  private statCell(label: string, value: string) {
-    Column({ space: 2 }) {
-      Text(value)
-        .fontSize(AppText.body)
-        .fontColor(AppColor.textEmphasize)
-        .maxLines(1)
-        .textOverflow({ overflow: TextOverflow.Ellipsis })
-      Text(label)
-        .fontSize(AppText.micro)
-        .fontColor(AppColor.textTertiary)
-        .maxLines(1)
-    }
-    .layoutWeight(1)
-    .alignItems(HorizontalAlign.Start)
+  private selectedPath(): string {
+    return this.vm.selectedTile !== null ? this.vm.selectedTile.path : '';
   }
 
+  private selectedBytes(): string {
+    return this.vm.selectedTile !== null ? this.vm.selectedTile.bytes : '0';
+  }
+
+  private selectedFiles(): number {
+    return this.vm.selectedTile !== null ? this.vm.selectedTile.files : 0;
+  }
+
+  private selectedKind(): number {
+    return this.vm.selectedTile !== null ? this.vm.selectedTile.kind : 0;
+  }
+
+  private selectedIsDir(): boolean {
+    return this.vm.selectedTile !== null && this.vm.selectedTile.isDir;
+  }
+
+  private selectedIsOthers(): boolean {
+    return this.vm.selectedTile !== null && this.vm.selectedTile.isOthers;
+  }
+
+  private handlePrimaryAction(): void {
+    const tile: TreemapTile | null = this.vm.selectedTile;
+    if (tile === null || tile.isOthers) {
+      return;
+    }
+    if (tile.isDir) {
+      this.vm.setRootPath(tile.path, TREEMAP_ANIM_ZOOM_IN);
+    } else {
+      this.openTile(tile);
+    }
+  }
+
+  private handleSecondaryAction(): void {
+    const tile: TreemapTile | null = this.vm.selectedTile;
+    if (tile === null || tile.isOthers) {
+      return;
+    }
+    if (tile.isDir) {
+      this.openTile(tile);
+    } else {
+      this.copyTilePath(tile);
+    }
+  }
+
+  /**
+   * 选中详情区：严禁通过 @Builder 参数按值传入 tile/字符串（ArkUI V2 下不会随 @Trace 变化刷新），
+   * 所有动态字段必须在内部直接读取响应式 this.vm.selectedTile。
+   */
   @Builder
-  private selectedContent(tile: TreemapTile) {
+  private selectedContent() {
     Column({ space: AppSpace.sm }) {
-      Text(tile.name)
+      Text(this.selectedName())
         .fontSize(AppText.body)
         .fontWeight(FontWeight.Medium)
         .fontColor(AppColor.textPrimary)
         .maxLines(1)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
-      Text(tile.path)
+      Text(this.selectedPath())
         .fontSize(AppText.micro)
         .fontColor(AppColor.textTertiary)
         .maxLines(2)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
-      Text(formatSize(tile.bytes))
+      Text(formatSize(this.selectedBytes()))
         .fontSize(AppText.title)
         .fontWeight(FontWeight.Bold)
         .fontColor(AppColor.textEmphasize)
@@ -253,16 +272,63 @@ export struct TreemapInspector {
 
     this.mixBar()
 
-    // 272vp 面板放不下四列，改成 2×2 网格：每格至少 110vp，文字不挤成一团。
+    // 272vp 面板放不下四列，改成 2×2 网格；每格直接读响应式状态，切换选中实时刷新。
     Column({ space: AppSpace.sm }) {
       Row({ space: AppSpace.sm }) {
-        this.statCell('占当前视图', `${this.share(tile.bytes).toFixed(1)}%`)
-        this.statCell('文件数', `${tile.files}`)
+        Column({ space: 2 }) {
+          Text(`${this.share(this.selectedBytes()).toFixed(1)}%`)
+            .fontSize(AppText.body)
+            .fontColor(AppColor.textEmphasize)
+            .maxLines(1)
+          Text('占当前视图')
+            .fontSize(AppText.micro)
+            .fontColor(AppColor.textTertiary)
+            .maxLines(1)
+        }
+        .layoutWeight(1)
+        .alignItems(HorizontalAlign.Start)
+
+        Column({ space: 2 }) {
+          Text(`${this.selectedFiles()}`)
+            .fontSize(AppText.body)
+            .fontColor(AppColor.textEmphasize)
+            .maxLines(1)
+          Text('文件数')
+            .fontSize(AppText.micro)
+            .fontColor(AppColor.textTertiary)
+            .maxLines(1)
+        }
+        .layoutWeight(1)
+        .alignItems(HorizontalAlign.Start)
       }
       .width('100%')
+
       Row({ space: AppSpace.sm }) {
-        this.statCell('主要类型', TreemapPalette.label(tile.kind))
-        this.statCell('节点类型', tile.isOthers ? '其余' : (tile.isDir ? '目录' : '文件'))
+        Column({ space: 2 }) {
+          Text(TreemapPalette.label(this.selectedKind()))
+            .fontSize(AppText.body)
+            .fontColor(AppColor.textEmphasize)
+            .maxLines(1)
+          Text('主要类型')
+            .fontSize(AppText.micro)
+            .fontColor(AppColor.textTertiary)
+            .maxLines(1)
+        }
+        .layoutWeight(1)
+        .alignItems(HorizontalAlign.Start)
+
+        Column({ space: 2 }) {
+          Text(this.selectedIsOthers() ? '其余' : (this.selectedIsDir() ? '目录' : '文件'))
+            .fontSize(AppText.body)
+            .fontColor(AppColor.textEmphasize)
+            .maxLines(1)
+          Text('节点类型')
+            .fontSize(AppText.micro)
+            .fontColor(AppColor.textTertiary)
+            .maxLines(1)
+        }
+        .layoutWeight(1)
+        .alignItems(HorizontalAlign.Start)
       }
       .width('100%')
     }
@@ -272,21 +338,39 @@ export struct TreemapInspector {
     .backgroundColor(AppColor.subtleSurface)
     .border({ width: 0.6, color: AppColor.cardBorder })
 
-    if (!tile.isOthers) {
+    if (!this.selectedIsOthers()) {
       Row({ space: AppSpace.sm }) {
-        this.actionButton(tile.isDir ? '下钻' : '打开文件', true, () => {
-          if (tile.isDir) {
-            this.vm.setRootPath(tile.path, TREEMAP_ANIM_ZOOM_IN);
-          } else {
-            this.openTile(tile);
-          }
+        Row() {
+          Text(this.selectedIsDir() ? '进入目录' : '打开文件')
+            .fontSize(AppText.caption)
+            .fontColor(AppColor.textOnBrand)
+            .maxLines(1)
+        }
+        .layoutWeight(1)
+        .height(34)
+        .borderRadius(AppRadius.pill)
+        .backgroundColor(AppColor.brand)
+        .justifyContent(FlexAlign.Center)
+        .onClick(() => {
+          this.onInteract();
+          this.handlePrimaryAction();
         })
-        this.actionButton(tile.isDir ? '打开目录' : '复制路径', false, () => {
-          if (tile.isDir) {
-            this.openTile(tile);
-          } else {
-            this.copyTilePath(tile);
-          }
+
+        Row() {
+          Text(this.selectedIsDir() ? '打开目录' : '复制路径')
+            .fontSize(AppText.caption)
+            .fontColor(AppColor.textPrimary)
+            .maxLines(1)
+        }
+        .layoutWeight(1)
+        .height(34)
+        .borderRadius(AppRadius.pill)
+        .backgroundColor(AppColor.subtleSurface)
+        .border({ width: 0.6, color: AppColor.cardBorder })
+        .justifyContent(FlexAlign.Center)
+        .onClick(() => {
+          this.onInteract();
+          this.handleSecondaryAction();
         })
       }
       .width('100%')
@@ -333,13 +417,13 @@ export struct TreemapInspector {
       }
 
       if (this.vm.selectedTile !== null) {
-        this.selectedContent(this.vm.selectedTile)
+        this.selectedContent()
       } else {
         Column({ space: AppSpace.xs }) {
           Text('未选中项目')
             .fontSize(AppText.body)
             .fontColor(AppColor.textSecondary)
-          Text('单击左侧方块查看详情，双击目录进入下钻')
+          Text('单击左侧方块查看详情，双击目录进入查看')
             .fontSize(AppText.micro)
             .fontColor(AppColor.textTertiary)
             .maxLines(2)
