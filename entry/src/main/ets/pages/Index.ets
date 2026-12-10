@@ -234,15 +234,15 @@ struct Index {
    * - 侧边栏收起时平滑收拢至按钮 + 标题（及未授权胶囊）的紧凑宽度。
    */
   private topbarLeftWidth(): number {
+    // 顶栏左区实际内容最小所需宽度：侧栏按钮 + 闪搜 + 模式胶囊（未授权时再加「未授权」胶囊），
+    // 确保搜索框绝不遮挡「搜索列表 / 空间分布」切换胶囊；已授权且展开侧栏时仍与 sidebarWidth() 严丝合缝对齐。
+    const pillWidth: number = this.windowWidth >= BP_WIDE ? 132 : 88;
+    const unauthExtra: number = (this.vm.initialized && !this.vm.authorized) ? 74 : 0;
+    const minNeeded: number = 104 + unauthExtra + pillWidth;
     if (this.vm.showSidebar) {
-      return this.sidebarWidth();
+      return Math.max(this.sidebarWidth(), minNeeded);
     }
-    // 收起侧栏时仍要给模式胶囊留位置，避免搜索框压到「空间分布」上。
-    const pillWidth: number = this.windowWidth >= BP_WIDE ? 116 : 80;
-    if (this.vm.initialized && !this.vm.authorized) {
-      return 164 + pillWidth;
-    }
-    return 98 + pillWidth;
+    return minNeeded;
   }
 
   /** 列表 / 空间分布切换：离开空间模式立即停掉重算，回来时以当前尺寸重画。 */
@@ -668,19 +668,42 @@ struct Index {
   private treemapToolbar() {
     Row({ space: AppSpace.sm }) {
       Scroll() {
-        Row({ space: 4 }) {
+        Row({ space: 2 }) {
           ForEach(
             buildBreadcrumbs(this.treemapVm.currentRootPath, this.vm.scanRoots),
-            (crumb: Breadcrumb) => {
-              Text(crumb.name)
-                .fontSize(AppText.caption)
-                .fontColor(AppColor.textSecondary)
-                .maxLines(1)
-                .padding({ left: 6, right: 6, top: 4, bottom: 4 })
-                .borderRadius(AppRadius.pill)
-                .onClick(() => {
-                  this.treemapRootChanged(crumb.path);
-                })
+            (crumb: Breadcrumb, idx: number) => {
+              Row({ space: 2 }) {
+                if (idx > 0) {
+                  Text('›')
+                    .fontSize(AppText.caption)
+                    .fontColor(AppColor.textTertiary)
+                    .padding({ left: 2, right: 2 })
+                }
+                Text(crumb.name)
+                  .fontSize(AppText.caption)
+                  .fontWeight(
+                    crumb.path === this.treemapVm.currentRootPath
+                      ? FontWeight.Medium
+                      : FontWeight.Regular
+                  )
+                  .fontColor(
+                    crumb.path === this.treemapVm.currentRootPath
+                      ? AppColor.textPrimary
+                      : AppColor.textSecondary
+                  )
+                  .maxLines(1)
+                  .padding({ left: 6, right: 6, top: 4, bottom: 4 })
+                  .borderRadius(AppRadius.pill)
+                  .backgroundColor(
+                    crumb.path === this.treemapVm.currentRootPath
+                      ? AppColor.fill
+                      : Color.Transparent
+                  )
+                  .onClick(() => {
+                    this.treemapRootChanged(crumb.path);
+                  })
+              }
+              .alignItems(VerticalAlign.Center)
             },
             (crumb: Breadcrumb): string => crumb.path
           )
@@ -724,21 +747,46 @@ struct Index {
         this.treemapVm.setMetric(this.treemapVm.metric === 0 ? 1 : 0);
       })
 
-      Row() {
+      Row({ space: 2 }) {
+        Row() {
+          Text('−')
+            .fontSize(AppText.caption)
+            .fontColor(this.treemapVm.maxDepth > 1 ? AppColor.textPrimary : AppColor.textTertiary)
+        }
+        .width(22)
+        .height(24)
+        .borderRadius(AppRadius.pill)
+        .justifyContent(FlexAlign.Center)
+        .enabled(this.treemapVm.maxDepth > 1)
+        .onClick(() => {
+          this.treemapVm.setMaxDepth(this.treemapVm.maxDepth - 1);
+        })
+
         Text(`层级 ${this.treemapVm.maxDepth}`)
           .fontSize(AppText.micro)
           .fontColor(AppColor.textSecondary)
           .maxLines(1)
+          .padding({ left: 3, right: 3 })
+
+        Row() {
+          Text('+')
+            .fontSize(AppText.caption)
+            .fontColor(this.treemapVm.maxDepth < 6 ? AppColor.textPrimary : AppColor.textTertiary)
+        }
+        .width(22)
+        .height(24)
+        .borderRadius(AppRadius.pill)
+        .justifyContent(FlexAlign.Center)
+        .enabled(this.treemapVm.maxDepth < 6)
+        .onClick(() => {
+          this.treemapVm.setMaxDepth(this.treemapVm.maxDepth + 1);
+        })
       }
       .height(28)
-      .padding({ left: 10, right: 10 })
+      .padding({ left: 3, right: 3 })
       .borderRadius(AppRadius.pill)
       .backgroundColor(AppColor.surface)
       .border({ width: 0.6, color: AppColor.cardBorder })
-      .onClick(() => {
-        const next: number = this.treemapVm.maxDepth >= 4 ? 1 : this.treemapVm.maxDepth + 1;
-        this.treemapVm.setMaxDepth(next);
-      })
     }
     .width('100%')
     .height(36)

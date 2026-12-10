@@ -28,6 +28,11 @@ export struct TreemapInspector {
   @Event onToggle: () => void = (): void => {};
 
   private lastTopClickAt: number = 0;
+  private lastTopClickPath: string = '';
+
+  private isTopSelected(path: string): boolean {
+    return this.vm.selectedTile !== null && this.vm.selectedTile.path === path;
+  }
 
   private totalKindBytes(): number {
     let sum: number = 0;
@@ -154,22 +159,33 @@ export struct TreemapInspector {
     .height(30)
     .padding({ left: AppSpace.sm, right: AppSpace.sm })
     .borderRadius(8)
-    .backgroundColor(this.vm.hoveredId === item.path ? AppColor.hover : Color.Transparent)
+    .backgroundColor(
+      this.isTopSelected(item.path)
+        ? AppColor.select
+        : (this.vm.hoveredId === item.path ? AppColor.hover : Color.Transparent)
+    )
+    .border({
+      width: this.isTopSelected(item.path) ? 0.6 : 0,
+      color: AppColor.selectBorder,
+    })
     .onHover((isHover: boolean) => {
       this.vm.onHover(isHover ? item.path : '');
     })
     .onClick(() => {
       this.onInteract();
-      if (item.isDir) {
-        this.vm.setRootPath(item.path, TREEMAP_ANIM_ZOOM_IN);
-        return;
-      }
+      this.vm.selectByPath(item.path);
       const now: number = Date.now();
-      if (now - this.lastTopClickAt <= 320) {
+      if (now - this.lastTopClickAt <= 320 && this.lastTopClickPath === item.path) {
         this.lastTopClickAt = 0;
-        this.openTopItem(item);
+        this.lastTopClickPath = '';
+        if (item.isDir) {
+          this.vm.setRootPath(item.path, TREEMAP_ANIM_ZOOM_IN);
+        } else {
+          this.openTopItem(item);
+        }
       } else {
         this.lastTopClickAt = now;
+        this.lastTopClickPath = item.path;
       }
     })
   }
@@ -316,10 +332,10 @@ export struct TreemapInspector {
         this.selectedContent(this.vm.selectedTile)
       } else {
         Column({ space: AppSpace.xs }) {
-          Text('未选中瓦片')
+          Text('未选中项目')
             .fontSize(AppText.body)
             .fontColor(AppColor.textSecondary)
-          Text('单击画布中的方块查看详情，双击目录进入下钻')
+          Text('单击左侧方块查看详情，双击目录进入下钻')
             .fontSize(AppText.micro)
             .fontColor(AppColor.textTertiary)
             .maxLines(2)

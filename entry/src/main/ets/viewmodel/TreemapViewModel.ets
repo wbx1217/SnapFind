@@ -83,7 +83,7 @@ export class TreemapViewModel {
     if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
       return;
     }
-    if (this.viewportWidth === width && this.viewportHeight === height) {
+    if (Math.abs(this.viewportWidth - width) < 1 && Math.abs(this.viewportHeight - height) < 1) {
       return;
     }
     this.viewportWidth = width;
@@ -130,7 +130,7 @@ export class TreemapViewModel {
 
   setMaxDepth(depth: number): void {
     const next: number = Number.isFinite(depth)
-      ? Math.max(1, Math.min(4, Math.floor(depth)))
+      ? Math.max(1, Math.min(6, Math.floor(depth)))
       : this.maxDepth;
     if (next === this.maxDepth) {
       return;
@@ -174,6 +174,14 @@ export class TreemapViewModel {
     }
     this.selectedTile = tile;
     this.markPaintDirty();
+  }
+
+  /** 按路径选中当前画布中的对应项（供右侧 Top 子项单击联动）。 */
+  selectByPath(path: string): void {
+    const found: TreemapTile | null = this.findTileById(path);
+    if (found !== null) {
+      this.onSelect(found);
+    }
   }
 
   /** 画布滚轮缩放时回写；数值变化才标记，避免每帧触发多余的 V2 通知。 */

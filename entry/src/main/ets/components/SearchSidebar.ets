@@ -124,7 +124,7 @@ export struct SearchSidebar {
             .fontColor(AppColor.textTertiary)
             .width('100%')
           this.keyRow('滚轮上 / 下', '缩放')
-          this.keyRow('单击', '选中瓦片')
+          this.keyRow('单击', '选中项目')
           this.keyRow('双击 / Enter', '下钻或打开')
           this.keyRow('右键', '文件菜单')
           this.keyRow('Space', '快速预览')
