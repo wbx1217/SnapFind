@@ -1,6 +1,7 @@
 use crate::engine::SearchEngine;
 use crate::model::MatchRange;
 use crate::query::{SortField, SortSpec};
+use crate::treemap::{self, Metric, TopItem, TreemapResult};
 use napi_derive_ohos::napi;
 use napi_ohos::bindgen_prelude::*;
 use std::path::{Component, Path};
@@ -142,6 +143,183 @@ pub struct JsFileMeta {
     pub verified: bool,
     /// 本代尝试过但失败（与 `verified` 互斥）；UI 据此显示占位符而非旧值。
     pub failed: bool,
+}
+
+/// 画布逻辑尺寸上限：防止异常入参造成超大分配。
+const MAX_TREEMAP_DIM: f64 = 16384.0;
+
+/// 输入防御：非有限数 / 非正数直接判空，正数 clamp 到上限。
+fn safe_dimensions(width: f64, height: f64) -> Option<(f32, f32)> {
+    if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
+        return None;
+    }
+    Some((
+        width.min(MAX_TREEMAP_DIM) as f32,
+        height.min(MAX_TREEMAP_DIM) as f32,
+    ))
+}
+
+#[napi(object)]
+pub struct JsTreemapKindStat {
+    /// SearchKinds 掩码。
+    pub kind: u32,
+    /// 十进制字节数字符串（不用 u64，napi-ohos 会映射成 BigInt）。
+    pub bytes: String,
+    pub files: u32,
+}
+
+#[napi(object)]
+pub struct JsTreemapTile {
+    pub id: String,
+    pub name: String,
+    pub path: String,
+    pub parent_path: String,
+    pub is_dir: bool,
+    pub is_others: bool,
+    pub others_count: u32,
+    pub kind: u32,
+    /// 十进制字节数字符串。
+    pub bytes: String,
+    pub files: u32,
+    pub depth: u32,
+    pub subdivided: bool,
+    /// napi-ohos 的 object 字段只支持 f64；内部布局仍用 f32。
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+    pub has_header: bool,
+    pub hx: f64,
+    pub hy: f64,
+    pub hw: f64,
+    pub hh: f64,
+}
+
+#[napi(object)]
+pub struct JsTreemapTopItem {
+    pub name: String,
+    pub path: String,
+    pub is_dir: bool,
+    pub kind: u32,
+    /// 十进制字节数字符串。
+    pub bytes: String,
+    pub files: u32,
+}
+
+#[napi(object)]
+pub struct JsTreemapResult {
+    pub root_path: String,
+    pub root_name: String,
+    /// 十进制字节数字符串。
+    pub total_bytes: String,
+    pub total_files: u32,
+    pub calibrating: bool,
+    pub tiles: Vec<JsTreemapTile>,
+    pub kind_stats: Vec<JsTreemapKindStat>,
+    pub top_children: Vec<JsTreemapTopItem>,
+}
+
+fn to_u32(value: u64) -> u32 {
+    u32::try_from(value).unwrap_or(u32::MAX)
+}
+
+fn empty_treemap_result(root_path: &str, calibrating: bool) -> JsTreemapResult {
+    JsTreemapResult {
+        root_path: root_path.to_string(),
+        root_name: treemap::root_name_of(root_path),
+        total_bytes: "0".to_string(),
+        total_files: 0,
+        calibrating,
+        tiles: Vec::new(),
+        kind_stats: Vec::new(),
+        top_children: Vec::new(),
+    }
+}
+
+fn to_js_treemap(result: TreemapResult) -> JsTreemapResult {
+    JsTreemapResult {
+        root_path: result.root_path,
+        root_name: result.root_name,
+        total_bytes: result.total_bytes.to_string(),
+        total_files: to_u32(result.total_files),
+        calibrating: result.calibrating,
+        tiles: result
+            .tiles
+            .into_iter()
+            .map(|tile| {
+                let header = tile.header.unwrap_or_default();
+                JsTreemapTile {
+                    id: tile.id,
+                    name: tile.name,
+                    path: tile.path,
+                    parent_path: tile.parent_path,
+                    is_dir: tile.is_dir,
+                    is_others: tile.is_others,
+                    others_count: tile.others_count,
+                    kind: tile.kind,
+                    bytes: tile.bytes.to_string(),
+                    files: to_u32(tile.files),
+                    depth: tile.depth,
+                    subdivided: tile.subdivided,
+                    x: f64::from(tile.rect.x),
+                    y: f64::from(tile.rect.y),
+                    w: f64::from(tile.rect.w),
+                    h: f64::from(tile.rect.h),
+                    has_header: tile.header.is_some(),
+                    hx: f64::from(header.x),
+                    hy: f64::from(header.y),
+                    hw: f64::from(header.w),
+                    hh: f64::from(header.h),
+                }
+            })
+            .collect(),
+        kind_stats: result
+            .kind_stats
+            .into_iter()
+            .map(|stat| JsTreemapKindStat {
+                kind: stat.kind,
+                bytes: stat.bytes.to_string(),
+                files: to_u32(stat.files),
+            })
+            .collect(),
+        top_children: result
+            .top_children
+            .into_iter()
+            .map(|item: TopItem| JsTreemapTopItem {
+                name: item.name,
+                path: item.path,
+                is_dir: item.is_dir,
+                kind: item.kind,
+                bytes: item.bytes.to_string(),
+                files: to_u32(item.files),
+            })
+            .collect(),
+    }
+}
+
+/// 空间分布：单次同步调用返回可见瓦片与摘要。所有 u64 字节数走十进制字符串。
+#[napi(js_name = "computeTreemap")]
+pub fn compute_treemap(
+    root_path: String,
+    width: f64,
+    height: f64,
+    max_depth: u32,
+    metric: u32,
+) -> JsTreemapResult {
+    if !root_path.is_empty() && !is_valid_abs_path(&root_path) {
+        return empty_treemap_result(&root_path, false);
+    }
+    let Some((width, height)) = safe_dimensions(width, height) else {
+        return empty_treemap_result(&root_path, false);
+    };
+    let result = engine().compute_treemap(
+        &root_path,
+        width,
+        height,
+        max_depth.clamp(1, 4),
+        Metric::from_u32(metric),
+    );
+    to_js_treemap(result)
 }
 
 fn start_scan(
@@ -412,5 +590,16 @@ mod tests {
         #[cfg(unix)]
         assert!(is_valid_abs_path("/storage/Users/currentUser/Documents"));
         assert_eq!(truncate_str_utf8("你好世界", 7), "你好");
+    }
+
+    #[test]
+    fn treemap_dimensions_reject_invalid_and_clamp_upper() {
+        use super::safe_dimensions;
+        assert_eq!(safe_dimensions(0.0, 100.0), None);
+        assert_eq!(safe_dimensions(100.0, -1.0), None);
+        assert_eq!(safe_dimensions(f64::NAN, 100.0), None);
+        assert_eq!(safe_dimensions(f64::INFINITY, 100.0), None);
+        assert_eq!(safe_dimensions(20_000.0, 10.0), Some((16_384.0, 10.0)));
+        assert_eq!(safe_dimensions(320.0, 240.0), Some((320.0, 240.0)));
     }
 }

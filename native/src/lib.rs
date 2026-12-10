@@ -17,4 +17,5 @@ mod snapshot;
 #[cfg(test)]
 mod statbench;
 mod text;
+mod treemap;
 mod tree;

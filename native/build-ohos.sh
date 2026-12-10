@@ -57,7 +57,7 @@ echo "[3/3] 校验 index.d.ts"
 # ohrs 生成版存于 dist/index.d.ts，仅作 ABI 签名核对参考，不自动覆盖。
 DTS="$PROJECT_ROOT/entry/src/main/cpp/types/libfilesearch/index.d.ts"
 if [ -f "$DIST_DIR/index.d.ts" ] && [ -f "$DTS" ]; then
-  for fn in initEngine updateScanRoots search getStatus listSubdirs; do
+  for fn in initEngine updateScanRoots search getStatus listSubdirs computeTreemap; do
     if ! grep -q "$fn" "$DTS"; then
       echo "  WARN: index.d.ts 缺少导出函数 $fn，请对照 dist/index.d.ts 补全" >&2
     fi

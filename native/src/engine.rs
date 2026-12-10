@@ -3,6 +3,7 @@ use crate::index::{FileIndex, IndexSnapshot};
 use crate::query::{QueryResult, SortSpec};
 use crate::scanner::ScanJob;
 use crate::snapshot;
+use crate::treemap::{self, Metric, TreemapCache, TreemapResult};
 use parking_lot::{Mutex, RwLock};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -32,6 +33,9 @@ pub struct SearchEngine {
     /// 用于在 PC 端频繁切换窗口（`onBackground -> flushSnapshot`）时 O(1) 跳过无变化的重复写盘。
     saved_persist_version: AtomicU64,
     saved_config_hash: AtomicU64,
+    /// Treemap 聚合树缓存。只在换代 / 校准进度跨桶 / 根目录变化时重建；
+    /// Resize、下钻、切 metric / max_depth 全部命中缓存。
+    treemap_cache: Mutex<Option<TreemapCache>>,
 }
 
 impl SearchEngine {
@@ -44,6 +48,7 @@ impl SearchEngine {
             last_save_ms: AtomicU64::new(0),
             saved_persist_version: AtomicU64::new(0),
             saved_config_hash: AtomicU64::new(0),
+            treemap_cache: Mutex::new(None),
         }
     }
 
@@ -277,6 +282,31 @@ impl SearchEngine {
         self.index.search(query, type_mask, limit, spec, exts)
     }
 
+    /// 空间分布布局：聚合树按代次/校准进度/根目录缓存，布局本身 O(可见节点)。
+    ///
+    /// 不写任何路径日志：目录名属于用户隐私。
+    pub fn compute_treemap(
+        &self,
+        root_path: &str,
+        width: f32,
+        height: f32,
+        max_depth: u32,
+        metric: Metric,
+    ) -> TreemapResult {
+        let (store, gen, snapshot) = self.index.store_with_snapshot();
+        let roots = self.config.read().roots.clone();
+        let key = treemap::make_cache_key(&store, gen, &snapshot, &roots);
+        let mut guard = self.treemap_cache.lock();
+        let stale = guard.as_ref().map_or(true, |cache| !cache.is_fresh(key));
+        if stale {
+            *guard = Some(TreemapCache::build(&store, &roots, key));
+        }
+        guard
+            .as_ref()
+            .expect("cache was just built")
+            .layout(root_path, width, height, max_depth, metric)
+    }
+
     pub fn hydrate_paths(&self, paths: &[String]) -> Vec<Hydrated> {
         let (store, gen) = self.index.store_with_gen();
         if store.is_empty() {
@@ -365,5 +395,56 @@ mod tests {
         assert!(snap_path.exists());
 
         let _ = std::fs::remove_dir_all(&cache);
+    }
+
+    #[test]
+    fn treemap_cache_reuses_across_layout_params_and_invalidates_on_gen() {
+        use crate::file_kind::KIND_DOCUMENT;
+
+        let engine = SearchEngine::new();
+        {
+            let mut cfg = engine.config.write();
+            cfg.roots = vec!["/a".to_string()];
+        }
+        let g1 = engine.index.begin_generation();
+        let mut b = IndexBuilder::with_capacity(1);
+        b.push_path("/a/one.txt", KIND_DOCUMENT, 10, 0);
+        engine.index.commit_namespace(g1, b.finish(), true).unwrap();
+        engine.index.finish_calibration(g1);
+
+        let first = engine.compute_treemap("", 800.0, 600.0, 3, Metric::Bytes);
+        assert_eq!(first.total_bytes, 10);
+        assert_eq!(first.total_files, 1);
+        let key1 = engine.treemap_cache.lock().as_ref().unwrap().key();
+
+        // 视口、下钻路径、metric、depth 变化都必须命中同一份聚合树。
+        engine.compute_treemap("/a", 320.0, 240.0, 1, Metric::Files);
+        engine.compute_treemap("", 1024.0, 768.0, 4, Metric::Bytes);
+        assert_eq!(engine.treemap_cache.lock().as_ref().unwrap().key(), key1);
+
+        // 换代后必须重建。
+        let g2 = engine.index.begin_generation();
+        let mut b2 = IndexBuilder::with_capacity(2);
+        b2.push_path("/a/one.txt", KIND_DOCUMENT, 10, 0);
+        b2.push_path("/a/two.txt", KIND_DOCUMENT, 20, 0);
+        engine.index.commit_namespace(g2, b2.finish(), true).unwrap();
+        engine.index.finish_calibration(g2);
+        engine.compute_treemap("", 800.0, 600.0, 3, Metric::Bytes);
+        let key2 = engine.treemap_cache.lock().as_ref().unwrap().key();
+        assert_ne!(key2, key1);
+
+        // 校准进度跨过 256 条目桶也要重建。
+        let g3 = engine.index.begin_generation();
+        let mut b3 = IndexBuilder::with_capacity(300);
+        for i in 0..300 {
+            b3.push_path(&format!("/a/f{i}.txt"), KIND_DOCUMENT, 1, 0);
+        }
+        engine.index.commit_namespace(g3, b3.finish(), true).unwrap();
+        engine.compute_treemap("", 800.0, 600.0, 3, Metric::Bytes);
+        let key3 = engine.treemap_cache.lock().as_ref().unwrap().key();
+        engine.index.advance_calibration(g3, 256);
+        engine.compute_treemap("", 800.0, 600.0, 3, Metric::Bytes);
+        let key4 = engine.treemap_cache.lock().as_ref().unwrap().key();
+        assert_ne!(key4, key3, "校准进度跨桶必须触发重建");
     }
 }

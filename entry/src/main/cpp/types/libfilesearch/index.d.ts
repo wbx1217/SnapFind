@@ -76,6 +76,58 @@ export interface FileMeta {
   failed: boolean;
 }
 
+/** 空间分布：类型构成统计。kind 为 SearchKinds 掩码，bytes 为十进制字符串。 */
+export interface TreemapKindStat {
+  kind: number;
+  bytes: string;
+  files: number;
+}
+
+/** 空间分布：一块可见瓦片。坐标是未缩放的逻辑像素。 */
+export interface TreemapTile {
+  id: string;
+  name: string;
+  path: string;
+  parentPath: string;
+  isDir: boolean;
+  isOthers: boolean;
+  othersCount: number;
+  kind: number;
+  bytes: string;
+  files: number;
+  depth: number;
+  subdivided: boolean;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  hasHeader: boolean;
+  hx: number;
+  hy: number;
+  hw: number;
+  hh: number;
+}
+
+export interface TreemapTopItem {
+  name: string;
+  path: string;
+  isDir: boolean;
+  kind: number;
+  bytes: string;
+  files: number;
+}
+
+export interface TreemapResult {
+  rootPath: string;
+  rootName: string;
+  totalBytes: string;
+  totalFiles: number;
+  calibrating: boolean;
+  tiles: TreemapTile[];
+  kindStats: TreemapKindStat[];
+  topChildren: TreemapTopItem[];
+}
+
 export function initEngine(roots: string[], excludeNames: string[], excludePaths: string[], cacheDir: string): void;
 export function flushSnapshot(): void;
 export function updateScanRoots(roots: string[], excludeNames: string[], excludePaths: string[]): void;
@@ -96,6 +148,18 @@ export function search(
 export function hydratePaths(paths: string[]): FileMeta[];
 export function getStatus(): EngineStatus;
 export function listSubdirs(path: string, limit: number, excludeNames: string[]): DirNode[];
+/**
+ * 空间分布布局。rootPath 传空串表示「全部目录」虚拟根。
+ * @param maxDepth 1..4（边界内自动 clamp）
+ * @param metric 0=体积 / 1=文件数
+ */
+export function computeTreemap(
+  rootPath: string,
+  width: number,
+  height: number,
+  maxDepth: number,
+  metric: number
+): TreemapResult;
 
 declare const engine: {
   initEngine(roots: string[], excludeNames: string[], excludePaths: string[], cacheDir: string): void;
@@ -112,6 +176,13 @@ declare const engine: {
   hydratePaths(paths: string[]): FileMeta[];
   getStatus(): EngineStatus;
   listSubdirs(path: string, limit: number, excludeNames: string[]): DirNode[];
+  computeTreemap(
+    rootPath: string,
+    width: number,
+    height: number,
+    maxDepth: number,
+    metric: number
+  ): TreemapResult;
 };
 
 export default engine;

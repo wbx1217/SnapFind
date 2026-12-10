@@ -1,4 +1,4 @@
-import engine, { DirNode, EngineStatus, FileMeta, SearchResult } from 'libfilesearch.so';
+import engine, { DirNode, EngineStatus, FileMeta, SearchResult, TreemapResult } from 'libfilesearch.so';
 
 /** 只做原生调用的薄封装，不做业务判断。 */
 export class SearchEngineBridge {
@@ -50,5 +50,19 @@ export class SearchEngineBridge {
   /** 目录树懒加载：只列一层子目录。 */
   static listSubdirs(path: string, limit: number, excludeNames: string[]): DirNode[] {
     return engine.listSubdirs(path, limit, excludeNames);
+  }
+
+  /**
+   * 空间分布布局：Rust 侧按扫描代次缓存聚合树，Resize / 下钻 / 切 metric 均命中缓存。
+   * rootPath 传空串表示「全部目录」虚拟根；metric 0=体积 / 1=文件数。
+   */
+  static computeTreemap(
+    rootPath: string,
+    width: number,
+    height: number,
+    maxDepth: number,
+    metric: number
+  ): TreemapResult {
+    return engine.computeTreemap(rootPath, width, height, maxDepth, metric);
   }
 }
