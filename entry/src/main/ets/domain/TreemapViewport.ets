@@ -341,6 +341,33 @@ export function normalizeWheelSteps(axisValue: number, scrollStep: number): numb
   return Math.max(-1.5, Math.min(1.5, raw));
 }
 
+/**
+ * 几何占比穿层判定：当直接子目录在屏幕上被放大到足够大时才自然进入下一层。
+ *
+ * - 至少放大到 1.45×（避免原本就很大的目录轻轻碰 1 格就误进）；
+ * - 满足任一视觉铺满条件即穿层：面积占比 >= 55%、任一边长覆盖 >= 88%、或倍率达到 3.2× 保底。
+ */
+export function shouldDrillByCoverage(
+  scale: number,
+  dirW: number,
+  dirH: number,
+  viewW: number,
+  viewH: number,
+  cooling: boolean
+): boolean {
+  if (cooling || scale < 1.45 || dirW <= 0 || dirH <= 0 || viewW <= 0 || viewH <= 0) {
+    return false;
+  }
+  if (scale >= 3.2) {
+    return true;
+  }
+  const sw: number = dirW * scale;
+  const sh: number = dirH * scale;
+  const areaRatio: number = (sw * sh) / (viewW * viewH);
+  const sideRatio: number = Math.max(sw / viewW, sh / viewH);
+  return areaRatio >= 0.55 || sideRatio >= 0.88;
+}
+
 /** 放大穿层：必须同时越过阈值、光标下有可进入目录，且冷却已结束。 */
 export function shouldDrillThrough(scale: number, hasDir: boolean, cooling: boolean): boolean {
   return !cooling && hasDir && scale >= TREEMAP_DRILL_SCALE;

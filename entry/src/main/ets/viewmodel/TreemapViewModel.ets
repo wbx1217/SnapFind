@@ -8,6 +8,7 @@ import { TREEMAP_MAX_SCALE } from '../common/constants/AppConfig';
 import { TileRect } from '../domain/TreemapViewport';
 import { TreemapRepository } from '../data/repository/TreemapRepository';
 import { hilog } from '@kit.PerformanceAnalysisKit';
+import { UIUtils } from '@kit.ArkUI';
 
 /**
  * 空间分布视图状态。
@@ -61,6 +62,7 @@ export class TreemapViewModel {
   private lastRevision: number = -1;
   private destroyed: boolean = false;
   private inspectorManual: boolean = false;
+  private pendingFocusId: string = '';
   private animationListeners: ((kind: number) => void)[] = [];
 
   /** 页面进入/离开空间模式时调用；离开后不再重算，也不再响应校准刷新。 */
@@ -104,16 +106,25 @@ export class TreemapViewModel {
     this.inspectorVisible = !this.inspectorVisible;
   }
 
-  /** 切换下钻目录。动画种类由调用方决定（进入 zoomIn / 返回 zoomOut）。 */
-  setRootPath(path: string, animationKind: number = TREEMAP_ANIM_MORPH): void {
+  /** 切换下钻目录。可选传入 focusId（穿层前光标正悬停的文件/子目录），进入新目录后自动选中保持焦点连续。 */
+  setRootPath(
+    path: string,
+    animationKind: number = TREEMAP_ANIM_MORPH,
+    focusId: string = '',
+    sourceRect: TileRect | null = null
+  ): void {
     if (path === this.currentRootPath) {
       return;
     }
-    // 必须在 applyResult 换掉 tiles 之前留底：优先按目标 path 找瓦片，避免侧栏/Top 下钻飞错起点。
-    const source: TreemapTile | null = this.findTileById(path) ?? this.selectedTile;
-    this.drillSourceRect = source === null
-      ? null
-      : { x: source.x, y: source.y, w: source.w, h: source.h };
+    // 必须在 applyResult 换掉 tiles 之前留底。滚轮穿层可显式传入目标目录在全览中的原始方位矩形，
+    // 其他入口（侧栏 / Top / 双击）按目标 path 找当前画布里的方块。
+    let rect: TileRect | null = sourceRect;
+    if (rect === null) {
+      const source: TreemapTile | null = this.findTileById(path) ?? this.selectedTile;
+      rect = source === null ? null : { x: source.x, y: source.y, w: source.w, h: source.h };
+    }
+    this.drillSourceRect = rect;
+    this.pendingFocusId = focusId;
     this.currentRootPath = path;
     this.zoomScale = 1;
     this.recompute(animationKind);
@@ -184,15 +195,16 @@ export class TreemapViewModel {
     }
   }
 
-  /** 画布滚轮缩放时回写；数值变化才标记，避免每帧触发多余的 V2 通知。 */
+  /** 画布滚轮缩放时回写。量化到 0.1：否则每帧都改 @Trace，会让顶栏所在的整页 build 以 120Hz 重执行。 */
   onZoomChanged(scale: number): void {
     const next: number = Number.isFinite(scale)
       ? Math.max(1, Math.min(TREEMAP_MAX_SCALE, scale))
       : 1;
-    if (Math.abs(next - this.zoomScale) < 0.001) {
+    const quantized: number = Math.round(next * 10) / 10;
+    if (quantized === this.zoomScale) {
       return;
     }
-    this.zoomScale = next;
+    this.zoomScale = quantized;
   }
 
   requestZoomReset(): void {
@@ -294,6 +306,7 @@ export class TreemapViewModel {
     if (this.viewportWidth <= 0 || this.viewportHeight <= 0) {
       return;
     }
+    const t0: number = Date.now();
     const result: TreemapResult = TreemapRepository.computeTreemap(
       this.currentRootPath,
       this.viewportWidth,
@@ -301,7 +314,14 @@ export class TreemapViewModel {
       this.maxDepth,
       this.metric
     );
+    const t1: number = Date.now();
     this.applyResult(result);
+    const t2: number = Date.now();
+    if (t2 - t0 >= 12) {
+      // 只记耗时与数量，不记任何路径。真机上看这条就能知道穿层卡在 NAPI 搬运还是状态更新。
+      hilog.info(LOG_DOMAIN, LOG_TAG,
+        `treemap slow recompute: napi=${t1 - t0}ms apply=${t2 - t1}ms tiles=${result.tiles.length}`);
+    }
     this.notifyAnimation(animationKind);
   }
 
@@ -315,7 +335,12 @@ export class TreemapViewModel {
     // 原生返回的 rootPath 已规范化，回写避免 VM 与画布面包屑不一致。
     this.currentRootPath = result.rootPath;
 
-    if (this.selectedTile !== null) {
+    // 优先恢复滚轮穿层前的焦点文件/子目录，让用户进入新目录后一眼接续刚才盯着的项。
+    if (this.pendingFocusId.length > 0) {
+      const focused: TreemapTile | null = this.findTileById(this.pendingFocusId);
+      this.pendingFocusId = '';
+      this.selectedTile = focused;
+    } else if (this.selectedTile !== null) {
       const id: string = this.selectedTile.id;
       const kept: TreemapTile | null = this.findTileById(id);
       this.selectedTile = kept;
@@ -332,7 +357,9 @@ export class TreemapViewModel {
   }
 
   private findTileById(id: string): TreemapTile | null {
-    for (const tile of this.tiles) {
+    // 走原始数组：@Trace 数组的下标访问要过代理，几千项线性扫描会明显拖慢。
+    const raw: TreemapTile[] = UIUtils.getTarget(this.tiles);
+    for (const tile of raw) {
       if (tile.id === id) {
         return tile;
       }

@@ -52,8 +52,8 @@ export const HYDRATE_MAX: number = 64;
 export const TREEMAP_CALIBRATION_REFRESH_MS: number = 1500;
 /** 空间分布：相机最大放大倍率。 */
 export const TREEMAP_MAX_SCALE: number = 8;
-/** 空间分布：滚轮穿层冷却，防止一次连续滚动连跳两层。 */
-export const TREEMAP_DRILL_COOLDOWN_MS: number = 450;
+/** 空间分布：滚轮穿层冷却，既防单格连跳又支持连续用力滚轮顺滑穿多层。 */
+export const TREEMAP_DRILL_COOLDOWN_MS: number = 260;
 /** 空间分布：通知画布的动效种类，0 表示无需动效。 */
 export const TREEMAP_ANIM_NONE: number = 0;
 export const TREEMAP_ANIM_ZOOM_IN: number = 1;

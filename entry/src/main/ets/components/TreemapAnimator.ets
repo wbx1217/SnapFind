@@ -24,8 +24,8 @@ interface CanvasAnimation {
   toRects: Map<string, TileRect>;
 }
 
-const ZOOM_DURATION_MS: number = 180;
-const MORPH_DURATION_MS: number = 200;
+const ZOOM_DURATION_MS: number = 220;
+const MORPH_DURATION_MS: number = 180;
 const IDENTITY: ViewTransform = { scale: 1, ox: 0, oy: 0 };
 
 function copyView(v: ViewTransform): ViewTransform {
@@ -145,11 +145,11 @@ export class TreemapAnimator {
       return;
     }
     if (kind === TREEMAP_ANIM_ZOOM_OUT) {
-      // 返回时反向：从略微放大的居中态缩回单位变换，结束帧无跳变。
-      let zoom: number = 1.6;
+      // 返回上一层：从略微放大的居中态柔和缩回 1.0× 全览，结束帧零跳变。
+      let zoom: number = 1.38;
       if (sourceRect !== null && sourceRect.w > 1 && sourceRect.h > 1) {
-        const raw: number = Math.min(width / (sourceRect.w * 1.25), height / (sourceRect.h * 1.25));
-        zoom = Number.isFinite(raw) ? Math.max(1.3, Math.min(2.2, raw)) : 1.6;
+        const raw: number = Math.min(width / (sourceRect.w * 1.15), height / (sourceRect.h * 1.15));
+        zoom = Number.isFinite(raw) ? Math.max(1.22, Math.min(1.65, raw)) : 1.38;
       }
       start = {
         scale: zoom,
@@ -157,11 +157,19 @@ export class TreemapAnimator {
         oy: (height - height / zoom) / 2
       };
     } else if (sourceRect !== null) {
-      // 下钻：新布局先落在旧瓦片的位置，再放大铺满视口（允许起始 scale < 1）。
-      const rawScale: number = Math.min(sourceRect.w / Math.max(1, width),
-        sourceRect.h / Math.max(1, height));
-      const scale: number = Number.isFinite(rawScale) && rawScale > 0 ? rawScale : 1;
-      start = { scale: scale, ox: -sourceRect.x / scale, oy: -sourceRect.y / scale };
+      // 下钻进场：从目标目录所在方位（如右下角）平滑放大铺满到全览（往左上角展开）。
+      const safeW: number = Math.max(1, width);
+      const safeH: number = Math.max(1, height);
+      const rawScale: number = Math.min(sourceRect.w / safeW, sourceRect.h / safeH);
+      const scale: number = Number.isFinite(rawScale)
+        ? Math.max(0.32, Math.min(0.76, rawScale))
+        : 0.55;
+      // 保持目标目录中心与缩放后的视口中心对齐，方向感清晰自然（右下 -> 左上，左上 -> 右下）。
+      const cx: number = sourceRect.x + sourceRect.w / 2;
+      const cy: number = sourceRect.y + sourceRect.h / 2;
+      const targetLeft: number = Math.max(0, Math.min(safeW * (1 - scale), cx - (safeW * scale) / 2));
+      const targetTop: number = Math.max(0, Math.min(safeH * (1 - scale), cy - (safeH * scale) / 2));
+      start = { scale: scale, ox: -targetLeft / scale, oy: -targetTop / scale };
     }
     this.anim = {
       kind: kind,

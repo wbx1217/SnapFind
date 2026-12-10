@@ -1,9 +1,11 @@
 import { common, ConfigurationConstant } from '@kit.AbilityKit';
 import { displaySync } from '@kit.ArkGraphics2D';
+import { hilog } from '@kit.PerformanceAnalysisKit';
+import { UIUtils } from '@kit.ArkUI';
 import { TreemapTile } from 'libfilesearch.so';
 import {
-  TREEMAP_ANIM_MORPH, TREEMAP_ANIM_NONE, TREEMAP_ANIM_ZOOM_IN, TREEMAP_ANIM_ZOOM_OUT,
-  TREEMAP_DRILL_COOLDOWN_MS
+  LOG_DOMAIN, LOG_TAG, TREEMAP_ANIM_MORPH, TREEMAP_ANIM_NONE, TREEMAP_ANIM_ZOOM_IN,
+  TREEMAP_ANIM_ZOOM_OUT, TREEMAP_DRILL_COOLDOWN_MS
 } from '../common/constants/AppConfig';
 import { KIND_ALL } from '../common/constants/SearchKinds';
 import { AppColor, AppRadius, AppSpace, AppText } from '../common/theme/AppTheme';
@@ -11,7 +13,7 @@ import { TreemapPalette } from '../common/theme/TreemapPalette';
 import { formatSize } from '../common/util/FormatUtils';
 import { FileActionService } from '../data/service/FileActionService';
 import {
-  normalizeWheelSteps, parentPathOf, screenToBase, shouldDrillThrough, shouldStepBack,
+  normalizeWheelSteps, parentPathOf, screenToBase, shouldDrillByCoverage, shouldStepBack,
   TileRect, ViewPoint, ViewTransform
 } from '../domain/TreemapViewport';
 import { TreemapViewModel } from '../viewmodel/TreemapViewModel';
@@ -54,10 +56,24 @@ export struct TreemapCanvas {
   private cachedDark: boolean = false;
   private lastStaticKey: string = '';
   private lastOverlayKey: string = '';
+  private lastAnimToken: number = 0;
+  private lastFont: string = '';
+  private bakedView: ViewTransform = { scale: 1, ox: 0, oy: 0 };
+  private crispTimer: number = -1;
   private lastClickAt: number = 0;
   private lastClickId: string = '';
   private localHoveredId: string = '';
   private tileMap: Map<string, TreemapTile> = new Map<string, TreemapTile>();
+  /**
+   * 原始瓦片数组（脱离 V2 响应式代理）。
+   * vm.tiles 是 @Trace 数组，每次下标访问都要过 Proxy；绘制 / 命中测试 / 穿层判定
+   * 每帧要扫几百上千次，必须走原始数组。只在 paintToken 变化时刷新一次。
+   */
+  private rawTiles: TreemapTile[] = [];
+  private topPaths: Set<string> = new Set<string>();
+  /** 单次滚动手势锁：一次连续滚动（含惯性）最多只穿层 1 次，停手 180ms 后自动解锁。 */
+  private gestureLocked: boolean = false;
+  private gestureReleaseTimer: number = -1;
 
   /** GPU 合成层相机变换：只改这 3 个值即可 120Hz 硬件缩放平移，底层 Canvas 零像素重绘。 */
   @Local camScale: number = 1;
@@ -82,6 +98,8 @@ export struct TreemapCanvas {
 
   aboutToDisappear(): void {
     this.stopFrames();
+    this.cancelCrispTimer();
+    this.cancelGestureTimer();
     if (this.vsync !== null) {
       try {
         this.vsync.off('frame');
@@ -106,9 +124,20 @@ export struct TreemapCanvas {
   }
 
   private rebuildTileMap(): void {
+    const raw: TreemapTile[] = UIUtils.getTarget(this.vm.tiles);
+    // 悬停/选中等只改重绘令牌的场景数组未换，直接复用，不重建几千项的索引。
+    if (raw === this.rawTiles) {
+      return;
+    }
+    this.rawTiles = raw;
     this.tileMap.clear();
-    for (const tile of this.vm.tiles) {
+    for (const tile of this.rawTiles) {
       this.tileMap.set(tile.id, tile);
+    }
+    this.topPaths.clear();
+    const tops = UIUtils.getTarget(this.vm.topChildren);
+    for (const item of tops) {
+      this.topPaths.add(item.path);
     }
   }
 
@@ -145,11 +174,63 @@ export struct TreemapCanvas {
     }
   }
 
+  private cancelGestureTimer(): void {
+    if (this.gestureReleaseTimer >= 0) {
+      clearTimeout(this.gestureReleaseTimer);
+      this.gestureReleaseTimer = -1;
+    }
+  }
+
+  /** 刷新手势结束检测：连续惯性滚动期间保持锁定，停手 180ms 后解锁，允许下一次操作进入下一层。 */
+  private touchGestureLock(): void {
+    this.cancelGestureTimer();
+    this.gestureReleaseTimer = setTimeout((): void => {
+      this.gestureReleaseTimer = -1;
+      this.gestureLocked = false;
+    }, 180) as number;
+  }
+
+  private cancelCrispTimer(): void {
+    if (this.crispTimer >= 0) {
+      clearTimeout(this.crispTimer);
+      this.crispTimer = -1;
+    }
+  }
+
+  /** 滚轮停手 220ms 后按当前缩放视口做 1 次矢量锐化重绘，连续滚轮期间绝不插队重画。 */
+  private scheduleCrispRedraw(): void {
+    this.cancelCrispTimer();
+    this.crispTimer = setTimeout((): void => {
+      this.crispTimer = -1;
+      if (this.animator.animating) {
+        return;
+      }
+      const cur: ViewTransform = this.animator.renderView(Date.now());
+      if (Math.abs(cur.scale - this.bakedView.scale) < 0.06
+        && Math.abs(cur.ox - this.bakedView.ox) < 1
+        && Math.abs(cur.oy - this.bakedView.oy) < 1) {
+        return;
+      }
+      this.bakedView = { scale: cur.scale, ox: cur.ox, oy: cur.oy };
+      this.lastStaticKey = '';
+      this.lastOverlayKey = '';
+      this.drawStaticLayer(true);
+      this.drawOverlayLayer();
+      this.syncGpuCamera(Date.now());
+    }, 220) as number;
+  }
+
+  private resetBakedView(): void {
+    this.cancelCrispTimer();
+    this.bakedView = { scale: 1, ox: 0, oy: 0 };
+  }
+
   private syncGpuCamera(now: number): void {
     const view: ViewTransform = this.animator.renderView(now);
-    this.camScale = view.scale;
-    this.camTx = -view.ox * view.scale;
-    this.camTy = -view.oy * view.scale;
+    const bs: number = this.bakedView.scale;
+    this.camScale = view.scale / bs;
+    this.camTx = (this.bakedView.ox - view.ox) * view.scale;
+    this.camTy = (this.bakedView.oy - view.oy) * view.scale;
   }
 
   private onFrame(): void {
@@ -173,7 +254,6 @@ export struct TreemapCanvas {
     if (!this.animator.animating) {
       this.vm.onZoomChanged(this.animator.view.scale);
     }
-    // 仅在悬停光强未收敛时更新极轻的交互覆盖层（只画 1~2 个框）。
     this.drawOverlayLayer();
 
     if (!busy) {
@@ -191,21 +271,28 @@ export struct TreemapCanvas {
       this.localHoveredId = this.vm.hoveredId;
       this.animator.targetGlow = this.localHoveredId.length > 0 ? 1 : 0;
     }
+    // 如果本轮同步伴随了 animationToken 递增（穿层/切换指标），把静态绘制交给 onAnimationChanged
+    // 在 resetBakedView() 之后只画 1 次，彻底消灭每次穿层白画 2 遍的 90ms 卡顿！
+    if (this.vm.animationToken !== this.lastAnimToken) {
+      return;
+    }
     this.drawStaticLayer(false);
     this.drawOverlayLayer();
   }
 
   @Monitor('animationToken')
   onAnimationChanged(_monitor: IMonitor): void {
+    this.lastAnimToken = this.animationToken;
     const kind: number = this.animationKind;
     if (kind === TREEMAP_ANIM_NONE) {
       return;
     }
     this.cachedDark = this.readDarkMode();
     this.rebuildTileMap();
+    this.resetBakedView();
     if (kind === TREEMAP_ANIM_ZOOM_IN || kind === TREEMAP_ANIM_ZOOM_OUT) {
       this.tipVisible = false;
-      this.drawStaticLayer(true);
+      this.drawStaticLayer(false);
       this.animator.beginZoom(kind, this.drillSourceRect,
         this.vm.viewportWidth, this.vm.viewportHeight);
       this.vm.onZoomChanged(1);
@@ -214,14 +301,19 @@ export struct TreemapCanvas {
     }
     this.animator.commitRects(this.asAnimTiles());
     this.syncGpuCamera(Date.now());
+    this.lastOverlayKey = '';
     this.drawOverlayLayer();
     this.ensureFrames();
   }
 
   @Monitor('zoomResetToken')
   onZoomReset(_monitor: IMonitor): void {
+    this.resetBakedView();
     this.animator.resetCamera();
     this.vm.onZoomChanged(1);
+    this.lastStaticKey = '';
+    this.lastOverlayKey = '';
+    this.drawStaticLayer(true);
     this.syncGpuCamera(Date.now());
     this.drawOverlayLayer();
   }
@@ -251,9 +343,9 @@ export struct TreemapCanvas {
   }
 
   private computeStaticKey(width: number, height: number, dark: boolean): string {
-    const count: number = this.vm.tiles.length;
-    const firstId: string = count > 0 ? this.vm.tiles[0].id : '';
-    const lastId: string = count > 0 ? this.vm.tiles[count - 1].id : '';
+    const count: number = this.rawTiles.length;
+    const firstId: string = count > 0 ? this.rawTiles[0].id : '';
+    const lastId: string = count > 0 ? this.rawTiles[count - 1].id : '';
     return `${width.toFixed(0)}x${height.toFixed(0)}|${dark ? 1 : 0}|${this.vm.currentRootPath}|${this.vm.metric}|${this.vm.maxDepth}|${this.vm.queryLower}|${this.vm.categoryMask}|${count}|${firstId}|${lastId}`;
   }
 
@@ -270,10 +362,53 @@ export struct TreemapCanvas {
       return;
     }
     this.lastStaticKey = key;
+    const t0: number = Date.now();
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.clearRect(0, 0, width, height);
-    for (const tile of this.vm.tiles) {
-      this.drawStaticTile(ctx, tile, { x: tile.x, y: tile.y, w: tile.w, h: tile.h }, dark);
+    ctx.save();
+    const s: number = this.bakedView.scale;
+    const zoomed: boolean = s > 1.001;
+    const vx0: number = this.bakedView.ox;
+    const vy0: number = this.bakedView.oy;
+    const vx1: number = vx0 + width / s;
+    const vy1: number = vy0 + height / s;
+    if (zoomed) {
+      ctx.scale(s, s);
+      ctx.translate(-vx0, -vy0);
+    }
+    const hasFilter: boolean = this.vm.queryLower.length > 0 || this.vm.categoryMask !== KIND_ALL;
+    let curAlpha: number = 1;
+    ctx.globalAlpha = 1;
+    this.lastFont = '';
+    for (const tile of this.rawTiles) {
+      if (zoomed) {
+        if (tile.x > vx1 || tile.y > vy1 || tile.x + tile.w < vx0 || tile.y + tile.h < vy0) {
+          continue;
+        }
+        if (tile.w * s < 3 || tile.h * s < 3) {
+          continue;
+        }
+      }
+      if (tile.w < 3 || tile.h < 3) {
+        continue;
+      }
+      const nextAlpha: number = (!hasFilter || this.matchesFilter(tile)) ? 1 : 0.24;
+      if (nextAlpha !== curAlpha) {
+        curAlpha = nextAlpha;
+        ctx.globalAlpha = curAlpha;
+      }
+      if (tile.subdivided) {
+        this.drawGroup(ctx, tile, { x: tile.x, y: tile.y, w: tile.w, h: tile.h }, dark);
+      } else {
+        this.drawLeaf(ctx, tile, { x: tile.x, y: tile.y, w: tile.w, h: tile.h }, dark);
+      }
+    }
+    ctx.globalAlpha = 1;
+    ctx.restore();
+    const cost: number = Date.now() - t0;
+    if (cost >= 12) {
+      hilog.info(LOG_DOMAIN, LOG_TAG,
+        `treemap slow static draw: ${cost}ms tiles=${this.rawTiles.length} scale=${s.toFixed(2)}`);
     }
   }
 
@@ -287,7 +422,7 @@ export struct TreemapCanvas {
     const dark: boolean = this.cachedDark;
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.clearRect(0, 0, width, height);
-    for (const tile of this.vm.tiles) {
+    for (const tile of this.rawTiles) {
       const override: TileRect | null = this.animator.rectFor(tile.id, now);
       const rect: TileRect = override === null
         ? { x: tile.x, y: tile.y, w: tile.w, h: tile.h }
@@ -309,7 +444,7 @@ export struct TreemapCanvas {
     const hoveredId: string = this.localHoveredId;
     const selectedId: string = this.vm.selectedTile !== null ? this.vm.selectedTile.id : '';
     const glow: number = this.animator.hoverGlow;
-    const key: string = `${width.toFixed(0)}x${height.toFixed(0)}|${dark ? 1 : 0}|${hoveredId}|${selectedId}|${glow.toFixed(2)}`;
+    const key: string = `${width.toFixed(0)}x${height.toFixed(0)}|${dark ? 1 : 0}|${this.bakedView.scale.toFixed(2)}|${hoveredId}|${selectedId}|${glow.toFixed(2)}`;
     if (key === this.lastOverlayKey) {
       return;
     }
@@ -317,6 +452,11 @@ export struct TreemapCanvas {
 
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.clearRect(0, 0, width, height);
+    ctx.save();
+    if (this.bakedView.scale > 1.001) {
+      ctx.scale(this.bakedView.scale, this.bakedView.scale);
+      ctx.translate(-this.bakedView.ox, -this.bakedView.oy);
+    }
 
     if (hoveredId.length > 0 && glow > 0.02) {
       const hov: TreemapTile | undefined = this.tileMap.get(hoveredId);
@@ -333,7 +473,7 @@ export struct TreemapCanvas {
           ctx.strokeStyle = dark
             ? `rgba(255, 255, 255, ${(0.58 * glow).toFixed(3)})`
             : TreemapPalette.rgba(TreemapPalette.base(hov.kind), 0.78 * glow);
-          ctx.lineWidth = 1.5;
+          ctx.lineWidth = 1.5 / this.bakedView.scale;
           ctx.stroke();
         }
       }
@@ -344,10 +484,11 @@ export struct TreemapCanvas {
       if (sel !== undefined) {
         this.roundRectPath(ctx, sel.x, sel.y, sel.w, sel.h, this.tileRadius(sel));
         ctx.strokeStyle = TreemapPalette.accent;
-        ctx.lineWidth = 2;
+        ctx.lineWidth = 2.2 / this.bakedView.scale;
         ctx.stroke();
       }
     }
+    ctx.restore();
   }
 
   /* ---------------- 统一圆角与 6 层景深绘制原语 ---------------- */
@@ -379,10 +520,18 @@ export struct TreemapCanvas {
 
   private asAnimTiles(): AnimTile[] {
     const out: AnimTile[] = [];
-    for (const tile of this.vm.tiles) {
+    for (const tile of this.rawTiles) {
       out.push({ id: tile.id, x: tile.x, y: tile.y, w: tile.w, h: tile.h });
     }
     return out;
+  }
+
+  /** 仅在字体变化时写入 ctx.font，避免数百次重复触发 Skia CSS font 解析。 */
+  private setFont(ctx: CanvasRenderingContext2D, font: string): void {
+    if (this.lastFont !== font) {
+      this.lastFont = font;
+      ctx.font = font;
+    }
   }
 
   private drawStaticTile(
@@ -392,14 +541,13 @@ export struct TreemapCanvas {
       return;
     }
     const matched: boolean = this.matchesFilter(tile);
-    ctx.save();
     ctx.globalAlpha = matched ? 1 : 0.24;
     if (tile.subdivided) {
       this.drawGroup(ctx, tile, rect, dark);
     } else {
       this.drawLeaf(ctx, tile, rect, dark);
     }
-    ctx.restore();
+    ctx.globalAlpha = 1;
   }
 
   /** 6 层阶梯景深父目录卡片 + 标题带左名称右体积。 */
@@ -433,27 +581,31 @@ export struct TreemapCanvas {
     ctx.arc(tile.hx + 8, dotY, tile.depth === 0 ? 3.2 : 2.6, 0, Math.PI * 2);
     ctx.fill();
 
-    const fontSize: number = tile.depth === 0 ? AppText.caption : AppText.micro;
+    const fontSize: number = tile.depth === 0 ? 13 : 12;
     ctx.textBaseline = 'middle';
 
-    // 标题带右侧体积（宽敞时显示，类似 disktree，信息密度与高级感显著提升）。
-    const metricText: string = this.vm.metric === 0
-      ? formatSize(tile.bytes)
-      : `${tile.files} 项`;
-    ctx.font = `${AppText.micro}px sans-serif`;
-    const metricWidth: number = ctx.measureText(metricText).width;
-    const showMetric: boolean = tile.hw >= metricWidth + 68;
-    if (showMetric) {
-      ctx.fillStyle = dark ? 'rgba(148, 163, 184, 0.85)' : 'rgba(71, 85, 105, 0.72)';
-      ctx.fillText(metricText, tile.hx + tile.hw - metricWidth - 7, dotY);
+    // 标题带右侧体积：用 O(1) 估算宽度替代跨 Skia measureText，零同步测字开销。
+    let showMetric: boolean = false;
+    let metricWidth: number = 0;
+    if (tile.hw >= 110) {
+      const metricText: string = this.vm.metric === 0
+        ? formatSize(tile.bytes)
+        : `${tile.files} 项`;
+      metricWidth = this.estimateTextWidth(metricText, 11.5);
+      showMetric = tile.hw >= metricWidth + 70;
+      if (showMetric) {
+        this.setFont(ctx, '11.5px sans-serif');
+        ctx.fillStyle = dark ? 'rgba(148, 163, 184, 0.88)' : 'rgba(71, 85, 105, 0.78)';
+        ctx.fillText(metricText, tile.hx + tile.hw - metricWidth - 7, dotY);
+      }
     }
 
     const nameMaxW: number = showMetric
       ? Math.max(12, tile.hw - metricWidth - 30)
       : Math.max(12, tile.hw - 22);
-    ctx.font = `${fontSize}px sans-serif`;
+    this.setFont(ctx, `${tile.depth === 0 ? '500 ' : ''}${fontSize}px sans-serif`);
     ctx.fillStyle = dark ? TreemapPalette.textOnTileDark : TreemapPalette.textOnTileLight;
-    ctx.fillText(this.fitText(ctx, tile.name, nameMaxW), tile.hx + 16, dotY);
+    ctx.fillText(this.fitTextFast(tile.name, nameMaxW, fontSize), tile.hx + 16, dotY);
   }
 
   /** 所有叶子块 100% 统一圆角（小方块按 w/2, h/2 自适应圆角，无直角割裂感）。 */
@@ -465,7 +617,8 @@ export struct TreemapCanvas {
 
     if (tile.isOthers) {
       ctx.fillStyle = dark ? 'rgba(148, 163, 184, 0.20)' : 'rgba(148, 163, 184, 0.24)';
-    } else if (rect.w < 16 || rect.h < 16) {
+    } else if (rect.w < 56 || rect.h < 32) {
+      // 中小方块保持 100% 统一圆角，但直填中段语义色，砍掉约 80% 渐变对象分配与跨桥开销。
       ctx.fillStyle = steps[1];
     } else {
       const gradient = ctx.createLinearGradient(
@@ -482,31 +635,65 @@ export struct TreemapCanvas {
     ctx.lineWidth = 0.8;
     ctx.stroke();
 
-    const inset: number = Math.min(LEAF_RADIUS, Math.max(0, rect.w / 2 - 1),
-      Math.max(0, rect.h / 2 - 1));
-    if (inset >= 1.5 && rect.w > inset * 2 + 4 && rect.h >= 16) {
-      ctx.beginPath();
-      ctx.moveTo(rect.x + inset, rect.y + 0.5);
-      ctx.lineTo(rect.x + rect.w - inset, rect.y + 0.5);
-      ctx.strokeStyle = dark ? 'rgba(255, 255, 255, 0.14)' : 'rgba(255, 255, 255, 0.78)';
-      ctx.lineWidth = 1;
-      ctx.stroke();
+    if (rect.w >= 56 && rect.h >= 32) {
+      const inset: number = Math.min(LEAF_RADIUS, Math.max(0, rect.w / 2 - 1),
+        Math.max(0, rect.h / 2 - 1));
+      if (inset >= 1.5 && rect.w > inset * 2 + 4) {
+        ctx.beginPath();
+        ctx.moveTo(rect.x + inset, rect.y + 0.5);
+        ctx.lineTo(rect.x + rect.w - inset, rect.y + 0.5);
+        ctx.strokeStyle = dark ? 'rgba(255, 255, 255, 0.14)' : 'rgba(255, 255, 255, 0.78)';
+        ctx.lineWidth = 1;
+        ctx.stroke();
+      }
     }
 
-    if (rect.w >= 58 && rect.h >= 28) {
+    // 按方块面积 5 档自适应字号阶梯：小块也能尽量显示名称，深层大块醒目大方。
+    if (rect.w >= 38 && rect.h >= 20) {
+      let titleSize: number = 11;
+      let titleWeight: string = '';
+      let subSize: number = 10.5;
+      let pad: number = 5;
+      if (rect.w >= 360 && rect.h >= 180) {
+        titleSize = 19;
+        titleWeight = '600 ';
+        subSize = 14;
+        pad = 14;
+      } else if (rect.w >= 220 && rect.h >= 110) {
+        titleSize = 16;
+        titleWeight = '500 ';
+        subSize = 13;
+        pad = 11;
+      } else if (rect.w >= 110 && rect.h >= 56) {
+        titleSize = 14;
+        titleWeight = '500 ';
+        subSize = 12;
+        pad = 9;
+      } else if (rect.w >= 56 && rect.h >= 28) {
+        titleSize = 12.5;
+        subSize = 11;
+        pad = 7;
+      }
       const textColor: string = dark ? TreemapPalette.textOnTileDark : TreemapPalette.textOnTileLight;
       ctx.fillStyle = textColor;
       ctx.textBaseline = 'top';
-      ctx.font = `${AppText.caption}px sans-serif`;
-      ctx.fillText(this.fitText(ctx, tile.name, rect.w - 14), rect.x + 7, rect.y + 7);
-      if (rect.h >= 48) {
-        ctx.font = `${AppText.micro}px sans-serif`;
-        ctx.fillStyle = dark ? 'rgba(226, 232, 240, 0.70)' : 'rgba(51, 65, 85, 0.75)';
-        const detail: string = this.vm.metric === 0
+      this.setFont(ctx, `${titleWeight}${titleSize}px sans-serif`);
+      ctx.fillText(this.fitTextFast(tile.name, rect.w - pad * 2, titleSize), rect.x + pad, rect.y + pad);
+      if (rect.h >= pad * 2 + titleSize + subSize + 4) {
+        this.setFont(ctx, `${subSize}px sans-serif`);
+        ctx.fillStyle = dark ? 'rgba(226, 232, 240, 0.74)' : 'rgba(51, 65, 85, 0.78)';
+        let detail: string = this.vm.metric === 0
           ? formatSize(tile.bytes)
           : `${tile.files} 项`;
-        ctx.fillText(this.fitText(ctx, detail, rect.w - 14), rect.x + 7,
-          rect.y + 7 + AppText.caption + 4);
+        if (rect.w >= 200 && this.vm.metric === 0) {
+          const totalBytes: number = Number(this.vm.totalBytes);
+          const curBytes: number = Number(tile.bytes);
+          if (Number.isFinite(totalBytes) && totalBytes > 0 && Number.isFinite(curBytes)) {
+            detail = `${detail} · ${((curBytes / totalBytes) * 100).toFixed(1)}%`;
+          }
+        }
+        ctx.fillText(this.fitTextFast(detail, rect.w - pad * 2, subSize), rect.x + pad,
+          rect.y + pad + titleSize + 5);
       }
     }
   }
@@ -528,30 +715,51 @@ export struct TreemapCanvas {
     ctx.closePath();
   }
 
-  private fitText(ctx: CanvasRenderingContext2D, text: string, maxWidth: number): string {
+  /** 纯 JS 字符宽度估算（ASCII 0.58em / CJK 1.0em），彻底消灭每帧上千次跨 Skia measureText 调用。 */
+  private charWidth(code: number, fontSize: number): number {
+    if (code <= 0x7F) {
+      if (code === 32 || code === 46 || code === 105 || code === 108 || code === 73) {
+        return fontSize * 0.34;
+      }
+      if (code >= 65 && code <= 90) {
+        return fontSize * 0.68;
+      }
+      return fontSize * 0.56;
+    }
+    return fontSize * 1.02;
+  }
+
+  private estimateTextWidth(text: string, fontSize: number): number {
+    let w: number = 0;
+    for (let i: number = 0; i < text.length; i++) {
+      w += this.charWidth(text.charCodeAt(i), fontSize);
+    }
+    return w;
+  }
+
+  private fitTextFast(text: string, maxWidth: number, fontSize: number): string {
     if (maxWidth <= 0 || text.length === 0) {
       return '';
     }
-    if (ctx.measureText(text).width <= maxWidth) {
-      return text;
-    }
-    let lo: number = 1;
-    let hi: number = text.length;
-    while (lo < hi) {
-      const mid: number = (lo + hi + 1) >> 1;
-      if (ctx.measureText(text.substring(0, mid) + '…').width <= maxWidth) {
-        lo = mid;
-      } else {
-        hi = mid - 1;
+    let acc: number = 0;
+    const limit: number = maxWidth - fontSize * 0.85;
+    let cutAt: number = 0;
+    for (let i: number = 0; i < text.length; i++) {
+      acc += this.charWidth(text.charCodeAt(i), fontSize);
+      if (acc <= limit) {
+        cutAt = i + 1;
+      }
+      if (acc > maxWidth) {
+        return cutAt > 0 ? text.substring(0, cutAt) + '…' : text.charAt(0) + '…';
       }
     }
-    return text.substring(0, lo) + '…';
+    return text;
   }
 
   /* ---------------- 零拷贝命中测试与悬浮提示卡 ---------------- */
 
   private hitTileDirect(bx: number, by: number): TreemapTile | null {
-    const tiles: TreemapTile[] = this.vm.tiles;
+    const tiles: TreemapTile[] = this.rawTiles;
     for (let i: number = tiles.length - 1; i >= 0; i--) {
       const tile: TreemapTile = tiles[i];
       if (tile.subdivided && tile.hasHeader) {
@@ -567,11 +775,12 @@ export struct TreemapCanvas {
     return null;
   }
 
-  private findDeepestDirDirect(bx: number, by: number): TreemapTile | null {
-    const tiles: TreemapTile[] = this.vm.tiles;
+  /** 滚轮穿层只进当前目录的直接子目录（depth === 0），保证一次手势严格只进 1 层。 */
+  private findDirectChildDir(bx: number, by: number): TreemapTile | null {
+    const tiles: TreemapTile[] = this.rawTiles;
     for (let i: number = tiles.length - 1; i >= 0; i--) {
       const tile: TreemapTile = tiles[i];
-      if (!tile.isDir || tile.isOthers) {
+      if (!tile.isDir || tile.isOthers || tile.depth !== 0) {
         continue;
       }
       if (bx >= tile.x && bx < tile.x + tile.w && by >= tile.y && by < tile.y + tile.h) {
@@ -587,12 +796,7 @@ export struct TreemapCanvas {
   }
 
   private isInTopChildren(id: string): boolean {
-    for (const item of this.vm.topChildren) {
-      if (item.path === id) {
-        return true;
-      }
-    }
-    return false;
+    return this.topPaths.has(id);
   }
 
   private updateTooltip(tile: TreemapTile | null, sx: number, sy: number): void {
@@ -639,33 +843,57 @@ export struct TreemapCanvas {
   }
 
   private handleAxis(event: AxisEvent): void {
-    if (event.action === AxisAction.NONE || event.action === AxisAction.END || this.animator.animating) {
+    if (event.action === AxisAction.NONE) {
+      return;
+    }
+    if (event.action === AxisAction.END) {
+      this.cancelGestureTimer();
+      this.gestureLocked = false;
+      return;
+    }
+    // 只要同一次甩动/惯性还在持续，就延后解锁；锁定期间忽略剩余惯性，确保一次手势最多跨 1 层。
+    if (this.gestureLocked) {
+      this.touchGestureLock();
+      return;
+    }
+    if (this.animator.animating) {
       return;
     }
     const steps: number = normalizeWheelSteps(event.getVerticalAxisValue(), event.scrollStep ?? 0);
     if (steps === 0) {
       return;
     }
+    this.applyWheelInput(event.x, event.y, steps);
+  }
+
+  private applyWheelInput(x: number, y: number, steps: number): void {
     this.tipVisible = false;
     const width: number = this.vm.viewportWidth;
     const height: number = this.vm.viewportHeight;
-    const target: ViewTransform = this.animator.applyWheel(event.x, event.y, steps, width, height);
+    const target: ViewTransform = this.animator.applyWheel(x, y, steps, width, height);
     this.ensureFrames();
+    this.scheduleCrispRedraw();
 
-    const base: ViewPoint = screenToBase(target, event.x, event.y);
-    const dir: TreemapTile | null = this.findDeepestDirDirect(base.x, base.y);
+    const base: ViewPoint = screenToBase(target, x, y);
+    const hoveredTile: TreemapTile | null = this.hitTileDirect(base.x, base.y);
+    const dir: TreemapTile | null = this.findDirectChildDir(base.x, base.y);
     const canDrill: boolean = dir !== null
       && dir.path.length > 0
       && dir.path !== this.vm.currentRootPath;
     const now: number = Date.now();
     const cooling: boolean = now - this.animator.lastDrillAt < TREEMAP_DRILL_COOLDOWN_MS;
 
-    if (steps < 0 && shouldDrillThrough(target.scale, canDrill, cooling)) {
+    if (steps < 0 && canDrill && dir !== null
+      && shouldDrillByCoverage(target.scale, dir.w, dir.h, width, height, cooling)) {
       this.animator.lastDrillAt = now;
-      if (dir !== null) {
-        this.vm.onSelect(dir);
-        this.vm.setRootPath(dir.path, TREEMAP_ANIM_ZOOM_IN);
-      }
+      this.gestureLocked = true;
+      this.touchGestureLock();
+      const focusId: string = (hoveredTile !== null && !hoveredTile.isOthers && hoveredTile.id !== dir.id)
+        ? hoveredTile.id
+        : '';
+      const originRect: TileRect = { x: dir.x, y: dir.y, w: dir.w, h: dir.h };
+      this.vm.onSelect(dir);
+      this.vm.setRootPath(dir.path, TREEMAP_ANIM_ZOOM_IN, focusId, originRect);
       return;
     }
     if (steps > 0) {
@@ -674,6 +902,8 @@ export struct TreemapCanvas {
         const parent: string = parentPathOf(this.vm.currentRootPath, this.indexedRoots);
         this.animator.lastDrillAt = now;
         this.animator.downSteps = 0;
+        this.gestureLocked = true;
+        this.touchGestureLock();
         this.vm.setRootPath(parent, TREEMAP_ANIM_ZOOM_OUT);
       }
     } else if (steps < 0) {

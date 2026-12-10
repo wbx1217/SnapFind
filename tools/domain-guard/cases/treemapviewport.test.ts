@@ -1,7 +1,7 @@
 import {
   buildBreadcrumbs, clampView, easeInOutCubic, easeOutCubic, findDeepestDirTile, hitTestTile,
-  lerpRect, lerpView, normalizeWheelSteps, parentPathOf, screenToBase, shouldDrillThrough,
-  shouldStepBack, tileMatchesQuery, viewFromRect, zoomAt
+  lerpRect, lerpView, normalizeWheelSteps, parentPathOf, screenToBase, shouldDrillByCoverage,
+  shouldDrillThrough, shouldStepBack, tileMatchesQuery, viewFromRect, zoomAt
 } from '../.build/domain/TreemapViewport.ts';
 import type { TreemapTileView, ViewTransform } from '../.build/domain/TreemapViewport.ts';
 import { describe, it, expect } from '../harness.ts';
@@ -201,6 +201,14 @@ describe('TreemapViewport / M4 动效与滚轮', () => {
     expect(shouldDrillThrough(1.74, true, false)).assertFalse();
     expect(shouldDrillThrough(1.85, false, false)).assertFalse();
     expect(shouldDrillThrough(1.85, true, true)).assertFalse();
+  });
+
+  it('几何占比穿层：大目录需至少放大到 1.45×，小目录需放大到铺满占比或保底倍率', () => {
+    expect(shouldDrillByCoverage(1.25, 700, 400, 1000, 600, false)).assertFalse();
+    expect(shouldDrillByCoverage(1.5, 700, 400, 1000, 600, false)).assertTrue();
+    expect(shouldDrillByCoverage(1.8, 150, 100, 1000, 600, false)).assertFalse();
+    expect(shouldDrillByCoverage(3.2, 150, 100, 1000, 600, false)).assertTrue();
+    expect(shouldDrillByCoverage(2.0, 700, 400, 1000, 600, true)).assertFalse();
   });
 
   it('回退阈值要求归位后继续下滚累计两格', () => {
