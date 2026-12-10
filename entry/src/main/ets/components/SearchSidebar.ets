@@ -131,9 +131,10 @@ export struct SearchSidebar {
           this.keyRow('Backspace', '返回上一层')
         }
         .width('100%')
-        .padding(AppSpace.sm)
+        .padding({ left: 10, right: 10, top: 8, bottom: 8 })
         .borderRadius(AppRadius.card)
-        .backgroundColor(AppColor.fill)
+        .backgroundColor(AppColor.subtleSurface)
+        .border({ width: 0.6, color: AppColor.cardBorder })
       }
     }
     .width(this.sidebarWidth)
@@ -149,9 +150,13 @@ export struct SearchSidebar {
   private keyRow(key: string, action: string) {
     Row() {
       Text(key)
-        .fontSize(AppText.micro)
+        .fontSize(10.5)
         .fontColor(AppColor.textSecondary)
         .maxLines(1)
+        .padding({ left: 5, right: 5, top: 1, bottom: 1 })
+        .borderRadius(4)
+        .backgroundColor(AppColor.surface)
+        .border({ width: 0.5, color: AppColor.cardBorder })
       Text(action)
         .fontSize(AppText.micro)
         .fontColor(AppColor.textTertiary)
@@ -160,7 +165,8 @@ export struct SearchSidebar {
         .textAlign(TextAlign.End)
     }
     .width('100%')
-    .height(20)
+    .height(22)
+    .alignItems(VerticalAlign.Center)
   }
 
   private isCategoryActive(mask: number): boolean {

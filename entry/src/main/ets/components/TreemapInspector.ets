@@ -134,7 +134,8 @@ export struct TreemapInspector {
     .borderRadius(5)
     .clip(true)
     .constraintSize({ maxWidth: '100%' })
-    .backgroundColor(AppColor.fillStrong)
+    .backgroundColor(AppColor.subtleSurface)
+    .border({ width: 0.5, color: AppColor.cardBorder })
   }
 
   @Builder
@@ -201,7 +202,8 @@ export struct TreemapInspector {
     .layoutWeight(1)
     .height(34)
     .borderRadius(AppRadius.pill)
-    .backgroundColor(brand ? AppColor.brand : AppColor.fill)
+    .backgroundColor(brand ? AppColor.brand : AppColor.subtleSurface)
+    .border({ width: brand ? 0 : 0.6, color: AppColor.cardBorder })
     .justifyContent(FlexAlign.Center)
     .onClick(() => {
       this.onInteract();
@@ -267,7 +269,8 @@ export struct TreemapInspector {
     .width('100%')
     .padding(AppSpace.sm)
     .borderRadius(AppRadius.card)
-    .backgroundColor(AppColor.fill)
+    .backgroundColor(AppColor.subtleSurface)
+    .border({ width: 0.6, color: AppColor.cardBorder })
 
     if (!tile.isOthers) {
       Row({ space: AppSpace.sm }) {
@@ -324,7 +327,8 @@ export struct TreemapInspector {
         .width('100%')
         .padding(AppSpace.sm)
         .borderRadius(AppRadius.field)
-        .backgroundColor(AppColor.fill)
+        .backgroundColor(AppColor.subtleSurface)
+        .border({ width: 0.6, color: AppColor.cardBorder })
         .alignItems(HorizontalAlign.Start)
       }
 
@@ -343,7 +347,8 @@ export struct TreemapInspector {
         .width('100%')
         .padding(AppSpace.md)
         .borderRadius(AppRadius.card)
-        .backgroundColor(AppColor.fill)
+        .backgroundColor(AppColor.subtleSurface)
+        .border({ width: 0.6, color: AppColor.cardBorder })
         .alignItems(HorizontalAlign.Start)
       }
 
@@ -362,8 +367,8 @@ export struct TreemapInspector {
     }
     .width(PANEL_WIDTH)
     .height('100%')
-    .padding({ top: AppSpace.md, bottom: AppSpace.md, left: AppSpace.sm, right: AppSpace.md })
-    .backgroundColor(AppColor.pageAlt)
+    .padding({ top: AppSpace.md, bottom: AppSpace.md, left: AppSpace.md, right: AppSpace.md })
+    .backgroundColor(AppColor.surface)
     .border({ width: { left: 0.5 }, color: { left: AppColor.cardBorder } })
     .onHover((isHover: boolean) => {
       if (isHover) {

@@ -696,9 +696,13 @@ struct Index {
                   .borderRadius(AppRadius.pill)
                   .backgroundColor(
                     crumb.path === this.treemapVm.currentRootPath
-                      ? AppColor.fill
+                      ? AppColor.rowSelected
                       : Color.Transparent
                   )
+                  .border({
+                    width: crumb.path === this.treemapVm.currentRootPath ? 0.5 : 0,
+                    color: AppColor.glassBorder,
+                  })
                   .onClick(() => {
                     this.treemapRootChanged(crumb.path);
                   })
