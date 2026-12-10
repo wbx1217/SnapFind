@@ -150,7 +150,7 @@ export function getStatus(): EngineStatus;
 export function listSubdirs(path: string, limit: number, excludeNames: string[]): DirNode[];
 /**
  * 空间分布布局。rootPath 传空串表示「全部目录」虚拟根。
- * @param maxDepth 1..4（边界内自动 clamp）
+ * @param maxDepth 1..6（边界内自动 clamp）
  * @param metric 0=体积 / 1=文件数
  */
 export function computeTreemap(

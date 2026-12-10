@@ -633,7 +633,7 @@ impl TreemapCache {
 
         let opts = LayoutOptions::default();
         let area = Rect::new(0.0, 0.0, width, height);
-        let max_depth = max_depth.clamp(1, 4);
+        let max_depth = max_depth.clamp(1, 6);
         layout_children(&self.tree, root_idx, area, 0, max_depth, metric, &opts, &mut result.tiles);
         result
     }

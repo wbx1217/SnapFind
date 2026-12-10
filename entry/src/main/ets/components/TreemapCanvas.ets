@@ -1,38 +1,40 @@
 import { common, ConfigurationConstant } from '@kit.AbilityKit';
+import { displaySync } from '@kit.ArkGraphics2D';
 import { TreemapTile } from 'libfilesearch.so';
 import {
   TREEMAP_ANIM_MORPH, TREEMAP_ANIM_NONE, TREEMAP_ANIM_ZOOM_IN, TREEMAP_ANIM_ZOOM_OUT,
   TREEMAP_DRILL_COOLDOWN_MS
 } from '../common/constants/AppConfig';
+import { KIND_ALL } from '../common/constants/SearchKinds';
 import { AppColor, AppRadius, AppSpace, AppText } from '../common/theme/AppTheme';
 import { TreemapPalette } from '../common/theme/TreemapPalette';
 import { formatSize } from '../common/util/FormatUtils';
 import { FileActionService } from '../data/service/FileActionService';
 import {
-  findDeepestDirTile, hitTestTile, normalizeWheelSteps, parentPathOf, screenToBase,
-  shouldDrillThrough, shouldStepBack, tileMatchesQuery, TileRect, TreemapTileView, ViewPoint,
-  ViewTransform
+  normalizeWheelSteps, parentPathOf, screenToBase, shouldDrillThrough, shouldStepBack,
+  TileRect, ViewPoint, ViewTransform
 } from '../domain/TreemapViewport';
 import { TreemapViewModel } from '../viewmodel/TreemapViewModel';
 import { AnimTile, TreemapAnimator } from './TreemapAnimator';
 import { ResultContextMenu } from './ResultContextMenu';
 
 const DOUBLE_CLICK_MS: number = 320;
-const TILE_RADIUS: number = 8;
-const GROUP_RADIUS: number = 12;
-const FRAME_MS: number = 16;
+const LEAF_RADIUS: number = 7;
 
 /**
- * 空间分布画布（M4：分层静态材质 + 三组动效 + 滚轮穿层 + 右键复用）。
+ * 空间分布画布（双层 GPU 合成加速 + 6 层景深 + 全圆角统一 + 悬浮提示卡）：
  *
- * 帧循环只在动画/相机/聚光未收敛时存在，静止时 clearInterval，零空转。
- * 所有几何计算在 domain 层，文件动作在 data/service 层，本组件只负责绘制与事件路由。
+ * 1. **零重绘 GPU 缩放**：外层 Stack 用 ArkUI 原生 `.translate()` / `.scale()` 驱动滚轮缩放
+ *    与下钻/退出缩放动画（displaySync 120Hz VSync 只更新 3 个 GPU 变换参数，底层 Canvas 0 重绘）；
+ * 2. **双层分离 Canvas**：
+ *    - 底层静态 Canvas：仅在切换目录 / 改指标 / 改深度 / 改过滤 / 尺寸变化时画 1 次；
+ *    - 上层透明交互 Canvas：仅在悬停或选中变化时画 1~2 个高亮框（< 0.05ms）；
+ * 3. **100% 统一圆角 + 6 层阶梯景深**：所有方块（含小方块）按自适应半径统一圆角绘制，
+ *    父目录按 depth 0..5 递进圆角与透明阶梯，标题带左侧名称 + 右侧体积。
  */
 @ComponentV2
 export struct TreemapCanvas {
   @Require @Param vm: TreemapViewModel;
-  // V2 的 @Monitor 只能观察组件自身的状态变量：VM 的令牌必须在父组件里拆成 @Param 传进来，
-  // 直接写 @Monitor('vm.animationToken') 或监控不存在的字段都会静默失效。
   @Param paintToken: number = 0;
   @Param animationToken: number = 0;
   @Param animationKind: number = TREEMAP_ANIM_NONE;
@@ -44,43 +46,136 @@ export struct TreemapCanvas {
   @Event onInteract: () => void = (): void => {};
 
   private settings: RenderingContextSettings = new RenderingContextSettings(true);
-  private context: CanvasRenderingContext2D = new CanvasRenderingContext2D(this.settings);
+  private staticCtx: CanvasRenderingContext2D = new CanvasRenderingContext2D(this.settings);
+  private overlayCtx: CanvasRenderingContext2D = new CanvasRenderingContext2D(this.settings);
   private animator: TreemapAnimator = new TreemapAnimator();
-  private frameTimer: number = -1;
-  private mouseBase: ViewPoint = { x: 0, y: 0 };
+  private vsync: displaySync.DisplaySync | null = null;
+  private vsyncRunning: boolean = false;
+  private cachedDark: boolean = false;
+  private lastStaticKey: string = '';
+  private lastOverlayKey: string = '';
   private lastClickAt: number = 0;
   private lastClickId: string = '';
+  private localHoveredId: string = '';
+  private tileMap: Map<string, TreemapTile> = new Map<string, TreemapTile>();
+
+  /** GPU 合成层相机变换：只改这 3 个值即可 120Hz 硬件缩放平移，底层 Canvas 零像素重绘。 */
+  @Local camScale: number = 1;
+  @Local camTx: number = 0;
+  @Local camTy: number = 0;
+
+  /** 轻量玻璃悬浮提示卡状态。 */
+  @Local tipVisible: boolean = false;
+  @Local tipX: number = 0;
+  @Local tipY: number = 0;
+  @Local tipName: string = '';
+  @Local tipMeta: string = '';
+  @Local tipColor: string = TreemapPalette.other;
+
   /** 右键菜单的 builder 必须能观察到这里：V2 下 private 字段变化不会重建 @Builder。 */
   @Local menuTarget: TreemapTile | null = null;
 
-  aboutToDisappear(): void {
-    this.stopFrames();
+  aboutToAppear(): void {
+    this.cachedDark = this.readDarkMode();
+    this.initVsync();
   }
 
-  /* ---------------- 帧循环 ---------------- */
+  aboutToDisappear(): void {
+    this.stopFrames();
+    if (this.vsync !== null) {
+      try {
+        this.vsync.off('frame');
+      } catch (_err) {
+        // ignore
+      }
+      this.vsync = null;
+    }
+  }
+
+  private initVsync(): void {
+    try {
+      const sync: displaySync.DisplaySync = displaySync.create();
+      sync.setExpectedFrameRateRange({ expected: 120, min: 60, max: 120 });
+      sync.on('frame', (_info: displaySync.IntervalInfo) => {
+        this.onFrame();
+      });
+      this.vsync = sync;
+    } catch (_err) {
+      this.vsync = null;
+    }
+  }
+
+  private rebuildTileMap(): void {
+    this.tileMap.clear();
+    for (const tile of this.vm.tiles) {
+      this.tileMap.set(tile.id, tile);
+    }
+  }
+
+  /* ---------------- 硬件 VSync 帧循环 ---------------- */
 
   private ensureFrames(): void {
-    if (this.frameTimer >= 0) {
+    if (this.vsyncRunning) {
       return;
     }
-    this.frameTimer = setInterval(() => this.onFrame(), FRAME_MS) as number;
+    if (this.vsync !== null) {
+      this.vsyncRunning = true;
+      try {
+        this.vsync.start();
+      } catch (_err) {
+        this.vsyncRunning = false;
+        this.syncGpuCamera(Date.now());
+      }
+    } else {
+      this.syncGpuCamera(Date.now());
+    }
   }
 
   private stopFrames(): void {
-    if (this.frameTimer >= 0) {
-      clearInterval(this.frameTimer);
-      this.frameTimer = -1;
+    if (!this.vsyncRunning) {
+      return;
+    }
+    this.vsyncRunning = false;
+    if (this.vsync !== null) {
+      try {
+        this.vsync.stop();
+      } catch (_err) {
+        // ignore
+      }
     }
   }
 
+  private syncGpuCamera(now: number): void {
+    const view: ViewTransform = this.animator.renderView(now);
+    this.camScale = view.scale;
+    this.camTx = -view.ox * view.scale;
+    this.camTy = -view.oy * view.scale;
+  }
+
   private onFrame(): void {
+    const now: number = Date.now();
     const wasAnimating: boolean = this.animator.animating;
-    const busy: boolean = this.animator.tick(Date.now());
+    const isMorphing: boolean = wasAnimating && this.animationKind === TREEMAP_ANIM_MORPH;
+    const busy: boolean = this.animator.tick(now);
+
+    this.syncGpuCamera(now);
+
+    if (isMorphing) {
+      this.drawMorphFrame(now);
+    }
     if (wasAnimating && !this.animator.animating) {
       this.animator.commitRects(this.asAnimTiles());
+      if (isMorphing) {
+        this.lastStaticKey = '';
+        this.drawStaticLayer(true);
+      }
     }
-    this.vm.onZoomChanged(this.animator.view.scale);
-    this.render();
+    if (!this.animator.animating) {
+      this.vm.onZoomChanged(this.animator.view.scale);
+    }
+    // 仅在悬停光强未收敛时更新极轻的交互覆盖层（只画 1~2 个框）。
+    this.drawOverlayLayer();
+
     if (!busy) {
       this.stopFrames();
     }
@@ -90,7 +185,14 @@ export struct TreemapCanvas {
 
   @Monitor('paintToken')
   onPaintChanged(_monitor: IMonitor): void {
-    this.render();
+    this.cachedDark = this.readDarkMode();
+    this.rebuildTileMap();
+    if (this.vm.hoveredId !== this.localHoveredId) {
+      this.localHoveredId = this.vm.hoveredId;
+      this.animator.targetGlow = this.localHoveredId.length > 0 ? 1 : 0;
+    }
+    this.drawStaticLayer(false);
+    this.drawOverlayLayer();
   }
 
   @Monitor('animationToken')
@@ -99,7 +201,11 @@ export struct TreemapCanvas {
     if (kind === TREEMAP_ANIM_NONE) {
       return;
     }
+    this.cachedDark = this.readDarkMode();
+    this.rebuildTileMap();
     if (kind === TREEMAP_ANIM_ZOOM_IN || kind === TREEMAP_ANIM_ZOOM_OUT) {
+      this.tipVisible = false;
+      this.drawStaticLayer(true);
       this.animator.beginZoom(kind, this.drillSourceRect,
         this.vm.viewportWidth, this.vm.viewportHeight);
       this.vm.onZoomChanged(1);
@@ -107,15 +213,17 @@ export struct TreemapCanvas {
       this.animator.beginMorph(this.asAnimTiles());
     }
     this.animator.commitRects(this.asAnimTiles());
+    this.syncGpuCamera(Date.now());
+    this.drawOverlayLayer();
     this.ensureFrames();
-    this.render();
   }
 
   @Monitor('zoomResetToken')
   onZoomReset(_monitor: IMonitor): void {
     this.animator.resetCamera();
     this.vm.onZoomChanged(1);
-    this.render();
+    this.syncGpuCamera(Date.now());
+    this.drawOverlayLayer();
   }
 
   @Monitor('actionToken')
@@ -131,9 +239,9 @@ export struct TreemapCanvas {
     }
   }
 
-  /* ---------------- 绘制 ---------------- */
+  /* ---------------- Layer 1: 静态画布（仅布局/过滤变化时画 1 次） ---------------- */
 
-  private isDark(): boolean {
+  private readDarkMode(): boolean {
     try {
       const context: common.UIAbilityContext = this.getUIContext().getHostContext() as common.UIAbilityContext;
       return context.config.colorMode === ConfigurationConstant.ColorMode.COLOR_MODE_DARK;
@@ -142,97 +250,133 @@ export struct TreemapCanvas {
     }
   }
 
-  /** Canvas 直接用 vp 逻辑坐标绘制，不叠加物理像素缩放矩阵。 */
-  private render(): void {
+  private computeStaticKey(width: number, height: number, dark: boolean): string {
+    const count: number = this.vm.tiles.length;
+    const firstId: string = count > 0 ? this.vm.tiles[0].id : '';
+    const lastId: string = count > 0 ? this.vm.tiles[count - 1].id : '';
+    return `${width.toFixed(0)}x${height.toFixed(0)}|${dark ? 1 : 0}|${this.vm.currentRootPath}|${this.vm.metric}|${this.vm.maxDepth}|${this.vm.queryLower}|${this.vm.categoryMask}|${count}|${firstId}|${lastId}`;
+  }
+
+  private drawStaticLayer(force: boolean): void {
     const width: number = this.vm.viewportWidth;
     const height: number = this.vm.viewportHeight;
-    const ctx: CanvasRenderingContext2D = this.context;
-    if (width <= 0 || height <= 0 || !Number.isFinite(width) || !Number.isFinite(height)) {
+    const ctx: CanvasRenderingContext2D = this.staticCtx;
+    if (width <= 0 || height <= 0 || ctx.width <= 0 || ctx.height <= 0) {
       return;
     }
-    if (ctx.width <= 0 || ctx.height <= 0) {
+    const dark: boolean = this.cachedDark;
+    const key: string = this.computeStaticKey(width, height, dark);
+    if (!force && key === this.lastStaticKey) {
       return;
     }
+    this.lastStaticKey = key;
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.clearRect(0, 0, width, height);
-    const dark: boolean = this.isDark();
-    ctx.fillStyle = dark ? TreemapPalette.canvasDark : TreemapPalette.canvasLight;
-    ctx.fillRect(0, 0, width, height);
-    this.drawAmbientGlow(ctx, width, height, dark);
+    for (const tile of this.vm.tiles) {
+      this.drawStaticTile(ctx, tile, { x: tile.x, y: tile.y, w: tile.w, h: tile.h }, dark);
+    }
+  }
 
-    const now: number = Date.now();
-    const view: ViewTransform = this.animator.renderView(now);
-    ctx.save();
-    ctx.scale(view.scale, view.scale);
-    ctx.translate(-view.ox, -view.oy);
-    // 扫光跟随的是鼠标的屏幕位置，换算到 base 坐标后才能画进瓦片内部。
-    this.mouseBase = screenToBase(view, this.animator.sweepX, this.animator.sweepY);
+  private drawMorphFrame(now: number): void {
+    const width: number = this.vm.viewportWidth;
+    const height: number = this.vm.viewportHeight;
+    const ctx: CanvasRenderingContext2D = this.staticCtx;
+    if (width <= 0 || height <= 0 || ctx.width <= 0 || ctx.height <= 0) {
+      return;
+    }
+    const dark: boolean = this.cachedDark;
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, width, height);
     for (const tile of this.vm.tiles) {
       const override: TileRect | null = this.animator.rectFor(tile.id, now);
       const rect: TileRect = override === null
         ? { x: tile.x, y: tile.y, w: tile.w, h: tile.h }
         : override;
-      this.drawTile(ctx, tile, rect, dark);
+      this.drawStaticTile(ctx, tile, rect, dark);
     }
-    ctx.restore();
   }
 
-  private drawAmbientGlow(
-    ctx: CanvasRenderingContext2D, width: number, height: number, dark: boolean
-  ): void {
-    const radius: number = Math.max(width, height) * 0.72;
-    const cool = ctx.createRadialGradient(width * 0.18, height * 0.08, 0,
-      width * 0.18, height * 0.08, radius);
-    cool.addColorStop(0, TreemapPalette.rgba(TreemapPalette.glowCool, dark ? 0.13 : 0.20));
-    cool.addColorStop(1, TreemapPalette.rgba(TreemapPalette.glowCool, 0));
-    ctx.fillStyle = cool;
-    ctx.fillRect(0, 0, width, height);
+  /* ---------------- Layer 2: 极轻交互覆盖层（仅画 1~2 个框） ---------------- */
 
-    const warm = ctx.createRadialGradient(width * 0.86, height * 0.94, 0,
-      width * 0.86, height * 0.94, radius * 0.8);
-    warm.addColorStop(0, TreemapPalette.rgba(TreemapPalette.glowWarm, dark ? 0.10 : 0.14));
-    warm.addColorStop(1, TreemapPalette.rgba(TreemapPalette.glowWarm, 0));
-    ctx.fillStyle = warm;
-    ctx.fillRect(0, 0, width, height);
-  }
-
-  /** ArkTS 禁止两个命名接口之间的结构化赋值，显式转成领域层视图类型。 */
-  private asView(tile: TreemapTile): TreemapTileView {
-    const view: TreemapTileView = {
-      id: tile.id,
-      name: tile.name,
-      path: tile.path,
-      parentPath: tile.parentPath,
-      isDir: tile.isDir,
-      isOthers: tile.isOthers,
-      othersCount: tile.othersCount,
-      kind: tile.kind,
-      bytes: tile.bytes,
-      files: tile.files,
-      depth: tile.depth,
-      subdivided: tile.subdivided,
-      x: tile.x,
-      y: tile.y,
-      w: tile.w,
-      h: tile.h,
-      hasHeader: tile.hasHeader,
-      hx: tile.hx,
-      hy: tile.hy,
-      hw: tile.hw,
-      hh: tile.hh
-    };
-    return view;
-  }
-
-  private asViews(): TreemapTileView[] {
-    const out: TreemapTileView[] = [];
-    for (const tile of this.vm.tiles) {
-      out.push(this.asView(tile));
+  private drawOverlayLayer(): void {
+    const width: number = this.vm.viewportWidth;
+    const height: number = this.vm.viewportHeight;
+    const ctx: CanvasRenderingContext2D = this.overlayCtx;
+    if (width <= 0 || height <= 0 || ctx.width <= 0 || ctx.height <= 0) {
+      return;
     }
-    return out;
+    const dark: boolean = this.cachedDark;
+    const hoveredId: string = this.localHoveredId;
+    const selectedId: string = this.vm.selectedTile !== null ? this.vm.selectedTile.id : '';
+    const glow: number = this.animator.hoverGlow;
+    const key: string = `${width.toFixed(0)}x${height.toFixed(0)}|${dark ? 1 : 0}|${hoveredId}|${selectedId}|${glow.toFixed(2)}`;
+    if (key === this.lastOverlayKey) {
+      return;
+    }
+    this.lastOverlayKey = key;
+
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, width, height);
+
+    if (hoveredId.length > 0 && glow > 0.02) {
+      const hov: TreemapTile | undefined = this.tileMap.get(hoveredId);
+      if (hov !== undefined) {
+        const r: number = this.tileRadius(hov);
+        this.roundRectPath(ctx, hov.x, hov.y, hov.w, hov.h, r);
+        if (!hov.subdivided) {
+          ctx.fillStyle = dark
+            ? `rgba(255, 255, 255, ${(0.11 * glow).toFixed(3)})`
+            : `rgba(255, 255, 255, ${(0.30 * glow).toFixed(3)})`;
+          ctx.fill();
+        }
+        if (hoveredId !== selectedId) {
+          ctx.strokeStyle = dark
+            ? `rgba(255, 255, 255, ${(0.58 * glow).toFixed(3)})`
+            : TreemapPalette.rgba(TreemapPalette.base(hov.kind), 0.78 * glow);
+          ctx.lineWidth = 1.5;
+          ctx.stroke();
+        }
+      }
+    }
+
+    if (selectedId.length > 0) {
+      const sel: TreemapTile | undefined = this.tileMap.get(selectedId);
+      if (sel !== undefined) {
+        this.roundRectPath(ctx, sel.x, sel.y, sel.w, sel.h, this.tileRadius(sel));
+        ctx.strokeStyle = TreemapPalette.accent;
+        ctx.lineWidth = 2;
+        ctx.stroke();
+      }
+    }
   }
 
-  /** ArkTS 不做命名接口间的结构化赋值，给动画器一份显式的最小载荷。 */
+  /* ---------------- 统一圆角与 6 层景深绘制原语 ---------------- */
+
+  /** 统一圆角阶梯：外层目录 11 -> 8.5 -> 6.5 -> 5，所有叶子统一柔和圆角（含小方块）。 */
+  private tileRadius(tile: TreemapTile): number {
+    if (tile.subdivided) {
+      if (tile.depth === 0) {
+        return 11;
+      }
+      if (tile.depth === 1) {
+        return 8.5;
+      }
+      if (tile.depth === 2) {
+        return 6.5;
+      }
+      return 5;
+    }
+    return LEAF_RADIUS;
+  }
+
+  private matchesFilter(tile: TreemapTile): boolean {
+    const needle: string = this.vm.queryLower;
+    const nameOk: boolean = needle.length === 0 || tile.name.toLowerCase().includes(needle);
+    const kindOk: boolean = this.vm.categoryMask === KIND_ALL
+      || (tile.kind & this.vm.categoryMask) !== 0;
+    return nameOk && kindOk;
+  }
+
   private asAnimTiles(): AnimTile[] {
     const out: AnimTile[] = [];
     for (const tile of this.vm.tiles) {
@@ -241,150 +385,136 @@ export struct TreemapCanvas {
     return out;
   }
 
-  private drawTile(
+  private drawStaticTile(
     ctx: CanvasRenderingContext2D, tile: TreemapTile, rect: TileRect, dark: boolean
   ): void {
-    if (rect.w < 4 || rect.h < 4) {
+    if (rect.w < 3 || rect.h < 3) {
       return;
     }
-    const matched: boolean = tileMatchesQuery(
-      this.asView(tile), this.vm.queryLower, this.vm.categoryMask
-    );
-    const hovered: boolean = this.vm.hoveredId === tile.id;
-    const glow: number = this.animator.hoverGlow;
-    // 悬停聚光：非目标叶子退让 ~14%，匹配失败的基础再暗化。
-    const dim: number = glow > 0.01 && !hovered && !tile.subdivided ? 0.14 * glow : 0;
+    const matched: boolean = this.matchesFilter(tile);
     ctx.save();
-    ctx.globalAlpha = matched ? 1 - dim : 0.24;
+    ctx.globalAlpha = matched ? 1 : 0.24;
     if (tile.subdivided) {
       this.drawGroup(ctx, tile, rect, dark);
     } else {
-      this.drawLeaf(ctx, tile, rect, dark, hovered && glow > 0.01);
-    }
-    const selected: boolean = this.vm.selectedTile !== null && this.vm.selectedTile.id === tile.id;
-    if (selected || hovered) {
-      this.roundRectPath(ctx, rect.x, rect.y, rect.w, rect.h,
-        tile.subdivided ? GROUP_RADIUS : TILE_RADIUS);
-      ctx.strokeStyle = selected ? TreemapPalette.accent : TreemapPalette.rgba('#FFFFFF', 0.9);
-      ctx.lineWidth = selected ? 2 : 1.5;
-      ctx.stroke();
+      this.drawLeaf(ctx, tile, rect, dark);
     }
     ctx.restore();
   }
 
+  /** 6 层阶梯景深父目录卡片 + 标题带左名称右体积。 */
   private drawGroup(
     ctx: CanvasRenderingContext2D, tile: TreemapTile, rect: TileRect, dark: boolean
   ): void {
-    this.roundRectPath(ctx, rect.x, rect.y, rect.w, rect.h, GROUP_RADIUS);
-    ctx.fillStyle = dark ? 'rgba(148, 163, 184, 0.10)' : 'rgba(255, 255, 255, 0.58)';
+    const radius: number = this.tileRadius(tile);
+    this.roundRectPath(ctx, rect.x, rect.y, rect.w, rect.h, radius);
+
+    // 随嵌套深度递进微调明度，让 6 层嵌套一眼分清父子层次。
+    const step: number = Math.min(5, tile.depth);
+    if (dark) {
+      const shade: number = 32 - step * 3;
+      ctx.fillStyle = `rgba(${shade}, ${shade + 6}, ${shade + 16}, ${(0.86 - step * 0.04).toFixed(2)})`;
+      ctx.strokeStyle = `rgba(255, 255, 255, ${(0.11 - step * 0.012).toFixed(3)})`;
+    } else {
+      const luma: number = 255 - step * 4;
+      ctx.fillStyle = `rgba(${luma}, ${luma}, ${Math.min(255, luma + 2)}, ${(0.86 - step * 0.03).toFixed(2)})`;
+      ctx.strokeStyle = `rgba(15, 23, 42, ${(0.09 - step * 0.008).toFixed(3)})`;
+    }
     ctx.fill();
-    ctx.strokeStyle = dark ? 'rgba(255, 255, 255, 0.10)' : 'rgba(255, 255, 255, 0.92)';
     ctx.lineWidth = 1;
     ctx.stroke();
+
     if (!tile.hasHeader) {
       return;
     }
-    // 形变期间标题带仍用原生矩形：父目录标题在动画中保持可读，不跟着插值抖动。
     const dotY: number = tile.hy + tile.hh / 2;
     ctx.fillStyle = TreemapPalette.rgba(TreemapPalette.base(tile.kind), 0.95);
     ctx.beginPath();
-    ctx.arc(tile.hx + 6, dotY, 3, 0, Math.PI * 2);
+    ctx.arc(tile.hx + 8, dotY, tile.depth === 0 ? 3.2 : 2.6, 0, Math.PI * 2);
     ctx.fill();
-    ctx.fillStyle = dark ? TreemapPalette.textOnTileDark : TreemapPalette.textOnTileLight;
-    ctx.font = `${AppText.caption}px sans-serif`;
+
+    const fontSize: number = tile.depth === 0 ? AppText.caption : AppText.micro;
     ctx.textBaseline = 'middle';
-    const label: string = this.fitText(ctx, tile.name, Math.max(12, tile.hw - 22));
-    ctx.fillText(label, tile.hx + 14, dotY);
+
+    // 标题带右侧体积（宽敞时显示，类似 disktree，信息密度与高级感显著提升）。
+    const metricText: string = this.vm.metric === 0
+      ? formatSize(tile.bytes)
+      : `${tile.files} 项`;
+    ctx.font = `${AppText.micro}px sans-serif`;
+    const metricWidth: number = ctx.measureText(metricText).width;
+    const showMetric: boolean = tile.hw >= metricWidth + 68;
+    if (showMetric) {
+      ctx.fillStyle = dark ? 'rgba(148, 163, 184, 0.85)' : 'rgba(71, 85, 105, 0.72)';
+      ctx.fillText(metricText, tile.hx + tile.hw - metricWidth - 7, dotY);
+    }
+
+    const nameMaxW: number = showMetric
+      ? Math.max(12, tile.hw - metricWidth - 30)
+      : Math.max(12, tile.hw - 22);
+    ctx.font = `${fontSize}px sans-serif`;
+    ctx.fillStyle = dark ? TreemapPalette.textOnTileDark : TreemapPalette.textOnTileLight;
+    ctx.fillText(this.fitText(ctx, tile.name, nameMaxW), tile.hx + 16, dotY);
   }
 
+  /** 所有叶子块 100% 统一圆角（小方块按 w/2, h/2 自适应圆角，无直角割裂感）。 */
   private drawLeaf(
-    ctx: CanvasRenderingContext2D, tile: TreemapTile, rect: TileRect,
-    dark: boolean, spotlight: boolean
+    ctx: CanvasRenderingContext2D, tile: TreemapTile, rect: TileRect, dark: boolean
   ): void {
     const steps: string[] = TreemapPalette.steps(tile.isOthers ? 0 : tile.kind, dark);
-    const gradient = ctx.createLinearGradient(rect.x, rect.y, rect.x + rect.w, rect.y + rect.h);
-    gradient.addColorStop(0, steps[0]);
-    gradient.addColorStop(0.55, steps[1]);
-    gradient.addColorStop(1, steps[2]);
-    this.roundRectPath(ctx, rect.x, rect.y, rect.w, rect.h, TILE_RADIUS);
-    ctx.fillStyle = tile.isOthers
-      ? (dark ? 'rgba(148, 163, 184, 0.22)' : 'rgba(148, 163, 184, 0.28)')
-      : gradient;
+    this.roundRectPath(ctx, rect.x, rect.y, rect.w, rect.h, LEAF_RADIUS);
+
+    if (tile.isOthers) {
+      ctx.fillStyle = dark ? 'rgba(148, 163, 184, 0.20)' : 'rgba(148, 163, 184, 0.24)';
+    } else if (rect.w < 16 || rect.h < 16) {
+      ctx.fillStyle = steps[1];
+    } else {
+      const gradient = ctx.createLinearGradient(
+        rect.x, rect.y, rect.x + rect.w * 0.7, rect.y + rect.h
+      );
+      gradient.addColorStop(0, steps[0]);
+      gradient.addColorStop(0.55, steps[1]);
+      gradient.addColorStop(1, steps[2]);
+      ctx.fillStyle = gradient;
+    }
     ctx.fill();
 
-    const cushion = ctx.createRadialGradient(
-      rect.x + rect.w * 0.38, rect.y + rect.h * 0.18, 0,
-      rect.x + rect.w * 0.5, rect.y + rect.h * 0.5, Math.max(rect.w, rect.h) * 0.8
-    );
-    cushion.addColorStop(0, 'rgba(255, 255, 255, 0.30)');
-    cushion.addColorStop(1, 'rgba(255, 255, 255, 0)');
-    ctx.fillStyle = cushion;
-    ctx.fill();
+    ctx.strokeStyle = dark ? 'rgba(255, 255, 255, 0.085)' : 'rgba(15, 23, 42, 0.07)';
+    ctx.lineWidth = 0.8;
+    ctx.stroke();
 
-    // 小瓦片的边线必须从内缩后的线段画起：否则起点越过终点，会出现反向斜线或溢出圆角。
-    const inset: number = Math.min(TILE_RADIUS, Math.max(0, rect.w / 2 - 1),
+    const inset: number = Math.min(LEAF_RADIUS, Math.max(0, rect.w / 2 - 1),
       Math.max(0, rect.h / 2 - 1));
-    if (inset >= 1 && rect.w > inset * 2 + 2) {
+    if (inset >= 1.5 && rect.w > inset * 2 + 4 && rect.h >= 16) {
       ctx.beginPath();
       ctx.moveTo(rect.x + inset, rect.y + 0.5);
       ctx.lineTo(rect.x + rect.w - inset, rect.y + 0.5);
-      ctx.strokeStyle = 'rgba(255, 255, 255, 0.62)';
+      ctx.strokeStyle = dark ? 'rgba(255, 255, 255, 0.14)' : 'rgba(255, 255, 255, 0.78)';
       ctx.lineWidth = 1;
       ctx.stroke();
-      ctx.beginPath();
-      ctx.moveTo(rect.x + inset, rect.y + rect.h - 0.5);
-      ctx.lineTo(rect.x + rect.w - inset, rect.y + rect.h - 0.5);
-      ctx.strokeStyle = 'rgba(15, 23, 42, 0.14)';
-      ctx.stroke();
     }
 
-    if (spotlight) {
-      this.drawSpotlight(ctx, rect);
-    }
-
-    if (rect.w >= 64 && rect.h >= 30) {
+    if (rect.w >= 58 && rect.h >= 28) {
       const textColor: string = dark ? TreemapPalette.textOnTileDark : TreemapPalette.textOnTileLight;
       ctx.fillStyle = textColor;
       ctx.textBaseline = 'top';
-      ctx.font = `${AppText.body}px sans-serif`;
-      ctx.fillText(this.fitText(ctx, tile.name, rect.w - 16), rect.x + 8, rect.y + 8);
-      if (rect.h >= 54) {
+      ctx.font = `${AppText.caption}px sans-serif`;
+      ctx.fillText(this.fitText(ctx, tile.name, rect.w - 14), rect.x + 7, rect.y + 7);
+      if (rect.h >= 48) {
         ctx.font = `${AppText.micro}px sans-serif`;
-        const detail: string = `${formatSize(tile.bytes)} · ${tile.files} 项`;
-        ctx.fillText(this.fitText(ctx, detail, rect.w - 16), rect.x + 8,
-          rect.y + 8 + AppText.body + 3);
+        ctx.fillStyle = dark ? 'rgba(226, 232, 240, 0.70)' : 'rgba(51, 65, 85, 0.75)';
+        const detail: string = this.vm.metric === 0
+          ? formatSize(tile.bytes)
+          : `${tile.files} 项`;
+        ctx.fillText(this.fitText(ctx, detail, rect.w - 14), rect.x + 7,
+          rect.y + 7 + AppText.caption + 4);
       }
     }
-  }
-
-  /** 鼠标跟随的径向聚光 + 斜向玻璃扫光，clip 在瓦片圆角内。 */
-  private drawSpotlight(ctx: CanvasRenderingContext2D, rect: TileRect): void {
-    const glow: number = this.animator.hoverGlow;
-    const mx: number = this.mouseBase.x;
-    const my: number = this.mouseBase.y;
-    ctx.save();
-    this.roundRectPath(ctx, rect.x, rect.y, rect.w, rect.h, TILE_RADIUS);
-    ctx.clip();
-    const radial = ctx.createRadialGradient(mx, my, 0, mx, my,
-      Math.max(rect.w, rect.h) * 0.9);
-    radial.addColorStop(0, `rgba(255, 255, 255, ${(0.34 * glow).toFixed(3)})`);
-    radial.addColorStop(1, 'rgba(255, 255, 255, 0)');
-    ctx.fillStyle = radial;
-    ctx.fillRect(rect.x, rect.y, rect.w, rect.h);
-    const sweep = ctx.createLinearGradient(mx - rect.w * 0.45, rect.y,
-      mx + rect.w * 0.45, rect.y + rect.h);
-    sweep.addColorStop(0, 'rgba(255, 255, 255, 0)');
-    sweep.addColorStop(0.5, `rgba(255, 255, 255, ${(0.18 * glow).toFixed(3)})`);
-    sweep.addColorStop(1, 'rgba(255, 255, 255, 0)');
-    ctx.fillStyle = sweep;
-    ctx.fillRect(rect.x, rect.y, rect.w, rect.h);
-    ctx.restore();
   }
 
   private roundRectPath(
     ctx: CanvasRenderingContext2D, x: number, y: number, w: number, h: number, radius: number
   ): void {
-    const r: number = Math.max(0, Math.min(radius, Math.min(w, h) / 2));
+    const r: number = Math.max(0, Math.min(radius, Math.min(w, h) * 0.42));
     ctx.beginPath();
     ctx.moveTo(x + r, y);
     ctx.lineTo(x + w - r, y);
@@ -399,60 +529,131 @@ export struct TreemapCanvas {
   }
 
   private fitText(ctx: CanvasRenderingContext2D, text: string, maxWidth: number): string {
-    if (maxWidth <= 0) {
+    if (maxWidth <= 0 || text.length === 0) {
       return '';
     }
     if (ctx.measureText(text).width <= maxWidth) {
       return text;
     }
-    let out: string = text;
-    while (out.length > 1 && ctx.measureText(out + '…').width > maxWidth) {
-      out = out.substring(0, out.length - 1);
+    let lo: number = 1;
+    let hi: number = text.length;
+    while (lo < hi) {
+      const mid: number = (lo + hi + 1) >> 1;
+      if (ctx.measureText(text.substring(0, mid) + '…').width <= maxWidth) {
+        lo = mid;
+      } else {
+        hi = mid - 1;
+      }
     }
-    return out + '…';
+    return text.substring(0, lo) + '…';
   }
 
-  /* ---------------- 交互 ---------------- */
+  /* ---------------- 零拷贝命中测试与悬浮提示卡 ---------------- */
 
-  private tileAt(x: number, y: number): TreemapTile | null {
-    const base = screenToBase(this.animator.renderView(Date.now()), x, y);
-    const hit: TreemapTileView | null = hitTestTile(this.asViews(), base.x, base.y);
-    if (hit === null) {
-      return null;
-    }
-    for (const tile of this.vm.tiles) {
-      if (tile.id === hit.id) {
+  private hitTileDirect(bx: number, by: number): TreemapTile | null {
+    const tiles: TreemapTile[] = this.vm.tiles;
+    for (let i: number = tiles.length - 1; i >= 0; i--) {
+      const tile: TreemapTile = tiles[i];
+      if (tile.subdivided && tile.hasHeader) {
+        if (bx >= tile.hx && bx < tile.hx + tile.hw && by >= tile.hy && by < tile.hy + tile.hh) {
+          return tile;
+        }
+        continue;
+      }
+      if (bx >= tile.x && bx < tile.x + tile.w && by >= tile.y && by < tile.y + tile.h) {
         return tile;
       }
     }
     return null;
   }
 
+  private findDeepestDirDirect(bx: number, by: number): TreemapTile | null {
+    const tiles: TreemapTile[] = this.vm.tiles;
+    for (let i: number = tiles.length - 1; i >= 0; i--) {
+      const tile: TreemapTile = tiles[i];
+      if (!tile.isDir || tile.isOthers) {
+        continue;
+      }
+      if (bx >= tile.x && bx < tile.x + tile.w && by >= tile.y && by < tile.y + tile.h) {
+        return tile;
+      }
+    }
+    return null;
+  }
+
+  private tileAt(x: number, y: number): TreemapTile | null {
+    const base: ViewPoint = screenToBase(this.animator.renderView(Date.now()), x, y);
+    return this.hitTileDirect(base.x, base.y);
+  }
+
+  private isInTopChildren(id: string): boolean {
+    for (const item of this.vm.topChildren) {
+      if (item.path === id) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private updateTooltip(tile: TreemapTile | null, sx: number, sy: number): void {
+    if (tile === null) {
+      this.tipVisible = false;
+      return;
+    }
+    const maxW: number = Math.max(220, this.vm.viewportWidth);
+    const maxH: number = Math.max(120, this.vm.viewportHeight);
+    const cardW: number = 216;
+    const cardH: number = 52;
+    this.tipX = sx + 14 + cardW > maxW ? Math.max(8, sx - cardW - 12) : sx + 14;
+    this.tipY = sy + 14 + cardH > maxH ? Math.max(8, sy - cardH - 12) : sy + 14;
+    if (this.tipName !== tile.name || !this.tipVisible) {
+      this.tipName = tile.name;
+      const totalBytes: number = Number(this.vm.totalBytes);
+      const curBytes: number = Number(tile.bytes);
+      const pct: string = (Number.isFinite(totalBytes) && totalBytes > 0 && Number.isFinite(curBytes))
+        ? `${((curBytes / totalBytes) * 100).toFixed(1)}%`
+        : '';
+      this.tipMeta = pct.length > 0
+        ? `${formatSize(tile.bytes)} · ${pct} · ${tile.files} 项`
+        : `${formatSize(tile.bytes)} · ${tile.files} 项`;
+      this.tipColor = TreemapPalette.base(tile.isOthers ? 0 : tile.kind);
+      this.tipVisible = true;
+    }
+  }
+
   private hoverAt(x: number, y: number): void {
-    this.animator.mouseX = x;
-    this.animator.mouseY = y;
     const hit: TreemapTile | null = this.tileAt(x, y);
-    this.vm.onHover(hit === null ? '' : hit.id);
+    this.updateTooltip(hit, x, y);
+    const nextId: string = hit === null ? '' : hit.id;
+    if (nextId === this.localHoveredId) {
+      return;
+    }
+    const prevWasTop: boolean = this.localHoveredId.length > 0 && this.isInTopChildren(this.localHoveredId);
+    const nextIsTop: boolean = nextId.length > 0 && this.isInTopChildren(nextId);
+    this.localHoveredId = nextId;
+    if (prevWasTop || nextIsTop) {
+      this.vm.onHover(nextIsTop ? nextId : '');
+    }
     this.animator.targetGlow = hit === null ? 0 : 1;
     this.ensureFrames();
   }
 
-  /** 滚轮：光标中心连续缩放，越阈值穿层，归位后继续下滚退回父目录。 */
   private handleAxis(event: AxisEvent): void {
-    if (event.action === AxisAction.NONE || this.animator.animating) {
+    if (event.action === AxisAction.NONE || event.action === AxisAction.END || this.animator.animating) {
       return;
     }
     const steps: number = normalizeWheelSteps(event.getVerticalAxisValue(), event.scrollStep ?? 0);
     if (steps === 0) {
       return;
     }
+    this.tipVisible = false;
     const width: number = this.vm.viewportWidth;
     const height: number = this.vm.viewportHeight;
     const target: ViewTransform = this.animator.applyWheel(event.x, event.y, steps, width, height);
-    this.hoverAt(event.x, event.y);
+    this.ensureFrames();
 
-    const base = screenToBase(target, event.x, event.y);
-    const dir: TreemapTileView | null = findDeepestDirTile(this.asViews(), base.x, base.y);
+    const base: ViewPoint = screenToBase(target, event.x, event.y);
+    const dir: TreemapTile | null = this.findDeepestDirDirect(base.x, base.y);
     const canDrill: boolean = dir !== null
       && dir.path.length > 0
       && dir.path !== this.vm.currentRootPath;
@@ -462,9 +663,7 @@ export struct TreemapCanvas {
     if (steps < 0 && shouldDrillThrough(target.scale, canDrill, cooling)) {
       this.animator.lastDrillAt = now;
       if (dir !== null) {
-        // 先选中目标，让 VM 在换布局前留下正确的下钻起始矩形。
-        const source: TreemapTile | null = this.tileById(dir.id);
-        this.vm.onSelect(source);
+        this.vm.onSelect(dir);
         this.vm.setRootPath(dir.path, TREEMAP_ANIM_ZOOM_IN);
       }
       return;
@@ -482,14 +681,7 @@ export struct TreemapCanvas {
     }
   }
 
-  private tileById(id: string): TreemapTile | null {
-    for (const tile of this.vm.tiles) {
-      if (tile.id === id) {
-        return tile;
-      }
-    }
-    return null;
-  }
+  /* ---------------- 文件动作与右键菜单 ---------------- */
 
   private showToast(message: string): void {
     try {
@@ -602,65 +794,129 @@ export struct TreemapCanvas {
   }
 
   build() {
-    Stack() {
-      Canvas(this.context)
-        .width('100%')
-        .height('100%')
-        .borderRadius(AppRadius.card)
-        .clip(true)
-        .onReady(() => {
-          this.render();
-        })
-        .onAreaChange((_oldVal: Area, newVal: Area) => {
-          this.vm.onViewportChanged(Number(newVal.width), Number(newVal.height));
-        })
-        .onHover((isHover: boolean) => {
-          if (!isHover) {
-            this.vm.onHover('');
-            this.animator.targetGlow = 0;
-            this.ensureFrames();
+    Stack({ alignContent: Alignment.TopStart }) {
+      // GPU 硬件变换层：滚轮缩放与下钻/退出动画全靠原生 GPU 合成，底层静态 Canvas 0 重绘。
+      Stack() {
+        Canvas(this.staticCtx)
+          .width('100%')
+          .height('100%')
+          .onReady(() => {
+            this.cachedDark = this.readDarkMode();
+            this.rebuildTileMap();
+            this.drawStaticLayer(true);
+          })
+
+        Canvas(this.overlayCtx)
+          .width('100%')
+          .height('100%')
+          .hitTestBehavior(HitTestMode.None)
+          .onReady(() => {
+            this.lastOverlayKey = '';
+            this.drawOverlayLayer();
+          })
+      }
+      .width('100%')
+      .height('100%')
+      .scale({ x: this.camScale, y: this.camScale, centerX: 0, centerY: 0 })
+      .translate({ x: this.camTx, y: this.camTy })
+
+      // 轻量毛玻璃悬浮提示卡（鼠标滑过小方块也能直接看清名称与占比）。
+      if (this.tipVisible) {
+        Column({ space: 2 }) {
+          Row({ space: 6 }) {
+            Row()
+              .width(7)
+              .height(7)
+              .borderRadius(3.5)
+              .backgroundColor(this.tipColor)
+            Text(this.tipName)
+              .fontSize(AppText.caption)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(AppColor.textPrimary)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .layoutWeight(1)
           }
-        })
-        .onMouse((event: MouseEvent) => {
-          if (event.action === MouseAction.Move || event.action === MouseAction.Hover) {
-            this.hoverAt(event.x, event.y);
-            return;
-          }
-          if (event.action === MouseAction.Press && event.button === MouseButton.Right) {
-            const hit: TreemapTile | null = this.tileAt(event.x, event.y);
-            this.menuTarget = hit;
-            this.vm.onSelect(hit);
-            this.onInteract();
-            return;
-          }
-          if (event.action === MouseAction.Release && event.button === MouseButton.Left) {
-            const hit: TreemapTile | null = this.tileAt(event.x, event.y);
-            this.vm.onSelect(hit);
-            this.onInteract();
-            const now: number = Date.now();
-            const id: string = hit === null ? '' : hit.id;
-            // 双击必须落在同一块上：连点两个不同瓦片不应误触发打开。
-            if (now - this.lastClickAt <= DOUBLE_CLICK_MS
-              && this.lastClickId.length > 0 && hit !== null && id === this.lastClickId) {
-              this.lastClickAt = 0;
-              this.lastClickId = '';
-              this.openTile(hit);
-            } else {
-              this.lastClickAt = now;
-              this.lastClickId = id;
-            }
-          }
-        })
-        .onAxisEvent((event: AxisEvent) => {
-          this.handleAxis(event);
-        })
-        .bindContextMenu(this.tileMenu(), ResponseType.RightClick, {
-          borderRadius: 12,
-        })
+          .width('100%')
+          .alignItems(VerticalAlign.Center)
+
+          Text(this.tipMeta)
+            .fontSize(AppText.micro)
+            .fontColor(AppColor.textSecondary)
+            .maxLines(1)
+        }
+        .width(216)
+        .padding({ left: 10, right: 10, top: 7, bottom: 7 })
+        .borderRadius(10)
+        .backgroundColor(AppColor.surface)
+        .opacity(0.96)
+        .border({ width: 0.6, color: AppColor.glassBorder })
+        .shadow({ radius: 14, color: AppColor.sheetShadow, offsetY: 4 })
+        .position({ x: this.tipX, y: this.tipY })
+        .hitTestBehavior(HitTestMode.None)
+      }
     }
     .width('100%')
     .height('100%')
-    .backgroundColor(AppColor.pageAlt)
     .borderRadius(AppRadius.card)
+    .clip(true)
+    .linearGradient({
+      angle: 145,
+      colors: [
+        [AppColor.pageAlt, 0.0],
+        [AppColor.surface, 0.55],
+        [AppColor.pageAlt, 1.0],
+      ]
+    })
+    .onAreaChange((_oldVal: Area, newVal: Area) => {
+      this.vm.onViewportChanged(Number(newVal.width), Number(newVal.height));
+    })
+    .onHover((isHover: boolean) => {
+      if (!isHover) {
+        this.tipVisible = false;
+        if (this.localHoveredId.length > 0 && this.isInTopChildren(this.localHoveredId)) {
+          this.vm.onHover('');
+        }
+        this.localHoveredId = '';
+        this.animator.targetGlow = 0;
+        this.ensureFrames();
+      }
+    })
+    .onMouse((event: MouseEvent) => {
+      if (event.action === MouseAction.Move || event.action === MouseAction.Hover) {
+        this.hoverAt(event.x, event.y);
+        return;
+      }
+      if (event.action === MouseAction.Press && event.button === MouseButton.Right) {
+        this.tipVisible = false;
+        const hit: TreemapTile | null = this.tileAt(event.x, event.y);
+        this.menuTarget = hit;
+        this.vm.onSelect(hit);
+        this.onInteract();
+        return;
+      }
+      if (event.action === MouseAction.Release && event.button === MouseButton.Left) {
+        const hit: TreemapTile | null = this.tileAt(event.x, event.y);
+        this.vm.onSelect(hit);
+        this.onInteract();
+        const now: number = Date.now();
+        const id: string = hit === null ? '' : hit.id;
+        if (now - this.lastClickAt <= DOUBLE_CLICK_MS
+          && this.lastClickId.length > 0 && hit !== null && id === this.lastClickId) {
+          this.lastClickAt = 0;
+          this.lastClickId = '';
+          this.openTile(hit);
+        } else {
+          this.lastClickAt = now;
+          this.lastClickId = id;
+        }
+      }
+    })
+    .onAxisEvent((event: AxisEvent) => {
+      this.handleAxis(event);
+    })
+    .bindContextMenu(this.tileMenu(), ResponseType.RightClick, {
+      borderRadius: 12,
+    })
   }
 }

@@ -316,7 +316,7 @@ pub fn compute_treemap(
         &root_path,
         width,
         height,
-        max_depth.clamp(1, 4),
+        max_depth.clamp(1, 6),
         Metric::from_u32(metric),
     );
     to_js_treemap(result)

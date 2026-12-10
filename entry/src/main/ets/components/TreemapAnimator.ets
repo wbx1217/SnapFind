@@ -24,8 +24,8 @@ interface CanvasAnimation {
   toRects: Map<string, TileRect>;
 }
 
-const ZOOM_DURATION_MS: number = 250;
-const MORPH_DURATION_MS: number = 280;
+const ZOOM_DURATION_MS: number = 180;
+const MORPH_DURATION_MS: number = 200;
 const IDENTITY: ViewTransform = { scale: 1, ox: 0, oy: 0 };
 
 function copyView(v: ViewTransform): ViewTransform {
@@ -87,21 +87,20 @@ export class TreemapAnimator {
         busy = true;
       }
     } else if (this.cameraMoving()) {
-      this.view = lerpView(this.view, this.targetView, 0.26);
+      this.view = lerpView(this.view, this.targetView, 0.48);
       if (!this.cameraMoving()) {
         this.view = copyView(this.targetView);
       }
       busy = true;
     }
-    if (Math.abs(this.targetGlow - this.hoverGlow) > 0.004) {
-      this.hoverGlow += (this.targetGlow - this.hoverGlow) * 0.2;
+    if (Math.abs(this.targetGlow - this.hoverGlow) > 0.015) {
+      this.hoverGlow += (this.targetGlow - this.hoverGlow) * 0.42;
       busy = true;
+    } else {
+      this.hoverGlow = this.targetGlow;
     }
-    if (Math.abs(this.mouseX - this.sweepX) > 0.3 || Math.abs(this.mouseY - this.sweepY) > 0.3) {
-      this.sweepX += (this.mouseX - this.sweepX) * 0.25;
-      this.sweepY += (this.mouseY - this.sweepY) * 0.25;
-      busy = true;
-    }
+    this.sweepX = this.mouseX;
+    this.sweepY = this.mouseY;
     return busy;
   }
 
@@ -198,9 +197,9 @@ export class TreemapAnimator {
     this.rects = collectRects(tiles);
   }
 
-  /** 滚轮：以光标为不动点更新目标相机，返回新的目标变换。 */
+  /** 滚轮：以光标为不动点更新目标相机，单格约 1.22×（3 格左右达 1.75× 穿层）。 */
   applyWheel(x: number, y: number, steps: number, width: number, height: number): ViewTransform {
-    const factor: number = Math.pow(1.14, -steps);
+    const factor: number = Math.pow(1.22, -steps);
     this.targetView = zoomAt(this.targetView, x, y, factor, width, height, TREEMAP_MAX_SCALE);
     return this.targetView;
   }

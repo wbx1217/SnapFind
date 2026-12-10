@@ -192,15 +192,15 @@ describe('TreemapViewport / M4 动效与滚轮', () => {
     expect(normalizeWheelSteps(120, 120)).assertEqual(1);
     expect(normalizeWheelSteps(-30, 0)).assertEqual(-0.25);
     expect(normalizeWheelSteps(Number.NaN, 120)).assertEqual(0);
-    expect(normalizeWheelSteps(-1200, 120)).assertEqual(-8);
+    expect(normalizeWheelSteps(-1200, 120)).assertEqual(-1.5);
   });
 
   it('穿层阈值同时检查倍率、目录与冷却', () => {
-    expect(shouldDrillThrough(1.9, true, false)).assertTrue();
     expect(shouldDrillThrough(1.85, true, false)).assertTrue();
-    expect(shouldDrillThrough(1.84, true, false)).assertFalse();
-    expect(shouldDrillThrough(1.9, false, false)).assertFalse();
-    expect(shouldDrillThrough(1.9, true, true)).assertFalse();
+    expect(shouldDrillThrough(1.75, true, false)).assertTrue();
+    expect(shouldDrillThrough(1.74, true, false)).assertFalse();
+    expect(shouldDrillThrough(1.85, false, false)).assertFalse();
+    expect(shouldDrillThrough(1.85, true, true)).assertFalse();
   });
 
   it('回退阈值要求归位后继续下滚累计两格', () => {

@@ -63,8 +63,8 @@ export interface TileRect {
   h: number;
 }
 
-/** 滚轮放大穿层阈值：超过后光标下的目录自动成为新的根。 */
-export const TREEMAP_DRILL_SCALE: number = 1.85;
+/** 滚轮放大穿层阈值：约 3 格滚轮放大后光标下的目录自动成为新的根。 */
+export const TREEMAP_DRILL_SCALE: number = 1.75;
 /** 视为「已归位」的缩放上限；低于它继续下滚才计入回退。 */
 export const TREEMAP_RESET_SCALE: number = 1.03;
 
@@ -337,7 +337,8 @@ export function normalizeWheelSteps(axisValue: number, scrollStep: number): numb
   if (!Number.isFinite(raw)) {
     return 0;
   }
-  return Math.max(-8, Math.min(8, raw));
+  // 单次事件严格限幅在 1.5 格以内：防止鸿蒙 2in1 滚轮/触控板大轴值导致一格直接跳穿目录。
+  return Math.max(-1.5, Math.min(1.5, raw));
 }
 
 /** 放大穿层：必须同时越过阈值、光标下有可进入目录，且冷却已结束。 */
