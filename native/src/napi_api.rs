@@ -1,6 +1,7 @@
 use crate::engine::SearchEngine;
 use crate::model::MatchRange;
 use crate::query::{SortField, SortSpec};
+use crate::query_parser::SearchMode;
 use crate::treemap::{self, Metric, TopItem, TreemapResult};
 use napi_derive_ohos::napi;
 use napi_ohos::bindgen_prelude::*;
@@ -103,6 +104,12 @@ pub struct JsSearchResult {
     pub count: u32,
     /// 是否仍在扫描。
     pub scanning: bool,
+    /// 阶段二元数据校准是否仍在后台运行（`size:`/`dm:` 过滤时供前端提示）。
+    pub calibrating: bool,
+    /// 请求序号（异步搜索用于丢弃过期响应）。
+    pub seq: u32,
+    /// 是否因新请求到达而被分块取消。
+    pub cancelled: bool,
 }
 
 #[napi(object)]
@@ -357,8 +364,29 @@ pub fn init_engine(
     exclude_names: Vec<String>,
     exclude_paths: Vec<String>,
     cache_dir: Option<String>,
+    files_dir: Option<String>,
 ) -> Result<()> {
+    if let Some(dir) = files_dir.as_deref().filter(|d| !d.is_empty() && is_valid_abs_path(d)) {
+        engine().set_frecency_dir(dir);
+    }
     start_scan(roots, exclude_names, exclude_paths, cache_dir)
+}
+
+#[napi(js_name = "recordVisit")]
+pub fn record_visit(path: String, is_dir: bool) {
+    if is_valid_abs_path(&path) {
+        engine().clone().record_visit(&path, is_dir);
+    }
+}
+
+#[napi(js_name = "setFrecencyEnabled")]
+pub fn set_frecency_enabled(enabled: bool) {
+    engine().clone().set_frecency_enabled(enabled);
+}
+
+#[napi(js_name = "clearFrecency")]
+pub fn clear_frecency() {
+    engine().clone().clear_frecency();
 }
 
 #[napi(js_name = "updateScanRoots")]
@@ -438,22 +466,11 @@ fn normalize_exts(exts: Vec<String>) -> Vec<String> {
 /// `exts`：后缀白名单。空/缺省 = 不过滤；畸形值在边界处被归一化。
 ///
 /// 后缀过滤只在「找文件」时生效：目录一律不参与（`kind == KIND_FOLDER` 直接排除）。
-#[napi(js_name = "search")]
-pub fn search(
-    query: String,
-    type_mask: u32,
-    limit: u32,
-    sort_field: u32,
-    sort_asc: bool,
-    exts: Option<Vec<String>>,
+fn build_js_search_result(
+    result: crate::query::QueryResult,
+    snapshot: crate::index::IndexSnapshot,
+    seq: u32,
 ) -> JsSearchResult {
-    let spec = SortSpec::new(SortField::from_u32(sort_field), sort_asc);
-    // Option 是防御：ArkTS 传 undefined / 旧版本调用方少传参数时不该抛 ArrayExpected。
-    let exts: Vec<String> = normalize_exts(exts.unwrap_or_default());
-    let query_str = truncate_str_utf8(&query, MAX_QUERY_LEN);
-    let limit = (limit as usize).min(MAX_SEARCH_LIMIT);
-    // 结果、代数与状态快照出自同一次读锁，`count`/`scanning` 与本批命中严格原子一致。
-    let (result, snapshot) = engine().search(query_str, type_mask, limit, spec, &exts);
     let hits: Vec<JsSearchHit> = result
         .hits
         .into_iter()
@@ -482,7 +499,130 @@ pub fn search(
         truncated,
         count: u32::try_from(snapshot.count).unwrap_or(u32::MAX),
         scanning: snapshot.scanning,
+        calibrating: snapshot.calibrating,
+        seq,
+        cancelled: result.cancelled,
     }
+}
+
+#[napi(js_name = "search")]
+pub fn search(
+    query: String,
+    type_mask: u32,
+    limit: u32,
+    sort_field: u32,
+    sort_asc: bool,
+    exts: Option<Vec<String>>,
+    mode: Option<u32>,
+    utc_offset_sec: Option<i32>,
+) -> JsSearchResult {
+    let spec = SortSpec::new(SortField::from_u32(sort_field), sort_asc);
+    let exts: Vec<String> = normalize_exts(exts.unwrap_or_default());
+    let query_str = truncate_str_utf8(&query, MAX_QUERY_LEN);
+    let limit = (limit as usize).min(MAX_SEARCH_LIMIT);
+    let search_mode = SearchMode::from_u32(mode.unwrap_or(0));
+    let utc_off = i64::from(utc_offset_sec.unwrap_or(0));
+    let (result, snapshot) = engine().search_with_mode(
+        query_str,
+        type_mask,
+        limit,
+        spec,
+        &exts,
+        search_mode,
+        utc_off,
+    );
+    build_js_search_result(result, snapshot, 0)
+}
+
+pub struct SearchTask {
+    query: String,
+    type_mask: u32,
+    limit: usize,
+    spec: SortSpec,
+    exts: Vec<String>,
+    mode: SearchMode,
+    utc_offset_sec: i64,
+    seq: u32,
+}
+
+#[napi]
+impl Task for SearchTask {
+    type Output = (crate::query::QueryResult, crate::index::IndexSnapshot);
+    type JsValue = JsSearchResult;
+
+    fn compute(&mut self) -> Result<Self::Output> {
+        let query_str = truncate_str_utf8(&self.query, MAX_QUERY_LEN);
+        Ok(engine().search_with_seq(
+            query_str,
+            self.type_mask,
+            self.limit,
+            self.spec,
+            &self.exts,
+            self.mode,
+            self.utc_offset_sec,
+            Some(u64::from(self.seq)),
+        ))
+    }
+
+    fn resolve(&mut self, _env: Env, output: Self::Output) -> Result<Self::JsValue> {
+        Ok(build_js_search_result(output.0, output.1, self.seq))
+    }
+}
+
+#[napi(js_name = "searchAsync")]
+#[allow(clippy::too_many_arguments)]
+pub fn search_async(
+    query: String,
+    type_mask: u32,
+    limit: u32,
+    sort_field: u32,
+    sort_asc: bool,
+    exts: Option<Vec<String>>,
+    mode: Option<u32>,
+    utc_offset_sec: Option<i32>,
+    search_seq: Option<u32>,
+) -> AsyncTask<SearchTask> {
+    let seq = search_seq.unwrap_or(0);
+    if seq > 0 {
+        engine().bump_search_seq(u64::from(seq));
+    }
+    let task = SearchTask {
+        query,
+        type_mask,
+        limit: (limit as usize).min(MAX_SEARCH_LIMIT),
+        spec: SortSpec::new(SortField::from_u32(sort_field), sort_asc),
+        exts: normalize_exts(exts.unwrap_or_default()),
+        mode: SearchMode::from_u32(mode.unwrap_or(0)),
+        utc_offset_sec: i64::from(utc_offset_sec.unwrap_or(0)),
+        seq,
+    };
+    AsyncTask::new(task)
+}
+
+pub struct RefreshDirTask {
+    dir_path: String,
+}
+
+#[napi]
+impl Task for RefreshDirTask {
+    type Output = bool;
+    type JsValue = bool;
+
+    fn compute(&mut self) -> Result<Self::Output> {
+        if !is_valid_abs_path(&self.dir_path) {
+            return Ok(false);
+        }
+        Ok(engine().refresh_dir(&self.dir_path))
+    }
+
+    fn resolve(&mut self, _env: Env, output: Self::Output) -> Result<Self::JsValue> {
+        Ok(output)
+    }
+}
+
+#[napi(js_name = "refreshDir")]
+pub fn refresh_dir(dir_path: String) -> AsyncTask<RefreshDirTask> {
+    AsyncTask::new(RefreshDirTask { dir_path })
 }
 
 /// 视口水合：同步为指定 path 补齐 size/mtime。上限 64 条。

@@ -1,9 +1,18 @@
 use crate::file_kind::{KIND_ALL, KIND_FOLDER};
-use crate::model::{IndexStore, MatchRange, SearchHit};
-use crate::text::{byte_span_to_utf16, tokenize};
+use crate::fuzzy::fuzzy_utf16_ranges;
+use crate::model::{char_mask, IndexStore, MatchRange, SearchHit};
+use crate::overlay::{Overlay, OverlayEntry};
+use crate::pinyin::{match_token_in_spellings, pinyin_match_byte_spans, spellings};
+use crate::query_parser::{dir_tokens_match, parse_query, ItemKindFilter, ParsedQuery, SearchMode};
+use crate::rank::{classify_primary, path_bonus, MatchClass, RankContext};
+use crate::text::byte_span_to_utf16;
 use memchr::{memchr, memmem};
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
+
+pub const CHUNK_SIZE: usize = 16_384;
+pub const MAX_NARROW_IDS: usize = 100_000;
 
 /// 排序字段。数值编码跨 NAPI 边界，比字符串省心。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -11,6 +20,7 @@ pub enum SortField {
     Name = 0,
     Mtime = 1,
     Size = 2,
+    Relevance = 3,
 }
 
 impl SortField {
@@ -18,6 +28,7 @@ impl SortField {
         match v {
             1 => SortField::Mtime,
             2 => SortField::Size,
+            3 => SortField::Relevance,
             _ => SortField::Name,
         }
     }
@@ -45,6 +56,8 @@ impl SortSpec {
 pub struct QueryResult {
     pub hits: Vec<SearchHit>,
     pub total_matched: usize,
+    pub matched_ids: Option<Vec<u32>>,
+    pub cancelled: bool,
 }
 
 /// 轻量排序键：把 `SortField` 拆成专用类型，去掉原来的 `i128` + `Option<&str>` 冗余，
@@ -119,6 +132,43 @@ impl PartialEq for NameHeapEntry<'_> {
 
 impl Eq for NameHeapEntry<'_> {}
 
+/// 按相关度排序的专用堆条目：全序保证「最好」排在最前（即在 `BinaryHeap` 最大堆中最小）。
+struct RelevanceHeapEntry<'a> {
+    class: MatchClass,
+    score: i32,
+    path_len: usize,
+    idx: usize,
+    store: &'a IndexStore,
+}
+
+impl Ord for RelevanceHeapEntry<'_> {
+    #[inline]
+    fn cmp(&self, other: &Self) -> Ordering {
+        other
+            .class
+            .cmp(&self.class)
+            .then_with(|| other.score.cmp(&self.score))
+            .then_with(|| self.path_len.cmp(&other.path_len))
+            .then_with(|| self.store.compare_path(self.idx, other.idx))
+    }
+}
+
+impl PartialOrd for RelevanceHeapEntry<'_> {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for RelevanceHeapEntry<'_> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for RelevanceHeapEntry<'_> {}
+
 /// 流式有界 Top-K 选择器：边扫边维护至多 `limit` 个最优元素，
 /// **完全不需要先收集一个几十万长的 `matched: Vec<usize>`**！
 ///
@@ -128,6 +178,7 @@ enum TopK<'a> {
     Name(BinaryHeap<NameHeapEntry<'a>>),
     Mtime(BinaryHeap<HeapEntry<'a, i64>>),
     Size(BinaryHeap<HeapEntry<'a, u64>>),
+    Relevance(BinaryHeap<RelevanceHeapEntry<'a>>),
 }
 
 impl<'a> TopK<'a> {
@@ -137,11 +188,26 @@ impl<'a> TopK<'a> {
             SortField::Name => TopK::Name(BinaryHeap::with_capacity(cap)),
             SortField::Mtime => TopK::Mtime(BinaryHeap::with_capacity(cap)),
             SortField::Size => TopK::Size(BinaryHeap::with_capacity(cap)),
+            SortField::Relevance => TopK::Relevance(BinaryHeap::with_capacity(cap)),
         }
     }
 
     #[inline]
     fn push(&mut self, store: &'a IndexStore, idx: usize, limit: usize, asc: bool) {
+        self.push_ranked(store, idx, limit, asc, MatchClass::Contains, 0, 0);
+    }
+
+    #[inline]
+    fn push_ranked(
+        &mut self,
+        store: &'a IndexStore,
+        idx: usize,
+        limit: usize,
+        asc: bool,
+        class: MatchClass,
+        score: i32,
+        path_len: usize,
+    ) {
         if limit == 0 {
             return;
         }
@@ -188,14 +254,47 @@ impl<'a> TopK<'a> {
                     }
                 }
             }
+            TopK::Relevance(heap) => {
+                let item = RelevanceHeapEntry {
+                    class,
+                    score,
+                    path_len,
+                    idx,
+                    store,
+                };
+                if heap.len() < limit {
+                    heap.push(item);
+                } else if let Some(mut top) = heap.peek_mut() {
+                    if item < *top {
+                        *top = item;
+                    }
+                }
+            }
         }
     }
 
-    fn into_sorted_indices(self) -> Vec<usize> {
+    fn into_sorted_scored(self) -> Vec<(usize, MatchClass, i32)> {
         match self {
-            TopK::Name(heap) => heap.into_sorted_vec().into_iter().map(|e| e.idx).collect(),
-            TopK::Mtime(heap) => heap.into_sorted_vec().into_iter().map(|e| e.idx).collect(),
-            TopK::Size(heap) => heap.into_sorted_vec().into_iter().map(|e| e.idx).collect(),
+            TopK::Name(heap) => heap
+                .into_sorted_vec()
+                .into_iter()
+                .map(|e| (e.idx, MatchClass::Contains, 0))
+                .collect(),
+            TopK::Mtime(heap) => heap
+                .into_sorted_vec()
+                .into_iter()
+                .map(|e| (e.idx, MatchClass::Contains, 0))
+                .collect(),
+            TopK::Size(heap) => heap
+                .into_sorted_vec()
+                .into_iter()
+                .map(|e| (e.idx, MatchClass::Contains, 0))
+                .collect(),
+            TopK::Relevance(heap) => heap
+                .into_sorted_vec()
+                .into_iter()
+                .map(|e| (e.idx, e.class, e.score))
+                .collect(),
         }
     }
 }
@@ -220,28 +319,70 @@ fn merge_ranges(mut ranges: Vec<MatchRange>) -> Vec<MatchRange> {
     merged
 }
 
-/// 类型 + 后缀两道过滤。
+/// 类型 + 后缀 + 目录/文件 + 大小/修改时间过滤。
 #[inline]
-fn pass_filters(store: &IndexStore, idx: usize, type_mask: u32, exts: &[String]) -> bool {
+fn pass_entry_filters(
+    store: &IndexStore,
+    idx: usize,
+    gen: u64,
+    type_mask: u32,
+    exts: &[String],
+    item_kind: Option<ItemKindFilter>,
+    size_range: Option<(u64, u64)>,
+    mtime_range: Option<(i64, i64)>,
+    dir_matches: Option<&[bool]>,
+) -> bool {
     let kind = store.kind(idx);
     if type_mask != KIND_ALL && (kind & type_mask) == 0 {
         return false;
     }
-    if exts.is_empty() {
-        return true;
+    match item_kind {
+        Some(ItemKindFilter::Folder) if (kind & KIND_FOLDER) == 0 => return false,
+        Some(ItemKindFilter::File) if (kind & KIND_FOLDER) != 0 => return false,
+        _ => {}
     }
-    if (kind & KIND_FOLDER) != 0 {
-        return false;
-    }
-    let lower = store.name_lower(idx);
-    let bytes = lower.as_bytes();
-    exts.iter().any(|ext| {
-        let n = ext.len();
-        if n == 0 || bytes.len() <= n {
+    if let Some(allowed_dirs) = dir_matches {
+        let pid = store.entries[idx].parent_id as usize;
+        if !allowed_dirs.get(pid).copied().unwrap_or(false) {
             return false;
         }
-        bytes[bytes.len() - n - 1] == b'.' && lower.ends_with(ext.as_str())
-    })
+    }
+    if !exts.is_empty() {
+        if (kind & KIND_FOLDER) != 0 {
+            return false;
+        }
+        let lower = store.name_lower(idx);
+        let bytes = lower.as_bytes();
+        let ok = exts.iter().any(|ext| {
+            let n = ext.len();
+            if n == 0 || bytes.len() <= n {
+                return false;
+            }
+            bytes[bytes.len() - n - 1] == b'.' && lower.ends_with(ext.as_str())
+        });
+        if !ok {
+            return false;
+        }
+    }
+    if size_range.is_some() || mtime_range.is_some() {
+        let meta = &store.metas[idx];
+        let (size, mtime) = meta.load();
+        // 阶段二尚未校准且无有效快照值时，跳过区间误判，避免 0B/0s 污染结果。
+        if !meta.is_verified(gen) && size == 0 && mtime == 0 {
+            return false;
+        }
+        if let Some((min_s, max_s)) = size_range {
+            if (kind & KIND_FOLDER) != 0 || size < min_s || size > max_s {
+                return false;
+            }
+        }
+        if let Some((start_t, end_t)) = mtime_range {
+            if mtime < start_t || mtime >= end_t {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 enum TokenMatcher<'a> {
@@ -267,10 +408,32 @@ impl<'a> TokenMatcher<'a> {
     }
 }
 
-/// 在紧凑 `IndexStore` 上执行查询：
-/// - 零 `Arc::clone`、零 `matched: Vec<usize>` 扩容、边扫边维护大小 ≤ `limit`（默认 200）的 Top-K 堆；
-/// - Token 按字节长度降序排列，最长/最稀有词优先短路；
-/// - 仅对最终入选的 ≤ `limit` 条拼装完整路径与 UTF-16 高亮区间。
+#[derive(Clone, Copy)]
+struct NameMatchMeta {
+    matched: bool,
+    class: MatchClass,
+    base_score: i32,
+}
+
+impl Default for NameMatchMeta {
+    fn default() -> Self {
+        Self {
+            matched: false,
+            class: MatchClass::Contains,
+            base_score: 0,
+        }
+    }
+}
+
+struct PreparedToken<'a> {
+    raw: &'a str,
+    mask: u32,
+    can_pinyin: bool,
+    matcher: TokenMatcher<'a>,
+}
+
+/// 在紧凑 `IndexStore` 上执行查询（无 Frecency 上下文的兼容入口）。
+#[cfg(test)]
 pub fn search(
     store: &IndexStore,
     gen: u64,
@@ -280,122 +443,745 @@ pub fn search(
     spec: SortSpec,
     exts: &[String],
 ) -> QueryResult {
-    let mut tokens = tokenize(query);
-    // 长 token 选择性更高（中文单字 3B、长词更稀有），放最前面能最快短路。
+    search_with_rank(
+        store,
+        gen,
+        query,
+        type_mask,
+        limit,
+        spec,
+        exts,
+        &RankContext::empty(),
+    )
+}
+
+/// 在紧凑 `IndexStore` 上执行查询，支持：
+/// - 唯一名去重池 + 32-bit `char_mask` 预过滤 + 中文拼音（全拼/首字母/多音字）；
+/// - 智能相关度排序（`MatchClass` + 路径深度权重 + `Frecency`）；
+/// - 零 `matched: Vec<usize>` 扩容的流式有界 Top-K 堆；
+/// - 仅对最终入选的 ≤ `limit` 条拼装完整路径与 UTF-16 高亮区间。
+pub struct SearchOptions<'a> {
+    pub query: &'a str,
+    pub type_mask: u32,
+    pub limit: usize,
+    pub spec: SortSpec,
+    pub exts: &'a [String],
+    pub mode: SearchMode,
+    pub now_sec: i64,
+    pub utc_offset_sec: i64,
+    pub rank_ctx: &'a RankContext,
+    pub within: Option<&'a [u32]>,
+    pub collect_matched: bool,
+    pub cancel: Option<&'a dyn Fn() -> bool>,
+    pub overlay: Option<&'a Overlay>,
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub fn search_with_rank(
+    store: &IndexStore,
+    gen: u64,
+    query: &str,
+    type_mask: u32,
+    limit: usize,
+    spec: SortSpec,
+    exts: &[String],
+    rank_ctx: &RankContext,
+) -> QueryResult {
+    let now_sec = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64);
+    search_with_options(
+        store,
+        gen,
+        &SearchOptions {
+            query,
+            type_mask,
+            limit,
+            spec,
+            exts,
+            mode: SearchMode::Primary,
+            now_sec,
+            utc_offset_sec: 0,
+            rank_ctx,
+            within: None,
+            collect_matched: false,
+            cancel: None,
+            overlay: None,
+        },
+    )
+}
+
+pub fn search_with_options(
+    store: &IndexStore,
+    gen: u64,
+    opts: &SearchOptions<'_>,
+) -> QueryResult {
+    let empty_cancelled = QueryResult {
+        hits: Vec::new(),
+        total_matched: 0,
+        matched_ids: None,
+        cancelled: true,
+    };
+    let is_cancelled = || opts.cancel.is_some_and(|f| f());
+
+    let parsed: ParsedQuery = parse_query(opts.query, opts.now_sec, opts.utc_offset_sec);
+
+    // SimilarOnly 模式下：无文件名词或 `'exact` 严格字面模式直接返回空。
+    if opts.mode == SearchMode::SimilarOnly
+        && (parsed.strict_literal || parsed.name_tokens.is_empty())
+    {
+        return QueryResult {
+            hits: Vec::new(),
+            total_matched: 0,
+            matched_ids: None,
+            cancelled: false,
+        };
+    }
+
+    // 保留原始词序供 `classify_primary` 与 `fuzzy` 判定 Exact / Prefix；
+    // 另建长度降序副本供 `prepared` 匹配器最快短路。
+    let orig_tokens = &parsed.name_tokens;
+    let mut tokens = parsed.name_tokens.clone();
     tokens.sort_by_key(|a| std::cmp::Reverse(a.len()));
 
-    // 防御直接调用 Rust API 时传入未归一化的后缀（如 "PDF" / ".pdf"）。
-    // 若已全部归一化（来自 FFI 边界），零分配直接借用；保留空串语义（非空列表中的空串不匹配任何文件）。
-    let normalized_owned: Vec<String>;
-    let exts: &[String] = if exts.iter().any(|e| {
-        e.starts_with('.')
-            || e.starts_with('*')
-            || e.ends_with('.')
-            || e.bytes()
-                .any(|b| b.is_ascii_uppercase() || b.is_ascii_whitespace())
-    }) {
-        normalized_owned = exts
-            .iter()
-            .map(|e| {
-                e.trim()
-                    .to_ascii_lowercase()
-                    .trim_start_matches(['*', '.'])
-                    .trim_end_matches('.')
-                    .to_string()
-            })
-            .collect();
-        &normalized_owned
+    // 空文件名词（或纯条件过滤）时，相关度排序自动回退到「最近修改优先」。
+    let effective_spec = if opts.spec.field == SortField::Relevance && tokens.is_empty() {
+        SortSpec::new(SortField::Mtime, false)
     } else {
-        exts
+        opts.spec
     };
 
-    let n = store.len();
-    let limit = limit.min(n);
+    // 合并 UI 分类掩码与语法 `type:` 掩码。
+    let effective_type_mask = if parsed.type_mask == 0 {
+        opts.type_mask
+    } else if opts.type_mask == KIND_ALL {
+        parsed.type_mask
+    } else {
+        opts.type_mask & parsed.type_mask
+    };
+
+    // 归一化外部传入后缀并与语法 `ext:` 合并。
+    let normalized_ui_exts: Vec<String> = opts
+        .exts
+        .iter()
+        .map(|e| {
+            e.trim()
+                .to_ascii_lowercase()
+                .trim_start_matches(['*', '.'])
+                .trim_end_matches('.')
+                .to_string()
+        })
+        .filter(|e| !e.is_empty())
+        .collect();
+
+    let both_exts_non_empty = !normalized_ui_exts.is_empty() && !parsed.exts.is_empty();
+    let effective_exts: Vec<String> = if normalized_ui_exts.is_empty() {
+        parsed.exts.clone()
+    } else if parsed.exts.is_empty() {
+        normalized_ui_exts
+    } else {
+        normalized_ui_exts
+            .into_iter()
+            .filter(|e| parsed.exts.contains(e))
+            .collect()
+    };
+
+    // UI 后缀与语法 `ext:` 均非空但交集为空，或 UI 显式传入空后缀时，直接返回空结果。
+    let has_empty_ui_ext = opts.exts.iter().any(|e| e.trim().is_empty());
+    if (both_exts_non_empty && effective_exts.is_empty())
+        || (has_empty_ui_ext && effective_exts.is_empty() && parsed.exts.is_empty())
+    {
+        return QueryResult {
+            hits: Vec::new(),
+            total_matched: 0,
+            matched_ids: None,
+            cancelled: false,
+        };
+    }
+
+    let dir_matches_vec: Option<Vec<bool>> = if parsed.dir_tokens.is_empty() {
+        None
+    } else {
+        let dir_finders: Vec<memmem::Finder<'_>> = parsed
+            .dir_tokens
+            .iter()
+            .map(|d| memmem::Finder::new(d.as_bytes()))
+            .collect();
+        Some(
+            (0..store.dir_count())
+                .map(|d| dir_tokens_match(store.dir_path(d as u32), &dir_finders))
+                .collect(),
+        )
+    };
+    let dir_matches = dir_matches_vec.as_deref();
+
+    let active_overlay = opts.overlay.filter(|ov| !ov.is_empty());
+    let n = opts.within.map_or(store.len(), <[u32]>::len);
+    let limit = opts.limit.min(store.len());
     let mut total_matched = 0usize;
-    let mut top = TopK::new(spec, limit, n);
+    let mut top = TopK::new(effective_spec, limit, store.len());
 
     if tokens.is_empty() {
-        for idx in 0..n {
-            if !pass_filters(store, idx, type_mask, exts) {
-                continue;
+        let mut chunk_start = 0usize;
+        while chunk_start < n {
+            if is_cancelled() {
+                return empty_cancelled;
             }
-            total_matched += 1;
-            top.push(store, idx, limit, spec.asc);
+            let chunk_end = (chunk_start + CHUNK_SIZE).min(n);
+            for pos in chunk_start..chunk_end {
+                let idx = opts.within.map_or(pos, |w| w[pos] as usize);
+                if !pass_entry_filters(
+                    store,
+                    idx,
+                    gen,
+                    effective_type_mask,
+                    &effective_exts,
+                    parsed.item_kind,
+                    parsed.size_range,
+                    parsed.mtime_range,
+                    dir_matches,
+                ) {
+                    continue;
+                }
+                if active_overlay.is_some_and(|ov| ov.is_overridden(&store.full_path(idx))) {
+                    continue;
+                }
+                total_matched += 1;
+                top.push(store, idx, limit, effective_spec.asc);
+            }
+            chunk_start = chunk_end;
         }
-        let chosen = top.into_sorted_indices();
-        let hits = chosen
+        let chosen = top.into_sorted_scored();
+        let mut scored_hits: Vec<(MatchClass, i32, SearchHit)> = chosen
             .into_iter()
-            .map(|idx| build_hit(store, idx, gen, Vec::new()))
+            .map(|(idx, class, score)| (class, score, build_hit(store, idx, gen, Vec::new())))
             .collect();
+        if let Some(ov) = active_overlay {
+            merge_overlay_hits(
+                &mut scored_hits,
+                &mut total_matched,
+                ov,
+                &parsed,
+                effective_type_mask,
+                &effective_exts,
+                orig_tokens,
+                opts.mode,
+                effective_spec,
+                opts.limit,
+                opts.rank_ctx,
+            );
+        }
+        let hits = scored_hits.into_iter().map(|(_, _, h)| h).collect();
         return QueryResult {
             hits,
             total_matched,
+            matched_ids: None,
+            cancelled: false,
         };
     }
 
-    let matchers: Vec<TokenMatcher<'_>> = tokens
+    let prepared: Vec<PreparedToken<'_>> = tokens
         .iter()
-        .map(|t| TokenMatcher::new(t.as_bytes()))
-        .collect();
-
-    if matchers.len() == 1 {
-        let m0 = &matchers[0];
-        for idx in 0..n {
-            if !pass_filters(store, idx, type_mask, exts) {
-                continue;
-            }
-            if m0.matches(store.name_lower(idx).as_bytes()) {
-                total_matched += 1;
-                top.push(store, idx, limit, spec.asc);
-            }
-        }
-    } else {
-        for idx in 0..n {
-            if !pass_filters(store, idx, type_mask, exts) {
-                continue;
-            }
-            let hay = store.name_lower(idx).as_bytes();
-            if matchers.iter().all(|m| m.matches(hay)) {
-                total_matched += 1;
-                top.push(store, idx, limit, spec.asc);
-            }
-        }
-    }
-
-    let chosen = top.into_sorted_indices();
-    if chosen.is_empty() {
-        return QueryResult {
-            hits: Vec::new(),
-            total_matched,
-        };
-    }
-
-    // 只对最终入选的 ≤ 200 条计算高亮区间。
-    let finders: Vec<memmem::Finder<'_>> = tokens
-        .iter()
-        .map(|t| memmem::Finder::new(t.as_bytes()))
-        .collect();
-
-    let hits = chosen
-        .into_iter()
-        .map(|idx| {
-            let lower = store.name_lower(idx);
-            let haystack = lower.as_bytes();
-            let mut ranges: Vec<MatchRange> = Vec::with_capacity(finders.len());
-            for finder in &finders {
-                let nlen = finder.needle().len();
-                for pos in finder.find_iter(haystack) {
-                    let (start, end) = byte_span_to_utf16(lower, pos, pos + nlen);
-                    ranges.push(MatchRange { start, end });
-                }
-            }
-            build_hit(store, idx, gen, merge_ranges(ranges))
+        .map(|t| PreparedToken {
+            raw: t.as_str(),
+            mask: char_mask(t),
+            can_pinyin: !parsed.strict_literal && t.bytes().all(|b| b.is_ascii_lowercase()),
+            matcher: TokenMatcher::new(t.as_bytes()),
         })
         .collect();
 
+    // 阶段一：在去重后的唯一名池上完成匹配。
+    // 当 `within` 候选集远小于唯一名池时，仅惰性求值 `within` 实际引用的 `name_id`，避免全池扫描。
+    let unique_count = store.unique_name_count();
+    let eval_name = |name_id: u32| -> NameMatchMeta {
+        let n_mask = store.unique_name_mask(name_id);
+        let p_mask = store.unique_name_pinyin_mask(name_id);
+        let name_lower = store.unique_name_lower(name_id);
+        let hay = name_lower.as_bytes();
+
+        let mut primary_matched = true;
+        let mut all_literal = true;
+        let mut any_pinyin_prefix = false;
+
+        for pt in &prepared {
+            let literal_possible = (n_mask & pt.mask) == pt.mask;
+            if literal_possible && pt.matcher.matches(hay) {
+                continue;
+            }
+            if pt.can_pinyin && (p_mask & pt.mask) == pt.mask {
+                if let Some(is_prefix) =
+                    match_token_in_spellings(store.unique_name_spellings(name_id), pt.raw)
+                {
+                    all_literal = false;
+                    if is_prefix {
+                        any_pinyin_prefix = true;
+                    }
+                    continue;
+                }
+            }
+            primary_matched = false;
+            break;
+        }
+
+        if opts.mode == SearchMode::Primary {
+            if primary_matched {
+                let (class, base_score) = if effective_spec.field == SortField::Relevance {
+                    classify_primary(name_lower, orig_tokens, all_literal, any_pinyin_prefix)
+                } else {
+                    (MatchClass::Contains, 0)
+                };
+                return NameMatchMeta {
+                    matched: true,
+                    class,
+                    base_score,
+                };
+            }
+            NameMatchMeta::default()
+        } else {
+            if primary_matched {
+                return NameMatchMeta::default();
+            }
+            let mask_ok = prepared.iter().all(|pt| (n_mask & pt.mask) == pt.mask);
+            if !mask_ok {
+                return NameMatchMeta::default();
+            }
+            if let Some((fuzzy_score, _)) = fuzzy_utf16_ranges(name_lower, name_lower, orig_tokens)
+            {
+                NameMatchMeta {
+                    matched: true,
+                    class: MatchClass::Fuzzy,
+                    base_score: fuzzy_score,
+                }
+            } else {
+                NameMatchMeta::default()
+            }
+        }
+    };
+
+    enum NameMatchTable {
+        Dense(Vec<NameMatchMeta>),
+        Sparse(FxHashMap<u32, NameMatchMeta>),
+    }
+    impl NameMatchTable {
+        #[inline]
+        fn get(&self, name_id: u32) -> NameMatchMeta {
+            match self {
+                NameMatchTable::Dense(v) => v[name_id as usize],
+                NameMatchTable::Sparse(m) => m.get(&name_id).copied().unwrap_or_default(),
+            }
+        }
+    }
+
+    let name_matches = if let Some(within) = opts.within.filter(|w| w.len() * 4 < unique_count) {
+        let mut map: FxHashMap<u32, NameMatchMeta> = FxHashMap::default();
+        map.reserve(within.len().min(4096));
+        let mut chunk_start = 0usize;
+        while chunk_start < within.len() {
+            if is_cancelled() {
+                return empty_cancelled;
+            }
+            let chunk_end = (chunk_start + CHUNK_SIZE).min(within.len());
+            for &doc_id in &within[chunk_start..chunk_end] {
+                let nid = store.entries[doc_id as usize].name_id;
+                map.entry(nid).or_insert_with(|| eval_name(nid));
+            }
+            chunk_start = chunk_end;
+        }
+        NameMatchTable::Sparse(map)
+    } else {
+        let mut vec_matches = vec![NameMatchMeta::default(); unique_count];
+        let mut u_start = 0usize;
+        while u_start < unique_count {
+            if is_cancelled() {
+                return empty_cancelled;
+            }
+            let u_end = (u_start + CHUNK_SIZE).min(unique_count);
+            for name_id in u_start..u_end {
+                vec_matches[name_id] = eval_name(name_id as u32);
+            }
+            u_start = u_end;
+        }
+        NameMatchTable::Dense(vec_matches)
+    };
+
+    let mut collected_ids: Option<Vec<u32>> = opts.collect_matched.then(Vec::new);
+
+    // 阶段二：按 16K 分块扫描条目（或 within 子集），每块边界检查取消标志。
+    let rank_ctx = opts.rank_ctx;
+    if effective_spec.field == SortField::Relevance || opts.mode == SearchMode::SimilarOnly {
+        let dir_count = store.dir_count();
+        let dir_bonuses: Vec<i32> = (0..dir_count)
+            .map(|d| path_bonus(store.dir_path(d as u32)))
+            .collect();
+        let dir_lens: Vec<usize> = (0..dir_count)
+            .map(|d| store.dir_path(d as u32).len() + 1)
+            .collect();
+
+        let frecency_dirs: FxHashSet<&str> = rank_ctx
+            .frecency
+            .keys()
+            .filter_map(|p| {
+                let (d, _) = crate::model::split_parent_name(p);
+                (!d.is_empty()).then_some(d)
+            })
+            .collect();
+        let dir_has_frecency: Vec<bool> = if frecency_dirs.is_empty() {
+            Vec::new()
+        } else {
+            (0..dir_count)
+                .map(|d| frecency_dirs.contains(store.dir_path(d as u32)))
+                .collect()
+        };
+
+        let mut chunk_start = 0usize;
+        while chunk_start < n {
+            if is_cancelled() {
+                return empty_cancelled;
+            }
+            let chunk_end = (chunk_start + CHUNK_SIZE).min(n);
+            for pos in chunk_start..chunk_end {
+                let idx = opts.within.map_or(pos, |w| w[pos] as usize);
+                if !pass_entry_filters(
+                    store,
+                    idx,
+                    gen,
+                    effective_type_mask,
+                    &effective_exts,
+                    parsed.item_kind,
+                    parsed.size_range,
+                    parsed.mtime_range,
+                    dir_matches,
+                ) {
+                    continue;
+                }
+                let entry = &store.entries[idx];
+                let nm = name_matches.get(entry.name_id);
+                if !nm.matched {
+                    continue;
+                }
+                if active_overlay.is_some_and(|ov| ov.is_overridden(&store.full_path(idx))) {
+                    continue;
+                }
+                total_matched += 1;
+                if let Some(ids) = collected_ids.as_mut() {
+                    if ids.len() < MAX_NARROW_IDS {
+                        ids.push(idx as u32);
+                    }
+                }
+                let pid = entry.parent_id as usize;
+                let freq = if !dir_has_frecency.is_empty() && dir_has_frecency[pid] {
+                    rank_ctx.frecency_bonus_for(&store.full_path(idx))
+                } else {
+                    0
+                };
+                let score = nm.base_score + dir_bonuses[pid] + freq;
+                let path_len = dir_lens[pid] + entry.name_len as usize;
+                top.push_ranked(store, idx, limit, false, nm.class, score, path_len);
+            }
+            chunk_start = chunk_end;
+        }
+    } else {
+        let mut chunk_start = 0usize;
+        while chunk_start < n {
+            if is_cancelled() {
+                return empty_cancelled;
+            }
+            let chunk_end = (chunk_start + CHUNK_SIZE).min(n);
+            for pos in chunk_start..chunk_end {
+                let idx = opts.within.map_or(pos, |w| w[pos] as usize);
+                if !pass_entry_filters(
+                    store,
+                    idx,
+                    gen,
+                    effective_type_mask,
+                    &effective_exts,
+                    parsed.item_kind,
+                    parsed.size_range,
+                    parsed.mtime_range,
+                    dir_matches,
+                ) {
+                    continue;
+                }
+                let name_id = store.entries[idx].name_id;
+                if !name_matches.get(name_id).matched {
+                    continue;
+                }
+                if active_overlay.is_some_and(|ov| ov.is_overridden(&store.full_path(idx))) {
+                    continue;
+                }
+                total_matched += 1;
+                if let Some(ids) = collected_ids.as_mut() {
+                    if ids.len() < MAX_NARROW_IDS {
+                        ids.push(idx as u32);
+                    }
+                }
+                top.push(store, idx, limit, effective_spec.asc);
+            }
+            chunk_start = chunk_end;
+        }
+    }
+
+    if let Some(ids) = collected_ids.as_ref() {
+        if ids.len() >= MAX_NARROW_IDS {
+            collected_ids = None;
+        }
+    }
+
+    let chosen = top.into_sorted_scored();
+    let finders: Vec<(&str, memmem::Finder<'_>)> = tokens
+        .iter()
+        .map(|t| (t.as_str(), memmem::Finder::new(t.as_bytes())))
+        .collect();
+
+    let mut scored_hits: Vec<(MatchClass, i32, SearchHit)> = chosen
+        .into_iter()
+        .map(|(idx, class, score)| {
+            let lower = store.name_lower(idx);
+            let orig = store.name(idx);
+            if opts.mode == SearchMode::SimilarOnly {
+                let ranges = fuzzy_utf16_ranges(orig, lower, orig_tokens)
+                    .map(|(_, r)| merge_ranges(r))
+                    .unwrap_or_default();
+                return (class, score, build_hit(store, idx, gen, ranges));
+            }
+            let ranges = compute_primary_ranges(orig, lower, &finders, parsed.strict_literal);
+            (class, score, build_hit(store, idx, gen, ranges))
+        })
+        .collect();
+
+    if let Some(ov) = active_overlay {
+        merge_overlay_hits(
+            &mut scored_hits,
+            &mut total_matched,
+            ov,
+            &parsed,
+            effective_type_mask,
+            &effective_exts,
+            orig_tokens,
+            opts.mode,
+            effective_spec,
+            opts.limit,
+            opts.rank_ctx,
+        );
+    }
+
+    let hits = scored_hits.into_iter().map(|(_, _, h)| h).collect();
     QueryResult {
         hits,
         total_matched,
+        matched_ids: collected_ids,
+        cancelled: false,
+    }
+}
+
+fn compute_primary_ranges(
+    orig: &str,
+    lower: &str,
+    finders: &[(&str, memmem::Finder<'_>)],
+    strict_literal: bool,
+) -> Vec<MatchRange> {
+    let haystack = lower.as_bytes();
+    let mut ranges: Vec<MatchRange> = Vec::with_capacity(finders.len());
+    for (token, finder) in finders {
+        let nlen = finder.needle().len();
+        let mut found_literal = false;
+        for pos in finder.find_iter(haystack) {
+            found_literal = true;
+            let (start, end) = byte_span_to_utf16(orig, pos, pos + nlen);
+            ranges.push(MatchRange { start, end });
+        }
+        if !found_literal && !strict_literal && token.bytes().all(|b| b.is_ascii_lowercase()) {
+            for (sb, eb) in pinyin_match_byte_spans(orig, token) {
+                let (start, end) = byte_span_to_utf16(orig, sb, eb);
+                ranges.push(MatchRange { start, end });
+            }
+        }
+    }
+    merge_ranges(ranges)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn merge_overlay_hits(
+    scored_hits: &mut Vec<(MatchClass, i32, SearchHit)>,
+    total_matched: &mut usize,
+    overlay: &Overlay,
+    parsed: &ParsedQuery,
+    type_mask: u32,
+    exts: &[String],
+    tokens: &[String],
+    mode: SearchMode,
+    spec: SortSpec,
+    limit: usize,
+    rank_ctx: &RankContext,
+) {
+    let dir_finders: Vec<memmem::Finder<'_>> = parsed
+        .dir_tokens
+        .iter()
+        .map(|d| memmem::Finder::new(d.as_bytes()))
+        .collect();
+    let finders: Vec<(&str, memmem::Finder<'_>)> = tokens
+        .iter()
+        .map(|t| (t.as_str(), memmem::Finder::new(t.as_bytes())))
+        .collect();
+
+    let mut extra: Vec<(MatchClass, i32, SearchHit)> = Vec::new();
+    for ov_entry in overlay.added_entries() {
+        if !pass_overlay_filters(ov_entry, parsed, type_mask, exts, &dir_finders) {
+            continue;
+        }
+        let (matched, class, base_score, ranges) =
+            match_overlay_name(ov_entry, tokens, &finders, parsed.strict_literal, mode);
+        if !matched {
+            continue;
+        }
+        *total_matched += 1;
+        let (dir_p, _) = crate::model::split_parent_name(&ov_entry.path);
+        let score = base_score + path_bonus(dir_p) + rank_ctx.frecency_bonus_for(&ov_entry.path);
+        extra.push((
+            class,
+            score,
+            SearchHit {
+                name: ov_entry.name.clone(),
+                path: ov_entry.path.clone(),
+                kind: ov_entry.kind,
+                size: ov_entry.size,
+                mtime: ov_entry.mtime,
+                verified: true,
+                failed: false,
+                ranges,
+            },
+        ));
+    }
+
+    if extra.is_empty() {
+        return;
+    }
+
+    scored_hits.extend(extra);
+    if spec.field == SortField::Relevance || mode == SearchMode::SimilarOnly {
+        scored_hits.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| b.1.cmp(&a.1))
+                .then_with(|| a.2.path.len().cmp(&b.2.path.len()))
+                .then_with(|| a.2.path.cmp(&b.2.path))
+        });
+    } else {
+        scored_hits.sort_by(|a, b| {
+            let ord = match spec.field {
+                SortField::Mtime => a.2.mtime.cmp(&b.2.mtime),
+                SortField::Size => a.2.size.cmp(&b.2.size),
+                _ => a
+                    .2
+                    .name
+                    .to_ascii_lowercase()
+                    .cmp(&b.2.name.to_ascii_lowercase()),
+            };
+            let ordered = if spec.asc { ord } else { ord.reverse() };
+            ordered.then_with(|| a.2.path.cmp(&b.2.path))
+        });
+    }
+    scored_hits.truncate(limit);
+}
+
+fn pass_overlay_filters(
+    e: &OverlayEntry,
+    parsed: &ParsedQuery,
+    type_mask: u32,
+    exts: &[String],
+    dir_finders: &[memmem::Finder<'_>],
+) -> bool {
+    if type_mask != KIND_ALL && (e.kind & type_mask) == 0 {
+        return false;
+    }
+    match parsed.item_kind {
+        Some(ItemKindFilter::Folder) if (e.kind & KIND_FOLDER) == 0 => return false,
+        Some(ItemKindFilter::File) if (e.kind & KIND_FOLDER) != 0 => return false,
+        _ => {}
+    }
+    if !dir_finders.is_empty() {
+        let (dir_p, _) = crate::model::split_parent_name(&e.path);
+        if !dir_tokens_match(dir_p, dir_finders) {
+            return false;
+        }
+    }
+    if !exts.is_empty() {
+        if (e.kind & KIND_FOLDER) != 0 {
+            return false;
+        }
+        let bytes = e.name_lower.as_bytes();
+        let ok = exts.iter().any(|ext| {
+            let n = ext.len();
+            n > 0 && bytes.len() > n && bytes[bytes.len() - n - 1] == b'.' && e.name_lower.ends_with(ext.as_str())
+        });
+        if !ok {
+            return false;
+        }
+    }
+    if let Some((min_s, max_s)) = parsed.size_range {
+        if (e.kind & KIND_FOLDER) != 0 || e.size < min_s || e.size > max_s {
+            return false;
+        }
+    }
+    if let Some((st, et)) = parsed.mtime_range {
+        if e.mtime < st || e.mtime >= et {
+            return false;
+        }
+    }
+    true
+}
+
+fn match_overlay_name(
+    e: &OverlayEntry,
+    tokens: &[String],
+    finders: &[(&str, memmem::Finder<'_>)],
+    strict_literal: bool,
+    mode: SearchMode,
+) -> (bool, MatchClass, i32, Vec<MatchRange>) {
+    if tokens.is_empty() {
+        return (true, MatchClass::Contains, 0, Vec::new());
+    }
+    let hay = e.name_lower.as_bytes();
+    let mut all_literal = true;
+    let mut any_pinyin_prefix = false;
+    let mut primary_matched = true;
+    let sp = if !strict_literal {
+        spellings(&e.name_lower)
+    } else {
+        Vec::new()
+    };
+    for (tok, finder) in finders {
+        if finder.find(hay).is_some() {
+            continue;
+        }
+        if !strict_literal && tok.bytes().all(|b| b.is_ascii_lowercase()) {
+            if let Some(is_pref) = match_token_in_spellings(sp.iter().map(String::as_str), tok) {
+                all_literal = false;
+                if is_pref {
+                    any_pinyin_prefix = true;
+                }
+                continue;
+            }
+        }
+        primary_matched = false;
+        break;
+    }
+
+    if mode == SearchMode::Primary {
+        if !primary_matched {
+            return (false, MatchClass::Contains, 0, Vec::new());
+        }
+        let (class, base) = classify_primary(&e.name_lower, tokens, all_literal, any_pinyin_prefix);
+        let ranges = compute_primary_ranges(&e.name, &e.name_lower, finders, strict_literal);
+        (true, class, base, ranges)
+    } else {
+        if primary_matched {
+            return (false, MatchClass::Fuzzy, 0, Vec::new());
+        }
+        match fuzzy_utf16_ranges(&e.name, &e.name_lower, tokens) {
+            Some((sc, ranges)) => (true, MatchClass::Fuzzy, sc, merge_ranges(ranges)),
+            None => (false, MatchClass::Fuzzy, 0, Vec::new()),
+        }
     }
 }
 
@@ -706,5 +1492,414 @@ mod tests {
                 assert_eq!(got, &full_names[..limit]);
             }
         }
+    }
+
+    #[test]
+    fn pinyin_search_highlights_and_mixed_terms() {
+        let store = build_store(&[
+            ("/storage/Users/currentUser/Documents/2026年度报告.docx", KIND_DOCUMENT, 100, 500),
+            ("/storage/Users/currentUser/Documents/银行流水.xlsx", KIND_DOCUMENT, 200, 400),
+            ("/storage/Users/currentUser/Documents/bg.png", KIND_IMAGE, 50, 300),
+        ]);
+
+        // 全拼 & 首字母 & 多音字
+        let r_full = search_default(&store, "baogao", KIND_ALL, 10, SortSpec::new(SortField::Relevance, false));
+        assert_eq!(r_full.hits.len(), 1);
+        assert_eq!(r_full.hits[0].name, "2026年度报告.docx");
+
+        // 混搜 "2026 bg" 命中 "2026年度报告.docx" 并高亮 "2026" 和 "报告"
+        let r_mix = search_default(&store, "2026 bg", KIND_ALL, 10, SortSpec::new(SortField::Relevance, false));
+        assert_eq!(r_mix.hits.len(), 1);
+        assert_eq!(r_mix.hits[0].name, "2026年度报告.docx");
+        let ranges: Vec<(usize, usize)> = r_mix.hits[0].ranges.iter().map(|r| (r.start, r.end)).collect();
+        assert_eq!(ranges, vec![(0, 4), (6, 8)]);
+
+        // 多音字 "银行"
+        let r_yh = search_default(&store, "yinhang", KIND_ALL, 10, SortSpec::new(SortField::Relevance, false));
+        let r_yx = search_default(&store, "yinxing", KIND_ALL, 10, SortSpec::new(SortField::Relevance, false));
+        assert_eq!(r_yh.hits.len(), 1);
+        assert_eq!(r_yx.hits.len(), 1);
+
+        // 字面命中 bg.png 排在拼音命中 2026年度报告.docx 之前
+        let r_bg = search_default(&store, "bg", KIND_ALL, 10, SortSpec::new(SortField::Relevance, false));
+        assert_eq!(r_bg.hits[0].name, "bg.png");
+    }
+
+    #[test]
+    fn relevance_hierarchy_frecency_and_empty_fallback() {
+        let store = build_store(&[
+            ("/a/b/c/d/e/f/g/2025_report_old.pdf", KIND_DOCUMENT, 10, 100),
+            ("/storage/Users/currentUser/Desktop/report.pdf", KIND_DOCUMENT, 10, 200),
+            ("/storage/Users/currentUser/Documents/report_v2.pdf", KIND_DOCUMENT, 10, 300),
+            ("/storage/Users/currentUser/Download/report.pdf", KIND_DOCUMENT, 10, 400),
+        ]);
+
+        // 空查询在 Relevance 下回退到 Mtime 降序
+        let empty = search_default(&store, "", KIND_ALL, 10, SortSpec::new(SortField::Relevance, false));
+        assert_eq!(empty.hits[0].mtime, 400);
+
+        // 给 Download/report.pdf 加极高 Frecency，它和 Desktop/report.pdf 同为 Exact，应击败后者
+        let mut frec = rustc_hash::FxHashMap::default();
+        frec.insert("/storage/Users/currentUser/Download/report.pdf".to_string(), 5.0);
+        let ctx = RankContext { frecency: frec };
+        let res = search_with_rank(
+            &store,
+            0,
+            "report",
+            KIND_ALL,
+            10,
+            SortSpec::new(SortField::Relevance, false),
+            &[],
+            &ctx,
+        );
+        assert_eq!(res.hits[0].path, "/storage/Users/currentUser/Download/report.pdf");
+        assert_eq!(res.hits[1].path, "/storage/Users/currentUser/Desktop/report.pdf");
+        assert_eq!(res.hits[2].name, "report_v2.pdf");
+        assert_eq!(res.hits[3].name, "2025_report_old.pdf");
+    }
+
+    #[test]
+    fn memory_budget_200k_entries() {
+        let mut b = IndexBuilder::with_capacity(200_000);
+        // 模拟真实桌面分布：大量重复常见文件名 + 部分中文文件名
+        let templates = ["index.ts", "README.md", "package.json", "年度报告.docx", "项目进度_v2.xlsx", "架构设计方案.pdf"];
+        for i in 0..200_000usize {
+            let dir = format!("/storage/Users/currentUser/Work/proj_{}", i / 20);
+            let name = if i % 5 == 0 {
+                format!("{}_{}", i % 5000, templates[i % templates.len()])
+            } else {
+                templates[i % templates.len()].to_string()
+            };
+            b.push_path(&format!("{dir}/{name}"), KIND_DOCUMENT, i as u64, 1_700_000_000);
+        }
+        let store = b.finish();
+        let bytes = store.approx_heap_bytes();
+        // 20 万条含去重名池 + char_mask + 拼音索引，总堆内存应控制在 ≤ 21 MB（旧版约 16MB，增量 ≤ +5MB）
+        assert!(
+            bytes <= 21 * 1024 * 1024,
+            "200k IndexStore heap too large: {} bytes ({:.2} MB)",
+            bytes,
+            bytes as f64 / (1024.0 * 1024.0)
+        );
+    }
+
+    #[test]
+    fn unified_syntax_and_similar_only_exclusion() {
+        let now = 1_760_000_000i64;
+        let store = build_store(&[
+            ("/docs/q4/report.pdf", KIND_DOCUMENT, 20 * 1024 * 1024, now - 3600),
+            ("/docs/q4/AnnualReport.docx", KIND_DOCUMENT, 5 * 1024 * 1024, now - 86400 * 10),
+            ("/images/photo.png", KIND_IMAGE, 2 * 1024 * 1024, now - 100),
+            ("/docs/报告.docx", KIND_DOCUMENT, 1024, now - 100),
+            ("/docs/folder_only", KIND_FOLDER, 0, now - 100),
+        ]);
+
+        // ext + size + dm + dir/name
+        let r = search_with_options(
+            &store,
+            0,
+            &SearchOptions {
+                query: "docs/report ext:pdf size:>10mb dm:7d",
+                type_mask: KIND_ALL,
+                limit: 10,
+                spec: SortSpec::new(SortField::Relevance, false),
+                exts: &[],
+                mode: SearchMode::Primary,
+                now_sec: now,
+                utc_offset_sec: 0,
+                rank_ctx: &RankContext::empty(),
+                within: None,
+                collect_matched: false,
+                cancel: None,
+                overlay: None,
+            },
+        );
+        assert_eq!(names(&r), vec!["report.pdf"]);
+
+        // 'exact 关闭拼音
+        let r_strict = search_with_options(
+            &store,
+            0,
+            &SearchOptions {
+                query: "'baogao",
+                type_mask: KIND_ALL,
+                limit: 10,
+                spec: SortSpec::new(SortField::Relevance, false),
+                exts: &[],
+                mode: SearchMode::Primary,
+                now_sec: now,
+                utc_offset_sec: 0,
+                rank_ctx: &RankContext::empty(),
+                within: None,
+                collect_matched: false,
+                cancel: None,
+                overlay: None,
+            },
+        );
+        assert!(r_strict.hits.is_empty());
+
+        // SimilarOnly ("rprt") 命中 report.pdf 与 AnnualReport.docx
+        let r_sim = search_with_options(
+            &store,
+            0,
+            &SearchOptions {
+                query: "rprt",
+                type_mask: KIND_ALL,
+                limit: 10,
+                spec: SortSpec::new(SortField::Relevance, false),
+                exts: &[],
+                mode: SearchMode::SimilarOnly,
+                now_sec: now,
+                utc_offset_sec: 0,
+                rank_ctx: &RankContext::empty(),
+                within: None,
+                collect_matched: false,
+                cancel: None,
+                overlay: None,
+            },
+        );
+        assert_eq!(names(&r_sim), vec!["report.pdf", "AnnualReport.docx"]);
+
+        // SimilarOnly ("rep") 严格排除 Primary 已命中的 report.pdf / AnnualReport.docx，只保留跳字命中的 r_e_p.txt
+        let store2 = build_store(&[
+            ("/docs/report.pdf", KIND_DOCUMENT, 10, now),
+            ("/docs/r_e_p.txt", KIND_DOCUMENT, 10, now),
+        ]);
+        let r_sim2 = search_with_options(
+            &store2,
+            0,
+            &SearchOptions {
+                query: "rep",
+                type_mask: KIND_ALL,
+                limit: 10,
+                spec: SortSpec::new(SortField::Relevance, false),
+                exts: &[],
+                mode: SearchMode::SimilarOnly,
+                now_sec: now,
+                utc_offset_sec: 0,
+                rank_ctx: &RankContext::empty(),
+                within: None,
+                collect_matched: false,
+                cancel: None,
+                overlay: None,
+            },
+        );
+        assert_eq!(names(&r_sim2), vec!["r_e_p.txt"]);
+    }
+
+    #[test]
+    fn incremental_narrowing_matches_full_scan_and_cancellation_aborts() {
+        let store = build_store(&[
+            ("/a/project_alpha.rs", KIND_DOCUMENT, 10, 100),
+            ("/a/project_beta.rs", KIND_DOCUMENT, 20, 200),
+            ("/a/profile.txt", KIND_DOCUMENT, 30, 300),
+            ("/a/pro_notes.md", KIND_DOCUMENT, 40, 400),
+        ]);
+
+        let first = search_with_options(
+            &store,
+            0,
+            &SearchOptions {
+                query: "pro",
+                type_mask: KIND_ALL,
+                limit: 10,
+                spec: SortSpec::new(SortField::Relevance, false),
+                exts: &[],
+                mode: SearchMode::Primary,
+                now_sec: 1000,
+                utc_offset_sec: 0,
+                rank_ctx: &RankContext::empty(),
+                within: None,
+                collect_matched: true,
+                cancel: None,
+                overlay: None,
+            },
+        );
+        let within = first.matched_ids.expect("should collect matched ids");
+
+        let narrowed = search_with_options(
+            &store,
+            0,
+            &SearchOptions {
+                query: "project",
+                type_mask: KIND_ALL,
+                limit: 10,
+                spec: SortSpec::new(SortField::Relevance, false),
+                exts: &[],
+                mode: SearchMode::Primary,
+                now_sec: 1000,
+                utc_offset_sec: 0,
+                rank_ctx: &RankContext::empty(),
+                within: Some(&within),
+                collect_matched: false,
+                cancel: None,
+                overlay: None,
+            },
+        );
+        let full = search_with_options(
+            &store,
+            0,
+            &SearchOptions {
+                query: "project",
+                type_mask: KIND_ALL,
+                limit: 10,
+                spec: SortSpec::new(SortField::Relevance, false),
+                exts: &[],
+                mode: SearchMode::Primary,
+                now_sec: 1000,
+                utc_offset_sec: 0,
+                rank_ctx: &RankContext::empty(),
+                within: None,
+                collect_matched: false,
+                cancel: None,
+                overlay: None,
+            },
+        );
+        assert_eq!(names(&narrowed), names(&full));
+        assert_eq!(narrowed.total_matched, full.total_matched);
+
+        // 取消标志置位立即中止
+        let cancelled = search_with_options(
+            &store,
+            0,
+            &SearchOptions {
+                query: "pro",
+                type_mask: KIND_ALL,
+                limit: 10,
+                spec: SortSpec::new(SortField::Relevance, false),
+                exts: &[],
+                mode: SearchMode::Primary,
+                now_sec: 1000,
+                utc_offset_sec: 0,
+                rank_ctx: &RankContext::empty(),
+                within: None,
+                collect_matched: false,
+                cancel: Some(&|| true),
+                overlay: None,
+            },
+        );
+        assert!(cancelled.cancelled);
+        assert!(cancelled.hits.is_empty());
+    }
+
+    #[test]
+    fn overlay_hides_removed_and_merges_added_into_search() {
+        let store = build_store(&[
+            ("/docs/old_report.pdf", KIND_DOCUMENT, 10, 100),
+            ("/docs/keep_report.pdf", KIND_DOCUMENT, 20, 200),
+        ]);
+        let mut ov = Overlay::new();
+        ov.record_removed("/docs/old_report.pdf");
+        ov.record_added("/docs/new_report.pdf".to_string(), KIND_DOCUMENT, 30, 300);
+
+        let res = search_with_options(
+            &store,
+            0,
+            &SearchOptions {
+                query: "report",
+                type_mask: KIND_ALL,
+                limit: 10,
+                spec: SortSpec::new(SortField::Mtime, false),
+                exts: &[],
+                mode: SearchMode::Primary,
+                now_sec: 1000,
+                utc_offset_sec: 0,
+                rank_ctx: &RankContext::empty(),
+                within: None,
+                collect_matched: false,
+                cancel: None,
+                overlay: Some(&ov),
+            },
+        );
+        assert_eq!(names(&res), vec!["new_report.pdf", "keep_report.pdf"]);
+        assert_eq!(res.total_matched, 2);
+    }
+
+    #[test]
+    fn overlay_merge_preserves_primary_relevance_order() {
+        let store = build_store(&[
+            ("/docs/report.pdf", KIND_DOCUMENT, 10, 100),
+            ("/docs/report_2026.pdf", KIND_DOCUMENT, 10, 100),
+            ("/docs/annual_report.pdf", KIND_DOCUMENT, 10, 100),
+        ]);
+        let mut ov = Overlay::new();
+        ov.record_added("/docs/my_report_copy.pdf".to_string(), KIND_DOCUMENT, 10, 200);
+
+        let res = search_with_options(
+            &store,
+            0,
+            &SearchOptions {
+                query: "report",
+                type_mask: KIND_ALL,
+                limit: 10,
+                spec: SortSpec::new(SortField::Relevance, false),
+                exts: &[],
+                mode: SearchMode::Primary,
+                now_sec: 1000,
+                utc_offset_sec: 0,
+                rank_ctx: &RankContext::empty(),
+                within: None,
+                collect_matched: false,
+                cancel: None,
+                overlay: Some(&ov),
+            },
+        );
+        let got = names(&res);
+        assert_eq!(got[0], "report.pdf", "Exact primary hit must stay first after overlay merge");
+        assert_eq!(got[1], "report_2026.pdf", "Prefix primary hit must stay before Contains overlay hit");
+    }
+
+    #[test]
+    fn empty_ext_intersection_returns_empty() {
+        let store = build_store(&[
+            ("/docs/a.pdf", KIND_DOCUMENT, 10, 100),
+            ("/docs/b.docx", KIND_DOCUMENT, 10, 100),
+        ]);
+        let ui_exts = vec!["pdf".to_string()];
+        let res = search(
+            &store,
+            0,
+            "ext:docx",
+            KIND_ALL,
+            10,
+            SortSpec::new(SortField::Relevance, false),
+            &ui_exts,
+        );
+        assert_eq!(res.total_matched, 0);
+        assert!(res.hits.is_empty());
+    }
+
+    #[test]
+    fn multi_token_exact_and_prefix_respect_query_order() {
+        let store = build_store(&[
+            ("/docs/q4 report.pdf", KIND_DOCUMENT, 10, 100),
+            ("/docs/report q4.pdf", KIND_DOCUMENT, 10, 100),
+            ("/docs/q4 report draft.pdf", KIND_DOCUMENT, 10, 100),
+        ]);
+        let res = search(
+            &store,
+            0,
+            "q4 report",
+            KIND_ALL,
+            10,
+            SortSpec::new(SortField::Relevance, false),
+            &[],
+        );
+        let got = names(&res);
+        assert_eq!(got[0], "q4 report.pdf", "exact multi-token match in query order must rank #1");
+        assert_eq!(got[1], "q4 report draft.pdf", "prefix matching first query token must beat non-prefix");
+    }
+
+    #[test]
+    fn size_lt_zero_and_dm_huge_do_not_match_or_panic() {
+        let store = build_store(&[
+            ("/docs/empty.txt", KIND_DOCUMENT, 0, 100),
+            ("/docs/nonempty.txt", KIND_DOCUMENT, 10, 100),
+        ]);
+        let res = search(&store, 0, "size:<0", KIND_ALL, 10, SortSpec::new(SortField::Name, true), &[]);
+        assert_eq!(res.total_matched, 0);
+
+        let res_dm = search(&store, 0, "dm:9999999999999999d", KIND_ALL, 10, SortSpec::new(SortField::Name, true), &[]);
+        assert_eq!(res_dm.total_matched, 0);
     }
 }

@@ -1,12 +1,18 @@
+use crate::frecency::{FrecencyStore, FRECENCY_FILE};
 use crate::hydrate::Hydrated;
 use crate::index::{FileIndex, IndexSnapshot};
-use crate::query::{QueryResult, SortSpec};
+use crate::model::IndexStore;
+use crate::overlay::Overlay;
+use crate::query::{QueryResult, SearchOptions, SortField, SortSpec};
+use crate::query_parser::SearchMode;
+use crate::rank::RankContext;
 use crate::scanner::ScanJob;
 use crate::snapshot;
 use crate::treemap::{self, Metric, TreemapCache, TreemapResult};
 use parking_lot::{Mutex, RwLock};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 /// 快照落盘的最小间隔（非 force 时节流）。
 const SNAPSHOT_MIN_INTERVAL_MS: u64 = 10_000;
@@ -18,6 +24,30 @@ struct EngineConfig {
     exclude_names: Vec<String>,
     exclude_paths: Vec<String>,
     cache_dir: String,
+}
+
+struct NarrowCacheEntry {
+    index: Weak<IndexStore>,
+    query: String,
+    type_mask: u32,
+    exts: Vec<String>,
+    ids: Arc<Vec<u32>>,
+}
+
+fn can_narrow_query(q: &str) -> bool {
+    let t = q.trim();
+    !t.is_empty() && !t.contains([':', '*', '\'', '/', '\\', '"'])
+}
+
+fn can_store_narrow(q: &str) -> bool {
+    can_narrow_query(q)
+        && q.split_whitespace()
+            .all(|w| !w.is_ascii() || w.len() >= 3)
+}
+
+fn refines_query(prev: &str, next: &str) -> bool {
+    let p = prev.trim();
+    !p.is_empty() && next.trim_start().starts_with(p)
 }
 
 /// 搜索引擎门面：持有扫描根目录、索引与扫描配置，编排扫描 / 查询 / 水合 / 落盘。
@@ -36,6 +66,12 @@ pub struct SearchEngine {
     /// Treemap 聚合树缓存。只在换代 / 校准进度跨桶 / 根目录变化时重建；
     /// Resize、下钻、切 metric / max_depth 全部命中缓存。
     treemap_cache: Mutex<Option<TreemapCache>>,
+    frecency: Mutex<FrecencyStore>,
+    frecency_path: RwLock<Option<PathBuf>>,
+    frecency_save_seq: AtomicU64,
+    overlay: RwLock<Overlay>,
+    latest_search_seq: AtomicU64,
+    narrow_cache: Mutex<Option<NarrowCacheEntry>>,
 }
 
 impl SearchEngine {
@@ -49,6 +85,78 @@ impl SearchEngine {
             saved_persist_version: AtomicU64::new(0),
             saved_config_hash: AtomicU64::new(0),
             treemap_cache: Mutex::new(None),
+            frecency: Mutex::new(FrecencyStore::default()),
+            frecency_path: RwLock::new(None),
+            frecency_save_seq: AtomicU64::new(0),
+            overlay: RwLock::new(Overlay::new()),
+            latest_search_seq: AtomicU64::new(0),
+            narrow_cache: Mutex::new(None),
+        }
+    }
+
+    pub fn set_frecency_dir(&self, files_dir: &str) {
+        if files_dir.is_empty() {
+            return;
+        }
+        let path = std::path::Path::new(files_dir).join(FRECENCY_FILE);
+        let now_sec = Self::now_ms() / 1000;
+        let loaded = FrecencyStore::load_file(&path, now_sec);
+        {
+            let mut guard = self.frecency.lock();
+            if guard.len() == 0 {
+                *guard = loaded;
+            }
+        }
+        *self.frecency_path.write() = Some(path);
+    }
+
+    pub fn record_visit(self: &Arc<Self>, path: &str, is_dir: bool) {
+        let now_sec = Self::now_ms() / 1000;
+        let changed = self.frecency.lock().record(path, is_dir, now_sec);
+        if changed {
+            self.schedule_frecency_save();
+        }
+    }
+
+    pub fn set_frecency_enabled(self: &Arc<Self>, enabled: bool) {
+        let mut guard = self.frecency.lock();
+        if guard.is_enabled() == enabled {
+            return;
+        }
+        guard.set_enabled(enabled);
+        drop(guard);
+        self.schedule_frecency_save();
+    }
+
+    pub fn clear_frecency(self: &Arc<Self>) {
+        self.frecency.lock().clear();
+        self.schedule_frecency_save();
+    }
+
+    fn schedule_frecency_save(self: &Arc<Self>) {
+        if self.frecency_path.read().is_none() {
+            return;
+        }
+        let seq = self.frecency_save_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        let me = Arc::clone(self);
+        let _ = std::thread::Builder::new()
+            .name("filesearch-frecency".to_string())
+            .spawn(move || {
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                if me.frecency_save_seq.load(Ordering::Acquire) != seq {
+                    return;
+                }
+                me.flush_frecency_sync();
+            });
+    }
+
+    pub fn flush_frecency_sync(&self) {
+        let Some(path) = self.frecency_path.read().clone() else {
+            return;
+        };
+        let snapshot = self.frecency.lock().clone();
+        if let Err(err) = snapshot.save_file(&path) {
+            crate::log_warn!("frecency save failed: {err}");
         }
     }
 
@@ -83,6 +191,7 @@ impl SearchEngine {
             self.restore_snapshot(&cfg);
         }
 
+        let overlay_seq_at_start = self.overlay.read().seq();
         let gen = self.index.begin_generation();
         let job = ScanJob::new(
             cfg.roots,
@@ -91,12 +200,15 @@ impl SearchEngine {
             Arc::clone(&self.index),
             gen,
         );
-        // 阶段 1 命名空间完成立刻落一次盘（防中途退出白扫）；
+        // 阶段 1 命名空间完成立刻裁剪扫描前旧 Overlay 并落一次盘；
         // 阶段 2 元数据校准完成再补落一次盘（force=true，确保真实 mtime/size 持久化）。
         let me_ns = Arc::clone(self);
         let me_cal = Arc::clone(self);
         let job = job.with_callbacks(
-            Box::new(move || me_ns.save_snapshot(false)),
+            Box::new(move || {
+                me_ns.overlay.write().prune_before(overlay_seq_at_start);
+                me_ns.save_snapshot(false);
+            }),
             Box::new(move || me_cal.save_snapshot(true)),
         );
         if let Err(err) = job.spawn() {
@@ -259,6 +371,7 @@ impl SearchEngine {
 
     /// 同步落盘（供 `flushSnapshot` 在应用退后台前调用，无变更时 O(1) 直接跳过）。
     pub fn flush_snapshot_sync(&self) {
+        self.flush_frecency_sync();
         {
             let cfg = self.config.read();
             if cfg.cache_dir.is_empty() || !self.has_unsaved_changes(&cfg) {
@@ -271,6 +384,7 @@ impl SearchEngine {
         }
     }
 
+    #[cfg(test)]
     pub fn search(
         &self,
         query: &str,
@@ -279,7 +393,112 @@ impl SearchEngine {
         spec: SortSpec,
         exts: &[String],
     ) -> (QueryResult, IndexSnapshot) {
-        self.index.search(query, type_mask, limit, spec, exts)
+        self.search_with_mode(query, type_mask, limit, spec, exts, SearchMode::Primary, 0)
+    }
+
+    pub fn bump_search_seq(&self, seq: u64) {
+        self.latest_search_seq.fetch_max(seq, Ordering::AcqRel);
+    }
+
+    pub fn refresh_dir(&self, dir_path: &str) -> bool {
+        let store = self.index.current_store();
+        let changed = self.overlay.write().refresh_dir(dir_path, &store);
+        if changed {
+            self.index.bump_revision();
+        }
+        changed
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_with_mode(
+        &self,
+        query: &str,
+        type_mask: u32,
+        limit: usize,
+        spec: SortSpec,
+        exts: &[String],
+        mode: SearchMode,
+        utc_offset_sec: i64,
+    ) -> (QueryResult, IndexSnapshot) {
+        self.search_with_seq(query, type_mask, limit, spec, exts, mode, utc_offset_sec, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_with_seq(
+        &self,
+        query: &str,
+        type_mask: u32,
+        limit: usize,
+        spec: SortSpec,
+        exts: &[String],
+        mode: SearchMode,
+        utc_offset_sec: i64,
+        seq: Option<u64>,
+    ) -> (QueryResult, IndexSnapshot) {
+        let (store, gen, snap) = self.index.store_with_snapshot();
+        let now_sec = (Self::now_ms() / 1000) as i64;
+        let ctx = if (spec.field == SortField::Relevance || mode == SearchMode::SimilarOnly)
+            && !query.trim().is_empty()
+        {
+            let weights = self.frecency.lock().snapshot_weights(now_sec.max(0) as u64);
+            RankContext { frecency: weights }
+        } else {
+            RankContext::empty()
+        };
+
+        let within: Option<Arc<Vec<u32>>> = if mode == SearchMode::Primary && can_narrow_query(query) {
+            let guard = self.narrow_cache.lock();
+            guard.as_ref().and_then(|cached| {
+                if Weak::ptr_eq(&cached.index, &Arc::downgrade(&store))
+                    && cached.type_mask == type_mask
+                    && cached.exts == exts
+                    && refines_query(&cached.query, query)
+                {
+                    Some(Arc::clone(&cached.ids))
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
+
+        let collect_matched = mode == SearchMode::Primary && can_store_narrow(query);
+        let cancel_fn = || {
+            seq.is_some_and(|s| self.latest_search_seq.load(Ordering::Acquire) > s)
+        };
+        let overlay_guard = self.overlay.read();
+        let opts = SearchOptions {
+            query,
+            type_mask,
+            limit,
+            spec,
+            exts,
+            mode,
+            now_sec,
+            utc_offset_sec,
+            rank_ctx: &ctx,
+            within: within.as_deref().map(Vec::as_slice),
+            collect_matched,
+            cancel: seq.map(|_| &cancel_fn as &dyn Fn() -> bool),
+            overlay: Some(&*overlay_guard),
+        };
+        let result = crate::query::search_with_options(&store, gen, &opts);
+        drop(overlay_guard);
+
+        if !result.cancelled && collect_matched {
+            if let Some(ref ids) = result.matched_ids {
+                *self.narrow_cache.lock() = Some(NarrowCacheEntry {
+                    index: Arc::downgrade(&store),
+                    query: query.trim().to_string(),
+                    type_mask,
+                    exts: exts.to_vec(),
+                    ids: Arc::new(ids.clone()),
+                });
+            }
+        }
+
+        (result, snap)
     }
 
     /// 空间分布布局：聚合树按代次/校准进度/根目录缓存，布局本身 O(可见节点)。
@@ -315,6 +534,18 @@ impl SearchEngine {
         let (out, mutated) = crate::hydrate::hydrate_paths(&store, paths, gen);
         if mutated {
             self.index.bump_persist_version();
+        }
+        let missing: Vec<&str> = out
+            .iter()
+            .filter(|h| h.not_found)
+            .map(|h| h.path.as_str())
+            .collect();
+        if !missing.is_empty() {
+            let mut ov = self.overlay.write();
+            for p in missing {
+                ov.record_removed(p);
+            }
+            self.index.bump_revision();
         }
         out
     }
@@ -446,5 +677,43 @@ mod tests {
         engine.compute_treemap("", 800.0, 600.0, 3, Metric::Bytes);
         let key4 = engine.treemap_cache.lock().as_ref().unwrap().key();
         assert_ne!(key4, key3, "校准进度跨桶必须触发重建");
+    }
+
+    #[test]
+    fn hydrate_enoent_marks_overlay_removed_and_hides_from_search() {
+        use crate::file_kind::{KIND_ALL, KIND_DOCUMENT};
+
+        let engine = SearchEngine::new();
+        let missing = "/nonexistent_snapfind_dir_12345/ghost_report.pdf";
+        let g = engine.index.begin_generation();
+        let mut b = IndexBuilder::with_capacity(1);
+        b.push_path(missing, KIND_DOCUMENT, 0, 0);
+        engine.index.commit_namespace(g, b.finish(), false).unwrap();
+
+        let (before, _) = engine.search_with_mode(
+            "ghost_report",
+            KIND_ALL,
+            10,
+            SortSpec::new(SortField::Relevance, false),
+            &[],
+            SearchMode::Primary,
+            0,
+        );
+        assert_eq!(before.total_matched, 1);
+
+        let hydrated = engine.hydrate_paths(&[missing.to_string()]);
+        assert_eq!(hydrated.len(), 1);
+        assert!(hydrated[0].not_found);
+
+        let (after, _) = engine.search_with_mode(
+            "ghost_report",
+            KIND_ALL,
+            10,
+            SortSpec::new(SortField::Relevance, false),
+            &[],
+            SearchMode::Primary,
+            0,
+        );
+        assert_eq!(after.total_matched, 0, "ENOENT file must be auto-hidden via Overlay");
     }
 }

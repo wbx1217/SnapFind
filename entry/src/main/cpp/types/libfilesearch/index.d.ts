@@ -34,6 +34,12 @@ export interface SearchResult {
   count: number;
   /** 是否仍在扫描。 */
   scanning: boolean;
+  /** 阶段二元数据校准是否仍在后台运行。 */
+  calibrating?: boolean;
+  /** 请求序号。 */
+  seq?: number;
+  /** 是否被新请求分块取消。 */
+  cancelled?: boolean;
 }
 
 /**
@@ -128,12 +134,21 @@ export interface TreemapResult {
   topChildren: TreemapTopItem[];
 }
 
-export function initEngine(roots: string[], excludeNames: string[], excludePaths: string[], cacheDir: string): void;
+export function initEngine(
+  roots: string[],
+  excludeNames: string[],
+  excludePaths: string[],
+  cacheDir: string,
+  filesDir?: string
+): void;
 export function flushSnapshot(): void;
 export function updateScanRoots(roots: string[], excludeNames: string[], excludePaths: string[]): void;
+export function recordVisit(path: string, isDir: boolean): void;
+export function setFrecencyEnabled(enabled: boolean): void;
+export function clearFrecency(): void;
 /**
  * 搜索。
- * @param sortField 0=名称 1=修改时间 2=大小
+ * @param sortField 0=名称 1=修改时间 2=大小 3=智能相关度
  * @param sortAsc 升序为 true
  */
 export function search(
@@ -142,8 +157,22 @@ export function search(
   limit: number,
   sortField: number,
   sortAsc: boolean,
-  exts?: string[]
+  exts?: string[],
+  mode?: number,
+  utcOffsetSec?: number
 ): SearchResult;
+export function searchAsync(
+  query: string,
+  typeMask: number,
+  limit: number,
+  sortField: number,
+  sortAsc: boolean,
+  exts?: string[],
+  mode?: number,
+  utcOffsetSec?: number,
+  searchSeq?: number
+): Promise<SearchResult>;
+export function refreshDir(dirPath: string): Promise<boolean>;
 /** 视口水合：同步为指定 path 补齐 size/mtime，单次上限 64 条。 */
 export function hydratePaths(paths: string[]): FileMeta[];
 export function getStatus(): EngineStatus;
@@ -162,17 +191,40 @@ export function computeTreemap(
 ): TreemapResult;
 
 declare const engine: {
-  initEngine(roots: string[], excludeNames: string[], excludePaths: string[], cacheDir: string): void;
+  initEngine(
+    roots: string[],
+    excludeNames: string[],
+    excludePaths: string[],
+    cacheDir: string,
+    filesDir?: string
+  ): void;
   flushSnapshot(): void;
   updateScanRoots(roots: string[], excludeNames: string[], excludePaths: string[]): void;
+  recordVisit(path: string, isDir: boolean): void;
+  setFrecencyEnabled(enabled: boolean): void;
+  clearFrecency(): void;
   search(
     query: string,
     typeMask: number,
     limit: number,
     sortField: number,
     sortAsc: boolean,
-    exts?: string[]
+    exts?: string[],
+    mode?: number,
+    utcOffsetSec?: number
   ): SearchResult;
+  searchAsync(
+    query: string,
+    typeMask: number,
+    limit: number,
+    sortField: number,
+    sortAsc: boolean,
+    exts?: string[],
+    mode?: number,
+    utcOffsetSec?: number,
+    searchSeq?: number
+  ): Promise<SearchResult>;
+  refreshDir(dirPath: string): Promise<boolean>;
   hydratePaths(paths: string[]): FileMeta[];
   getStatus(): EngineStatus;
   listSubdirs(path: string, limit: number, excludeNames: string[]): DirNode[];

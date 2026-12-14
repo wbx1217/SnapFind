@@ -138,6 +138,66 @@ impl MetaCell {
     }
 }
 
+/// 32-bit 字符存在位掩码：
+/// - `bit 0..25`: ASCII `a`..`z`
+/// - `bit 26..30`: 数字 `0`..`9` 映射到 5 bit
+/// - `bit 31`: 含非 ASCII 字符
+pub const MASK_NON_ASCII: u32 = 1 << 31;
+
+#[inline]
+pub fn char_mask(s: &str) -> u32 {
+    let mut mask = 0u32;
+    for &b in s.as_bytes() {
+        if b.is_ascii_lowercase() {
+            mask |= 1 << (b - b'a');
+        } else if b.is_ascii_uppercase() {
+            mask |= 1 << (b - b'A');
+        } else if b.is_ascii_digit() {
+            mask |= 1 << (26 + (b - b'0') / 2);
+        } else if b >= 0x80 {
+            mask |= MASK_NON_ASCII;
+        }
+    }
+    mask
+}
+
+/// 唯一小写文件名表项（16B）：跨目录同名文件共享一份小写文本、字符掩码与拼音拼写。
+#[derive(Clone, Copy, Debug)]
+pub struct UniqueName {
+    pub lower_off: u32,
+    pub char_mask: u32,
+    /// 在 `pinyin_arena` 中的起始偏移；`u32::MAX` 表示无拼音拼写（纯 ASCII 或无汉字）。
+    pub pinyin_off: u32,
+    pub name_len: u16,
+    pub _pad: u16,
+}
+
+/// 遍历某个唯一名在 `pinyin_arena` 中的所有拼写，零堆分配。
+pub struct PinyinSpellings<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+    remaining: u8,
+}
+
+impl<'a> Iterator for PinyinSpellings<'a> {
+    type Item = &'a str;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.remaining == 0 || self.pos + 2 > self.bytes.len() {
+            return None;
+        }
+        let len = u16::from_le_bytes([self.bytes[self.pos], self.bytes[self.pos + 1]]) as usize;
+        let start = self.pos + 2;
+        let end = start.checked_add(len)?;
+        let slice = self.bytes.get(start..end)?;
+        self.pos = end;
+        self.remaining -= 1;
+        // SAFETY: `pinyin_arena` 仅写入合法 ASCII/UTF-8 拼写。
+        Some(unsafe { std::str::from_utf8_unchecked(slice) })
+    }
+}
+
 /// 16 字节紧凑条目：零独立堆分配，4 条塞满一条 64B CPU 缓存行。
 ///
 /// `orig_off == u32::MAX` 表示原始文件名本身就是 ASCII 小写，与 `lower_arena` 共享同一段字节，
@@ -145,7 +205,7 @@ impl MetaCell {
 #[derive(Clone, Copy, Debug)]
 pub struct CompactEntry {
     pub parent_id: u32,
-    pub lower_off: u32,
+    pub name_id: u32,
     pub orig_off: u32,
     pub name_len: u16,
     pub kind: u8,
@@ -154,23 +214,26 @@ pub struct CompactEntry {
 
 /// 不可变命名空间 + 无锁原子元数据存储。
 ///
-/// 相比旧版 `Vec<Arc<FileEntry>>` + `HashMap<Arc<str>, usize>`（~400B/条）：
-/// - 每条仅占 **~70~90 字节**（20 万条 ~16MB，100 万条 ~80MB），内存下降约 5 倍；
-/// - 搜索时只需 `Arc::clone(&store)` **1 次**（消除 20 万次原子增减）；
-/// - `dir_offsets`/`dir_docs` 天然按目录聚合，直接给阶段 2 的 `fstatat(dir_fd)` 与
-///   `hydrate_paths` 提供零哈希表的 O(1) 目录定位。
+/// 采用「唯一小写名池 + 32-bit char_mask + 按需拼音池 + 16B CompactEntry + 24B MetaCell」：
+/// - 跨目录同名文件（`index.ts`、`README.md` 等）共享唯一名与拼音拼写，大幅抵消拼音索引内存；
+/// - 搜索时只需 `Arc::clone(&store)` **1 次**（O(1)）；
+/// - `dir_offsets`/`dir_docs` 天然按目录聚合，直接给阶段 2 与 `hydrate_paths` 提供 O(1) 目录定位。
 pub struct IndexStore {
     /// 去重后的父目录路径表。
     pub dirs: Vec<Arc<str>>,
-    /// 父目录路径 → `dir_id`（通常只有条目数的 3%~10%，< 1MB）。
+    /// 父目录路径 → `dir_id`。
     dir_by_path: FxHashMap<Arc<str>, u32>,
     /// CSR 目录→子条目索引：`dir_docs[dir_offsets[d]..dir_offsets[d+1]]` 是目录 `d` 下的全部 `doc_id`。
     dir_offsets: Vec<u32>,
     dir_docs: Vec<u32>,
-    /// 连续存放所有 ASCII 小写文件名（UTF-8）。
+    /// 唯一小写名表（16B/唯一名）。
+    pub unique_names: Vec<UniqueName>,
+    /// 连续存放去重后的 ASCII 小写文件名（UTF-8）。
     lower_arena: Vec<u8>,
     /// 仅存放含大写 ASCII 的原始文件名（UTF-8）。
     orig_arena: Vec<u8>,
+    /// 仅存放含汉字唯一名的拼音拼写块：`[pinyin_mask: u32][count: u8]([len: u16][bytes])*`。
+    pinyin_arena: Vec<u8>,
     /// 紧凑条目数组（16B/条）。
     pub entries: Vec<CompactEntry>,
     /// 对应的无锁元数据数组（24B/条，校准与水合可直接原子写回）。
@@ -184,11 +247,80 @@ impl IndexStore {
             dir_by_path: FxHashMap::default(),
             dir_offsets: vec![0],
             dir_docs: Vec::new(),
+            unique_names: Vec::new(),
             lower_arena: Vec::new(),
             orig_arena: Vec::new(),
+            pinyin_arena: Vec::new(),
             entries: Vec::new(),
             metas: Vec::new(),
         }
+    }
+
+    #[inline]
+    pub fn unique_name_count(&self) -> usize {
+        self.unique_names.len()
+    }
+
+    #[inline]
+    pub fn unique_name_lower(&self, name_id: u32) -> &str {
+        let u = &self.unique_names[name_id as usize];
+        let start = u.lower_off as usize;
+        let end = start + u.name_len as usize;
+        // SAFETY: 写入 `lower_arena` 时只从合法 `&str` 写入。
+        unsafe { std::str::from_utf8_unchecked(&self.lower_arena[start..end]) }
+    }
+
+    #[inline]
+    pub fn unique_name_mask(&self, name_id: u32) -> u32 {
+        self.unique_names[name_id as usize].char_mask
+    }
+
+    #[inline]
+    pub fn unique_name_pinyin_mask(&self, name_id: u32) -> u32 {
+        let off = self.unique_names[name_id as usize].pinyin_off;
+        if off == u32::MAX {
+            return 0;
+        }
+        let i = off as usize;
+        u32::from_le_bytes([
+            self.pinyin_arena[i],
+            self.pinyin_arena[i + 1],
+            self.pinyin_arena[i + 2],
+            self.pinyin_arena[i + 3],
+        ])
+    }
+
+    #[inline]
+    pub fn unique_name_spellings(&self, name_id: u32) -> PinyinSpellings<'_> {
+        let off = self.unique_names[name_id as usize].pinyin_off;
+        if off == u32::MAX {
+            return PinyinSpellings {
+                bytes: &[],
+                pos: 0,
+                remaining: 0,
+            };
+        }
+        let i = off as usize;
+        let count = self.pinyin_arena[i + 4];
+        PinyinSpellings {
+            bytes: &self.pinyin_arena[i + 5..],
+            pos: 0,
+            remaining: count,
+        }
+    }
+
+    /// 估算 `IndexStore` 核心向量/字节池占用的堆内存（用于性能与内存回归测试）。
+    #[cfg(test)]
+    pub fn approx_heap_bytes(&self) -> usize {
+        self.dirs.capacity() * std::mem::size_of::<Arc<str>>()
+            + self.dir_offsets.capacity() * std::mem::size_of::<u32>()
+            + self.dir_docs.capacity() * std::mem::size_of::<u32>()
+            + self.unique_names.capacity() * std::mem::size_of::<UniqueName>()
+            + self.lower_arena.capacity()
+            + self.orig_arena.capacity()
+            + self.pinyin_arena.capacity()
+            + self.entries.capacity() * std::mem::size_of::<CompactEntry>()
+            + self.metas.capacity() * std::mem::size_of::<MetaCell>()
     }
 
     #[inline]
@@ -222,22 +354,17 @@ impl IndexStore {
 
     #[inline]
     pub fn name_lower(&self, idx: usize) -> &str {
-        let e = &self.entries[idx];
-        let start = e.lower_off as usize;
-        let end = start + e.name_len as usize;
-        // SAFETY: 写入 `lower_arena` 时只从合法 `&str` 写入。
-        unsafe { std::str::from_utf8_unchecked(&self.lower_arena[start..end]) }
+        self.unique_name_lower(self.entries[idx].name_id)
     }
 
     #[inline]
     pub fn name(&self, idx: usize) -> &str {
         let e = &self.entries[idx];
-        let len = e.name_len as usize;
         if e.orig_off == u32::MAX {
-            let start = e.lower_off as usize;
-            unsafe { std::str::from_utf8_unchecked(&self.lower_arena[start..start + len]) }
+            self.unique_name_lower(e.name_id)
         } else {
             let start = e.orig_off as usize;
+            let len = e.name_len as usize;
             unsafe { std::str::from_utf8_unchecked(&self.orig_arena[start..start + len]) }
         }
     }
@@ -308,8 +435,17 @@ impl IndexStore {
 pub struct IndexBuilder {
     dirs: Vec<Arc<str>>,
     dir_by_path: FxHashMap<Arc<str>, u32>,
+    unique_names: Vec<UniqueName>,
     lower_arena: Vec<u8>,
     orig_arena: Vec<u8>,
+    pinyin_arena: Vec<u8>,
+    /// 临时去重表：按 `hash(lower_name)` 映射到 `name_id`，碰撞时落入 `name_overflow`。
+    name_by_hash: FxHashMap<u64, u32>,
+    name_overflow: FxHashMap<u64, Vec<u32>>,
+    /// 每个 `name_id` 首次写入 `orig_arena` 的偏移（用于复用常见大小写如 `README.md`）。
+    first_orig_off: Vec<u32>,
+    /// 复用栈上小写化缓冲，避免每条文件分配 String。
+    lower_scratch: Vec<u8>,
     entries: Vec<CompactEntry>,
     metas: Vec<MetaCell>,
     /// 临时防重表：绝大多数 `(parent_id, hash)` 无碰撞，直接内联存单个 `doc_id: u32`（零 Vec 堆分配）；
@@ -321,17 +457,96 @@ pub struct IndexBuilder {
 
 impl IndexBuilder {
     pub fn with_capacity(est_entries: usize) -> Self {
+        let est_unique = (est_entries / 2).max(16);
         Self {
             dirs: Vec::with_capacity((est_entries / 20).max(16)),
             dir_by_path: FxHashMap::default(),
-            lower_arena: Vec::with_capacity(est_entries * 24),
-            orig_arena: Vec::with_capacity(est_entries * 8),
+            unique_names: Vec::with_capacity(est_unique),
+            lower_arena: Vec::with_capacity(est_unique * 20),
+            orig_arena: Vec::with_capacity(est_entries * 4),
+            pinyin_arena: Vec::with_capacity(est_unique * 8),
+            name_by_hash: FxHashMap::with_capacity_and_hasher(est_unique, Default::default()),
+            name_overflow: FxHashMap::default(),
+            first_orig_off: Vec::with_capacity(est_unique),
+            lower_scratch: Vec::with_capacity(256),
             entries: Vec::with_capacity(est_entries),
             metas: Vec::with_capacity(est_entries),
             seen_in_dir: FxHashMap::with_capacity_and_hasher(est_entries, Default::default()),
             seen_overflow: FxHashMap::default(),
             dropped_overlong: 0,
         }
+    }
+
+    fn intern_unique_name(&mut self, lower_bytes: &[u8]) -> Option<u32> {
+        let h = hash_bytes(lower_bytes);
+        if let Some(&first_id) = self.name_by_hash.get(&h) {
+            if unique_name_slice(&self.unique_names[first_id as usize], &self.lower_arena)
+                == lower_bytes
+            {
+                return Some(first_id);
+            }
+            if let Some(bucket) = self.name_overflow.get(&h) {
+                for &id in bucket {
+                    if unique_name_slice(&self.unique_names[id as usize], &self.lower_arena)
+                        == lower_bytes
+                    {
+                        return Some(id);
+                    }
+                }
+            }
+            let id = self.alloc_unique_name(lower_bytes)?;
+            self.name_overflow.entry(h).or_default().push(id);
+            return Some(id);
+        }
+        let id = self.alloc_unique_name(lower_bytes)?;
+        self.name_by_hash.insert(h, id);
+        Some(id)
+    }
+
+    fn alloc_unique_name(&mut self, lower_bytes: &[u8]) -> Option<u32> {
+        if self.lower_arena.len() + lower_bytes.len() > u32::MAX as usize {
+            return None;
+        }
+        let lower_off = self.lower_arena.len() as u32;
+        self.lower_arena.extend_from_slice(lower_bytes);
+        // SAFETY: 调用方传入合法 UTF-8 `name`，ASCII 小写化保持 UTF-8 合法性。
+        let lower_str = unsafe { std::str::from_utf8_unchecked(lower_bytes) };
+        let mask = char_mask(lower_str);
+
+        let pinyin_off = if (mask & MASK_NON_ASCII) != 0 && crate::pinyin::has_han(lower_str) {
+            let spellings = crate::pinyin::spellings(lower_str);
+            if spellings.is_empty() {
+                u32::MAX
+            } else {
+                let mut py_mask = 0u32;
+                for sp in &spellings {
+                    py_mask |= char_mask(sp);
+                }
+                let off = self.pinyin_arena.len() as u32;
+                self.pinyin_arena.extend_from_slice(&py_mask.to_le_bytes());
+                self.pinyin_arena.push(spellings.len() as u8);
+                for sp in &spellings {
+                    let len = sp.len().min(u16::MAX as usize) as u16;
+                    self.pinyin_arena.extend_from_slice(&len.to_le_bytes());
+                    self.pinyin_arena
+                        .extend_from_slice(&sp.as_bytes()[..len as usize]);
+                }
+                off
+            }
+        } else {
+            u32::MAX
+        };
+
+        let id = self.unique_names.len() as u32;
+        self.unique_names.push(UniqueName {
+            lower_off,
+            char_mask: mask,
+            pinyin_off,
+            name_len: lower_bytes.len() as u16,
+            _pad: 0,
+        });
+        self.first_orig_off.push(u32::MAX);
+        Some(id)
     }
 
     /// 注册或复用父目录 ID。
@@ -371,7 +586,8 @@ impl IndexBuilder {
         let collided_first = if let Some(&first_id) = self.seen_in_dir.get(&key) {
             let e = &self.entries[first_id as usize];
             if e.name_len as usize == name.len()
-                && entry_name_slice(e, &self.lower_arena, &self.orig_arena) == name.as_bytes()
+                && entry_name_slice(e, &self.unique_names, &self.lower_arena, &self.orig_arena)
+                    == name.as_bytes()
             {
                 return false;
             }
@@ -379,8 +595,12 @@ impl IndexBuilder {
                 for &existing in bucket {
                     let oe = &self.entries[existing as usize];
                     if oe.name_len as usize == name.len()
-                        && entry_name_slice(oe, &self.lower_arena, &self.orig_arena)
-                            == name.as_bytes()
+                        && entry_name_slice(
+                            oe,
+                            &self.unique_names,
+                            &self.lower_arena,
+                            &self.orig_arena,
+                        ) == name.as_bytes()
                     {
                         return false;
                     }
@@ -391,38 +611,51 @@ impl IndexBuilder {
             false
         };
 
-        let lower_off = self.lower_arena.len() as u32;
         let has_upper = name.bytes().any(|b| b.is_ascii_uppercase());
-        let doc_id = self.entries.len() as u32;
+        self.lower_scratch.clear();
         if has_upper {
-            for b in name.bytes() {
-                self.lower_arena.push(b.to_ascii_lowercase());
-            }
-            if self.orig_arena.len() + name.len() > u32::MAX as usize {
-                self.lower_arena.truncate(lower_off as usize);
-                return false;
-            }
-            let orig_off = self.orig_arena.len() as u32;
-            self.orig_arena.extend_from_slice(name.as_bytes());
-            self.entries.push(CompactEntry {
-                parent_id,
-                lower_off,
-                orig_off,
-                name_len: name.len() as u16,
-                kind: kind as u8,
-                _pad: 0,
-            });
+            self.lower_scratch
+                .extend(name.bytes().map(|b| b.to_ascii_lowercase()));
         } else {
-            self.lower_arena.extend_from_slice(name.as_bytes());
-            self.entries.push(CompactEntry {
-                parent_id,
-                lower_off,
-                orig_off: u32::MAX,
-                name_len: name.len() as u16,
-                kind: kind as u8,
-                _pad: 0,
-            });
+            self.lower_scratch.extend_from_slice(name.as_bytes());
         }
+        let lower_tmp = std::mem::take(&mut self.lower_scratch);
+        let name_id = self.intern_unique_name(&lower_tmp);
+        self.lower_scratch = lower_tmp;
+        let Some(name_id) = name_id else {
+            return false;
+        };
+
+        let doc_id = self.entries.len() as u32;
+        let orig_off = if has_upper {
+            let cached = self.first_orig_off[name_id as usize];
+            if cached != u32::MAX
+                && &self.orig_arena[cached as usize..cached as usize + name.len()]
+                    == name.as_bytes()
+            {
+                cached
+            } else {
+                if self.orig_arena.len() + name.len() > u32::MAX as usize {
+                    return false;
+                }
+                let off = self.orig_arena.len() as u32;
+                self.orig_arena.extend_from_slice(name.as_bytes());
+                if cached == u32::MAX {
+                    self.first_orig_off[name_id as usize] = off;
+                }
+                off
+            }
+        } else {
+            u32::MAX
+        };
+        self.entries.push(CompactEntry {
+            parent_id,
+            name_id,
+            orig_off,
+            name_len: name.len() as u16,
+            kind: kind as u8,
+            _pad: 0,
+        });
         self.metas.push(MetaCell::new(size, mtime));
         if collided_first {
             self.seen_overflow.entry(key).or_default().push(doc_id);
@@ -433,6 +666,7 @@ impl IndexBuilder {
     }
 
     /// 便捷入口：传完整路径（供快照恢复与测试使用）。
+    #[cfg(test)]
     pub fn push_path(&mut self, full_path: &str, kind: u32, size: u64, mtime: i64) -> bool {
         let (dir, name) = split_parent_name(full_path);
         if name.is_empty() {
@@ -447,6 +681,10 @@ impl IndexBuilder {
     pub fn finish(mut self) -> IndexStore {
         drop(self.seen_in_dir);
         drop(self.seen_overflow);
+        drop(self.name_by_hash);
+        drop(self.name_overflow);
+        drop(self.first_orig_off);
+        drop(self.lower_scratch);
         let dir_count = self.dirs.len();
         let entry_count = self.entries.len();
 
@@ -475,11 +713,22 @@ impl IndexBuilder {
             let end = dir_offsets[d + 1] as usize;
             if end - start > 1 {
                 let entries = &self.entries;
+                let unique_names = &self.unique_names;
                 let lower_arena = &self.lower_arena;
                 let orig_arena = &self.orig_arena;
                 dir_docs[start..end].sort_unstable_by(|&a, &b| {
-                    let sa = entry_name_slice(&entries[a as usize], lower_arena, orig_arena);
-                    let sb = entry_name_slice(&entries[b as usize], lower_arena, orig_arena);
+                    let sa = entry_name_slice(
+                        &entries[a as usize],
+                        unique_names,
+                        lower_arena,
+                        orig_arena,
+                    );
+                    let sb = entry_name_slice(
+                        &entries[b as usize],
+                        unique_names,
+                        lower_arena,
+                        orig_arena,
+                    );
                     sa.cmp(sb)
                 });
             }
@@ -494,8 +743,10 @@ impl IndexBuilder {
 
         self.dirs.shrink_to_fit();
         self.dir_by_path.shrink_to_fit();
+        self.unique_names.shrink_to_fit();
         self.lower_arena.shrink_to_fit();
         self.orig_arena.shrink_to_fit();
+        self.pinyin_arena.shrink_to_fit();
         self.entries.shrink_to_fit();
         self.metas.shrink_to_fit();
 
@@ -504,8 +755,10 @@ impl IndexBuilder {
             dir_by_path: self.dir_by_path,
             dir_offsets,
             dir_docs,
+            unique_names: self.unique_names,
             lower_arena: self.lower_arena,
             orig_arena: self.orig_arena,
+            pinyin_arena: self.pinyin_arena,
             entries: self.entries,
             metas: self.metas,
         }
@@ -513,14 +766,23 @@ impl IndexBuilder {
 }
 
 #[inline]
-fn entry_name_slice<'a>(e: &CompactEntry, lower_arena: &'a [u8], orig_arena: &'a [u8]) -> &'a [u8] {
-    let len = e.name_len as usize;
+fn unique_name_slice<'a>(u: &UniqueName, lower_arena: &'a [u8]) -> &'a [u8] {
+    let s = u.lower_off as usize;
+    &lower_arena[s..s + u.name_len as usize]
+}
+
+#[inline]
+fn entry_name_slice<'a>(
+    e: &CompactEntry,
+    unique_names: &[UniqueName],
+    lower_arena: &'a [u8],
+    orig_arena: &'a [u8],
+) -> &'a [u8] {
     if e.orig_off == u32::MAX {
-        let s = e.lower_off as usize;
-        &lower_arena[s..s + len]
+        unique_name_slice(&unique_names[e.name_id as usize], lower_arena)
     } else {
         let s = e.orig_off as usize;
-        &orig_arena[s..s + len]
+        &orig_arena[s..s + e.name_len as usize]
     }
 }
 

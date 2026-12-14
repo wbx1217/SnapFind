@@ -492,8 +492,8 @@ impl ScanGuard {
 
 /// 读一次 `symlink_metadata`，换算成 (size, mtime 秒)。
 /// 1970 年前的时间保留负值，与 Unix `fstatat` 的 `st_mtime` 语义一致。
-pub fn read_meta(path: &str) -> Option<(u64, i64)> {
-    let meta = std::fs::symlink_metadata(path).ok()?;
+pub fn read_meta_result(path: &str) -> Result<(u64, i64), std::io::ErrorKind> {
+    let meta = std::fs::symlink_metadata(path).map_err(|e| e.kind())?;
     let size = meta.len();
     let mtime = meta
         .modified()
@@ -503,7 +503,11 @@ pub fn read_meta(path: &str) -> Option<(u64, i64)> {
             Err(e) => -(e.duration().as_secs() as i64),
         })
         .unwrap_or(0);
-    Some((size, mtime))
+    Ok((size, mtime))
+}
+
+pub fn read_meta(path: &str) -> Option<(u64, i64)> {
+    read_meta_result(path).ok()
 }
 
 /// 对单个目录切片 `docs[start..end]` 执行 `fstatat(dir_fd, rel_name)`（Unix/OHOS）或回退全路径 stat。

@@ -1,4 +1,5 @@
 use crate::model::IndexStore;
+#[cfg(test)]
 use crate::query::{self, SortSpec};
 use parking_lot::RwLock;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -97,7 +98,7 @@ impl FileIndex {
         self.revision.load(Ordering::Relaxed)
     }
 
-    fn bump_revision(&self) {
+    pub(crate) fn bump_revision(&self) {
         self.revision.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -120,7 +121,6 @@ impl FileIndex {
         Arc::clone(&self.data.read().store)
     }
 
-    /// 同一次读锁内取不可变存储快照、当前代数与一致的状态快照。
     pub fn store_with_snapshot(&self) -> (Arc<IndexStore>, u64, IndexSnapshot) {
         let data = self.data.read();
         let done = self.meta_done.load(Ordering::Relaxed).min(data.meta_total);
@@ -252,6 +252,7 @@ impl FileIndex {
 
     /// O(1) 取快照后锁外执行搜索，并连同同一读锁下的状态快照一并返回，
     /// 保证 `count`/`scanning` 与本批命中严格一致（不会出现 `total_matched > count`）。
+    #[cfg(test)]
     pub fn search(
         &self,
         query: &str,
@@ -265,6 +266,15 @@ impl FileIndex {
             query::search(&store, gen, query, type_mask, limit, spec, exts),
             snap,
         )
+    }
+
+    #[cfg(test)]
+    pub fn search_with_options(
+        &self,
+        opts: &query::SearchOptions<'_>,
+    ) -> (query::QueryResult, IndexSnapshot) {
+        let (store, gen, snap) = self.store_with_snapshot();
+        (query::search_with_options(&store, gen, opts), snap)
     }
 
     #[cfg(test)]

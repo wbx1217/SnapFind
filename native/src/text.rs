@@ -3,6 +3,7 @@
 /// 重复的 token 只保留一份：`"pdf pdf"` 不该产出两段相同的高亮区间，
 /// 也会让 AND 判断多做一次无意义的 memmem 查找。token 数量通常个位数，
 /// 线性去重比建 HashSet 更省。
+#[cfg(test)]
 pub fn tokenize(query: &str) -> Vec<String> {
     let mut tokens: Vec<String> = Vec::new();
     for word in query.split_whitespace() {

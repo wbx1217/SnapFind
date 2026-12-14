@@ -1,5 +1,5 @@
 use crate::model::IndexStore;
-use crate::scanner::read_meta;
+use crate::scanner::read_meta_result;
 
 /// 视口水合的单次硬上限。
 pub const HYDRATE_LIMIT: usize = 64;
@@ -11,6 +11,7 @@ pub struct Hydrated {
     pub mtime: i64,
     pub verified: bool,
     pub failed: bool,
+    pub not_found: bool,
 }
 
 /// 同步为指定 path 补齐元数据（上限 `HYDRATE_LIMIT` 条）。
@@ -37,11 +38,12 @@ pub fn hydrate_paths(store: &IndexStore, paths: &[String], gen: u64) -> (Vec<Hyd
                 mtime,
                 verified,
                 failed,
+                not_found: false,
             });
             continue;
         }
-        match read_meta(path.as_str()) {
-            Some((size, mtime)) => {
+        match read_meta_result(path.as_str()) {
+            Ok((size, mtime)) => {
                 cell.store(size, mtime, gen);
                 mutated = true;
                 out.push(Hydrated {
@@ -50,10 +52,12 @@ pub fn hydrate_paths(store: &IndexStore, paths: &[String], gen: u64) -> (Vec<Hyd
                     mtime,
                     verified: true,
                     failed: false,
+                    not_found: false,
                 });
             }
-            None => {
+            Err(err_kind) => {
                 cell.mark_failed(gen);
+                let not_found = err_kind == std::io::ErrorKind::NotFound;
                 let (size, mtime) = cell.load();
                 out.push(Hydrated {
                     path: path.clone(),
@@ -61,6 +65,7 @@ pub fn hydrate_paths(store: &IndexStore, paths: &[String], gen: u64) -> (Vec<Hyd
                     mtime,
                     verified: false,
                     failed: true,
+                    not_found,
                 });
             }
         }

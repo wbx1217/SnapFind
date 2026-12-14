@@ -3,12 +3,18 @@
 mod blacklist;
 mod engine;
 mod file_kind;
+mod frecency;
+mod fuzzy;
 mod hydrate;
 mod index;
 mod logging;
 mod model;
 mod napi_api;
+mod overlay;
+mod pinyin;
 mod query;
+mod query_parser;
+mod rank;
 mod scanner;
 mod snapshot;
 // 基准只在测试二进制里存在：`cargo test` 时参与编译，release .so 里一行都不进。
