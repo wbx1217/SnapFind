@@ -28,5 +28,5 @@ Preconditions:
 
 ## Gotchas
 
-- **Chinese IME (`中`) hijacks `uitest uiInput inputText`**: When the HarmonyOS emulator taskbar shows `中`, ASCII syntax like `ext:txt ` is routed through Celia Chinese IME (e.g. `ext：t系统`). Toggle IME to English (`node $EMU key Shift` or click `中` in the taskbar) before running ASCII token tests.
+- **Chinese IME (`中`) hijacks `uitest uiInput inputText`**: Always run `node $EMU ime en` before typing ASCII syntax (`ext:pdf `, `size:>10mb `), and `node $EMU ime zh` only when testing Chinese IME behavior. `emu-control.mjs type` automatically sends an explicit `Space` keyEvent when the text ends with a space.
 - Do not omit the trailing space in `"ext:pdf "` — without a space, the token intentionally remains plain editable text so users are not interrupted mid-typing.

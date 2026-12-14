@@ -206,6 +206,50 @@ function cmdClick(selector) {
   console.log(`CLICKED ${selector} at (${hit.bounds.cx}, ${hit.bounds.cy})`);
 }
 
+function probeImeLang() {
+  let nodes = flattenNodes(dumpLayoutJson());
+  const box = findNode(nodes, 'id:main_search_input');
+  if (!box) return null;
+  const before = box.text || '';
+  shell(`uitest uiInput inputText ${box.bounds.cx} ${box.bounds.cy} ':'`);
+  sleepMs(200);
+  nodes = flattenNodes(dumpLayoutJson());
+  const afterBox = findNode(nodes, 'id:main_search_input');
+  const after = (afterBox && afterBox.text) || '';
+  let lang = null;
+  if (after.length > before.length) {
+    const ch = after.slice(-1);
+    if (ch === ':') lang = 'en';
+    else if (ch === '：') lang = 'zh';
+    shell(`uitest uiInput keyEvent ${KEY_CODES.Backspace}`);
+    sleepMs(150);
+  }
+  return lang;
+}
+
+function cmdIme(target) {
+  if (target !== 'en' && target !== 'zh') {
+    console.error('Usage: emu-control.mjs ime <en|zh>');
+    process.exit(2);
+  }
+  let cur = probeImeLang();
+  if (cur === target) {
+    console.log(`IME already ${target}`);
+    return;
+  }
+  for (let attempt = 0; attempt < 2; attempt++) {
+    shell(`uitest uiInput keyEvent ${KEY_CODES.Shift}`);
+    sleepMs(350);
+    cur = probeImeLang();
+    if (cur === target) {
+      console.log(`IME switched to ${target}`);
+      return;
+    }
+  }
+  console.error(`IME switch failed: expected ${target}, observed ${cur || 'unknown'}`);
+  process.exit(1);
+}
+
 function cmdType(selector, text) {
   const nodes = flattenNodes(dumpLayoutJson());
   const hit = findNode(nodes, selector);
@@ -213,9 +257,19 @@ function cmdType(selector, text) {
     console.error(`NOT FOUND: selector "${selector}"`);
     process.exit(1);
   }
-  // Quote single quotes safely for sh
-  const safe = text.replace(/'/g, `'\\''`);
-  shell(`uitest uiInput inputText ${hit.bounds.cx} ${hit.bounds.cy} '${safe}'`);
+  // uitest uiInput inputText trims trailing whitespace; send explicit Space keyEvent when needed.
+  const trailingSpaces = text.length - text.trimEnd().length;
+  const body = text.trimEnd();
+  if (body.length > 0) {
+    const safe = body.replace(/'/g, `'\\''`);
+    shell(`uitest uiInput inputText ${hit.bounds.cx} ${hit.bounds.cy} '${safe}'`);
+  } else {
+    shell(`uitest uiInput click ${hit.bounds.cx} ${hit.bounds.cy}`);
+  }
+  for (let i = 0; i < trailingSpaces; i++) {
+    sleepMs(100);
+    shell(`uitest uiInput keyEvent ${KEY_CODES.Space}`);
+  }
   console.log(`TYPED "${text}" into ${selector} at (${hit.bounds.cx}, ${hit.bounds.cy})`);
 }
 
@@ -277,6 +331,7 @@ switch (cmd) {
   case 'stop': cmdStop(); break;
   case 'layout': cmdLayout(rest[0]); break;
   case 'click': cmdClick(rest[0]); break;
+  case 'ime': cmdIme(rest[0]); break;
   case 'type': cmdType(rest[0], rest.slice(1).join(' ')); break;
   case 'key': cmdKey(rest[0]); break;
   case 'screenshot': cmdScreenshot(rest[0]); break;
@@ -284,6 +339,6 @@ switch (cmd) {
   case 'seed-file': cmdSeedFile(rest[0]); break;
   case 'rm-file': cmdRmFile(rest[0]); break;
   default:
-    console.log('Usage: node emu-control.mjs <doctor|install|launch|stop|layout|click|type|key|screenshot|logs|seed-file|rm-file> [args]');
+    console.log('Usage: node emu-control.mjs <doctor|install|launch|stop|layout|click|ime|type|key|screenshot|logs|seed-file|rm-file> [args]');
     process.exit(cmd ? 2 : 0);
 }
