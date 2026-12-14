@@ -21,6 +21,9 @@ Consult this document during code review. Compiler-checked rules (ArkTS strict t
   - Inline token extraction must handle mid-string / start-of-string insertion (any atom followed by whitespace), while leaving an unfinished trailing atom intact and respecting IME composition (`previewText`).
   - Mouse selection (`selectItem`), query clear (`clearResults`), and `Esc` must reset auxiliary keyboard focus states (e.g. `similarFocused`) and stale secondary lists.
 - **Reuse domain models**: When a pure domain model (`SimilarListModel`, `QueryTokens`, `SearchSeqGate`) defines state transitions or row mapping, call it from `SearchViewModel` instead of re-implementing the logic inline.
+- **Concise filter & menu copy (no parentheses)**: Keep dropdown options and inline token labels ultra-concise with zero parenthetical explanations (e.g. `不限`, `空文件`, `< 1 MB`, `1 ~ 10 MB`, `> 1 GB`, `常用优先` — never `较小 (1 ~ 10 MB)` or `空文件 (0 B)`).
+- **Checkmark selection in dropdown menus**: Indicate active `MenuItem` options with a right-side `checkmark` (`symbolEndIcon`) rather than full-row blue `.selected(true)` background fills.
+- **Separate Filters from View Controls**: Visually separate filter chips (`后缀` / `大小` / `时间`, pill + `chevron_down`) from view controls (`排序` / `显示数量`, semantic icons) with a vertical divider, without duplicating sort icons on filter chips.
 
 ## 4. HarmonyOS PC Platform (`hmdfs` / 2in1)
 - **Do not rely solely on `fileIo.createWatcher` on `hmdfs`**: Cross-process copies (e.g. to Desktop) may drop inotify events while unfocused. Prioritize user directories (`sortScanRoots`: Desktop, Documents, Download), include `IN_CLOSE_WRITE`, and trigger throttled async shallow refreshes on `onPageShow` and search-box `onFocus`.

@@ -1,3 +1,4 @@
+import { SymbolGlyphModifier } from '@kit.ArkUI';
 import { DISPLAY_COUNT_OPTIONS } from '../common/constants/AppConfig';
 import { KIND_FOLDER, SORT_MTIME, SORT_NAME, SORT_RELEVANCE, SORT_SIZE } from '../common/constants/SearchKinds';
 import { AppColor, AppRadius, AppSpace, AppText } from '../common/theme/AppTheme';
@@ -95,52 +96,98 @@ export struct SearchFilterBar {
     return this.vm.sortOrder.asc ? $r('sys.symbol.arrow_up') : $r('sys.symbol.arrow_down');
   }
 
+  private checkIcon(active: boolean): SymbolGlyphModifier | undefined {
+    if (!active) {
+      return undefined;
+    }
+    return new SymbolGlyphModifier($r('sys.symbol.checkmark'))
+      .fontSize(14)
+      .fontColor([AppColor.iconEmphasize]);
+  }
+
+  private sizeChipText(): string {
+    const raw: string = this.vm.activeSizeRaw();
+    if (raw.length === 0) {
+      return '大小';
+    }
+    switch (raw) {
+      case 'empty': return '空文件';
+      case '<1mb': return '< 1 MB';
+      case '1mb..10mb': return '1 ~ 10 MB';
+      case '10mb..100mb': return '10 ~ 100 MB';
+      case '100mb..1gb': return '100 MB ~ 1 GB';
+      case '>1gb': return '> 1 GB';
+      default: return raw.toUpperCase();
+    }
+  }
+
+  private dmChipText(): string {
+    const raw: string = this.vm.activeDmRaw();
+    if (raw.length === 0) {
+      return '时间';
+    }
+    switch (raw) {
+      case 'today':
+      case '今天':
+        return '今天';
+      case '7d': return '近 7 天';
+      case '30d': return '近 30 天';
+      case 'thisyear':
+      case '今年':
+        return '今年';
+      default: return raw;
+    }
+  }
+
   @Builder
   private sortMenu() {
     Menu() {
-      MenuItem({ content: '智能相关度' })
-        .selected(this.vm.sortOrder.field === SORT_RELEVANCE)
-        .contentFontColor(this.vm.sortOrder.field === SORT_RELEVANCE ? AppColor.textEmphasize : AppColor.textPrimary)
+      MenuItem({
+        content: '智能相关度',
+        symbolEndIcon: this.checkIcon(this.vm.sortOrder.field === SORT_RELEVANCE),
+      })
         .onClick(() => {
           this.onInteract();
           this.vm.onSortChanged(SORT_RELEVANCE);
         })
       MenuItem({
-        content: this.vm.sortOrder.field === SORT_MTIME
-          ? (this.vm.sortOrder.asc ? '修改时间（最早优先）' : '修改时间（最近优先）')
-          : '修改时间',
+        content: '修改时间',
+        labelInfo: this.vm.sortOrder.field === SORT_MTIME
+          ? (this.vm.sortOrder.asc ? '最早' : '最近')
+          : undefined,
+        symbolEndIcon: this.checkIcon(this.vm.sortOrder.field === SORT_MTIME),
       })
-        .selected(this.vm.sortOrder.field === SORT_MTIME)
-        .contentFontColor(this.vm.sortOrder.field === SORT_MTIME ? AppColor.textEmphasize : AppColor.textPrimary)
         .onClick(() => {
           this.onInteract();
           this.vm.onSortChanged(SORT_MTIME);
         })
       MenuItem({
-        content: this.vm.sortOrder.field === SORT_NAME
-          ? (this.vm.sortOrder.asc ? '名称（A → Z）' : '名称（Z → A）')
-          : '名称',
+        content: '名称',
+        labelInfo: this.vm.sortOrder.field === SORT_NAME
+          ? (this.vm.sortOrder.asc ? 'A→Z' : 'Z→A')
+          : undefined,
+        symbolEndIcon: this.checkIcon(this.vm.sortOrder.field === SORT_NAME),
       })
-        .selected(this.vm.sortOrder.field === SORT_NAME)
-        .contentFontColor(this.vm.sortOrder.field === SORT_NAME ? AppColor.textEmphasize : AppColor.textPrimary)
         .onClick(() => {
           this.onInteract();
           this.vm.onSortChanged(SORT_NAME);
         })
       MenuItem({
-        content: this.vm.sortOrder.field === SORT_SIZE
-          ? (this.vm.sortOrder.asc ? '大小（最小优先）' : '大小（最大优先）')
-          : '大小',
+        content: '大小',
+        labelInfo: this.vm.sortOrder.field === SORT_SIZE
+          ? (this.vm.sortOrder.asc ? '小→大' : '大→小')
+          : undefined,
+        symbolEndIcon: this.checkIcon(this.vm.sortOrder.field === SORT_SIZE),
       })
-        .selected(this.vm.sortOrder.field === SORT_SIZE)
-        .contentFontColor(this.vm.sortOrder.field === SORT_SIZE ? AppColor.textEmphasize : AppColor.textPrimary)
         .onClick(() => {
           this.onInteract();
           this.vm.onSortChanged(SORT_SIZE);
         })
-      MenuItemGroup({ header: '常用优先（Frecency）' }) {
-        MenuItem({ content: this.vm.frecencyEnabled ? '记录常用排序：已开启' : '记录常用排序：已暂停' })
-          .selected(this.vm.frecencyEnabled)
+      MenuItemGroup({ header: '常用优先' }) {
+        MenuItem({
+          content: '常用度加权',
+          symbolEndIcon: this.checkIcon(this.vm.frecencyEnabled),
+        })
           .onClick(() => {
             this.onInteract();
             this.vm.toggleFrecencyEnabled();
@@ -157,82 +204,104 @@ export struct SearchFilterBar {
   @Builder
   private sizeFilterMenu() {
     Menu() {
-      MenuItem({ content: '不限大小' })
-        .selected(this.vm.activeSizeRaw().length === 0)
+      MenuItem({
+        content: '不限',
+        symbolEndIcon: this.checkIcon(this.vm.activeSizeRaw().length === 0),
+      })
         .onClick(() => {
           this.onInteract();
           this.vm.setSizeToken(null);
         })
-      MenuItemGroup({ header: '常用分档' }) {
-        MenuItem({ content: '空文件 (0 B)' })
-          .selected(this.vm.activeSizeRaw() === 'empty')
-          .onClick(() => {
-            this.onInteract();
-            this.vm.setSizeToken('empty');
-          })
-        MenuItem({ content: '小于 1 MB (0 ~ 1 MB)' })
-          .selected(this.vm.activeSizeRaw() === '<1mb')
-          .onClick(() => {
-            this.onInteract();
-            this.vm.setSizeToken('<1mb');
-          })
-        MenuItem({ content: '较小 (1 ~ 10 MB)' })
-          .selected(this.vm.activeSizeRaw() === '1mb..10mb')
-          .onClick(() => {
-            this.onInteract();
-            this.vm.setSizeToken('1mb..10mb');
-          })
-        MenuItem({ content: '中等 (10 ~ 100 MB)' })
-          .selected(this.vm.activeSizeRaw() === '10mb..100mb')
-          .onClick(() => {
-            this.onInteract();
-            this.vm.setSizeToken('10mb..100mb');
-          })
-        MenuItem({ content: '较大 (100 MB ~ 1 GB)' })
-          .selected(this.vm.activeSizeRaw() === '100mb..1gb')
-          .onClick(() => {
-            this.onInteract();
-            this.vm.setSizeToken('100mb..1gb');
-          })
-        MenuItem({ content: '超大 (> 1 GB)' })
-          .selected(this.vm.activeSizeRaw() === '>1gb')
-          .onClick(() => {
-            this.onInteract();
-            this.vm.setSizeToken('>1gb');
-          })
-      }
+      MenuItem({
+        content: '空文件',
+        symbolEndIcon: this.checkIcon(this.vm.activeSizeRaw() === 'empty'),
+      })
+        .onClick(() => {
+          this.onInteract();
+          this.vm.setSizeToken('empty');
+        })
+      MenuItem({
+        content: '< 1 MB',
+        symbolEndIcon: this.checkIcon(this.vm.activeSizeRaw() === '<1mb'),
+      })
+        .onClick(() => {
+          this.onInteract();
+          this.vm.setSizeToken('<1mb');
+        })
+      MenuItem({
+        content: '1 ~ 10 MB',
+        symbolEndIcon: this.checkIcon(this.vm.activeSizeRaw() === '1mb..10mb'),
+      })
+        .onClick(() => {
+          this.onInteract();
+          this.vm.setSizeToken('1mb..10mb');
+        })
+      MenuItem({
+        content: '10 ~ 100 MB',
+        symbolEndIcon: this.checkIcon(this.vm.activeSizeRaw() === '10mb..100mb'),
+      })
+        .onClick(() => {
+          this.onInteract();
+          this.vm.setSizeToken('10mb..100mb');
+        })
+      MenuItem({
+        content: '100 MB ~ 1 GB',
+        symbolEndIcon: this.checkIcon(this.vm.activeSizeRaw() === '100mb..1gb'),
+      })
+        .onClick(() => {
+          this.onInteract();
+          this.vm.setSizeToken('100mb..1gb');
+        })
+      MenuItem({
+        content: '> 1 GB',
+        symbolEndIcon: this.checkIcon(this.vm.activeSizeRaw() === '>1gb'),
+      })
+        .onClick(() => {
+          this.onInteract();
+          this.vm.setSizeToken('>1gb');
+        })
     }
   }
 
   @Builder
   private dmFilterMenu() {
     Menu() {
-      MenuItem({ content: '不限时间' })
-        .selected(this.vm.activeDmRaw().length === 0)
+      MenuItem({
+        content: '不限',
+        symbolEndIcon: this.checkIcon(this.vm.activeDmRaw().length === 0),
+      })
         .onClick(() => {
           this.onInteract();
           this.vm.setDmToken(null);
         })
-      MenuItem({ content: '今天' })
-        .selected(this.vm.activeDmRaw() === 'today' || this.vm.activeDmRaw() === '今天')
+      MenuItem({
+        content: '今天',
+        symbolEndIcon: this.checkIcon(this.vm.activeDmRaw() === 'today' || this.vm.activeDmRaw() === '今天'),
+      })
         .onClick(() => {
           this.onInteract();
           this.vm.setDmToken('today');
         })
-      MenuItem({ content: '近 7 天' })
-        .selected(this.vm.activeDmRaw() === '7d')
+      MenuItem({
+        content: '近 7 天',
+        symbolEndIcon: this.checkIcon(this.vm.activeDmRaw() === '7d'),
+      })
         .onClick(() => {
           this.onInteract();
           this.vm.setDmToken('7d');
         })
-      MenuItem({ content: '近 30 天' })
-        .selected(this.vm.activeDmRaw() === '30d')
+      MenuItem({
+        content: '近 30 天',
+        symbolEndIcon: this.checkIcon(this.vm.activeDmRaw() === '30d'),
+      })
         .onClick(() => {
           this.onInteract();
           this.vm.setDmToken('30d');
         })
-      MenuItem({ content: '今年' })
-        .selected(this.vm.activeDmRaw() === 'thisyear' || this.vm.activeDmRaw() === '今年')
+      MenuItem({
+        content: '今年',
+        symbolEndIcon: this.checkIcon(this.vm.activeDmRaw() === 'thisyear' || this.vm.activeDmRaw() === '今年'),
+      })
         .onClick(() => {
           this.onInteract();
           this.vm.setDmToken('thisyear');
@@ -245,9 +314,10 @@ export struct SearchFilterBar {
     Menu() {
       MenuItemGroup({ header: '显示数量' }) {
         ForEach(DISPLAY_COUNT_OPTIONS, (n: number) => {
-          MenuItem({ content: `${n}` })
-            .selected(this.vm.displayCount === n)
-            .contentFontColor(this.vm.displayCount === n ? AppColor.textEmphasize : AppColor.textPrimary)
+          MenuItem({
+            content: `${n}`,
+            symbolEndIcon: this.checkIcon(this.vm.displayCount === n),
+          })
             .onClick(() => {
               this.onInteract();
               this.vm.onDisplayCountChanged(n);
@@ -390,43 +460,56 @@ export struct SearchFilterBar {
         .color(AppColor.divider)
         .flexShrink(0)
 
-      // 右侧固定图标区（全窗口尺寸统一纯语义图标，不收缩、不与左侧重叠）
+      // 条件筛选区（大小 / 时间）：采用纯文本 + 下拉箭头，与右侧排序图标彻底区分
       Row({ space: 6 }) {
-        // 大小快捷筛选
         Row({ space: 3 }) {
-          SymbolGlyph($r('sys.symbol.externaldrive'))
-            .fontSize(13)
-            .fontColor([this.vm.activeSizeRaw().length > 0 ? AppColor.brand : AppColor.iconSecondary])
-          Text('大小')
-            .fontSize(11)
-            .fontColor(this.vm.activeSizeRaw().length > 0 ? AppColor.brand : AppColor.textSecondary)
+          Text(this.sizeChipText())
+            .fontSize(AppText.caption)
+            .fontWeight(this.vm.activeSizeRaw().length > 0 ? FontWeight.Medium : FontWeight.Regular)
+            .fontColor(this.vm.activeSizeRaw().length > 0 ? AppColor.textEmphasize : AppColor.textSecondary)
+          SymbolGlyph($r('sys.symbol.chevron_down'))
+            .fontSize(10)
+            .fontColor([this.vm.activeSizeRaw().length > 0 ? AppColor.iconEmphasize : AppColor.iconSecondary])
         }
-        .height(30)
-        .padding({ left: 8, right: 8 })
-        .borderRadius(9)
+        .height(28)
+        .padding({ left: 9, right: 7 })
+        .borderRadius(AppRadius.pill)
         .backgroundColor(this.vm.activeSizeRaw().length > 0 ? AppColor.select : AppColor.surface)
-        .border({ width: 0.5, color: this.vm.activeSizeRaw().length > 0 ? AppColor.brand : AppColor.cardBorder })
+        .border({ width: 0.6, color: this.vm.activeSizeRaw().length > 0 ? AppColor.selectBorder : AppColor.cardBorder })
+        .hoverEffect(HoverEffect.Highlight)
         .bindMenu(this.sizeFilterMenu)
         .accessibilityText('按大小筛选')
 
-        // 修改时间快捷筛选
         Row({ space: 3 }) {
-          SymbolGlyph($r('sys.symbol.clock'))
-            .fontSize(13)
-            .fontColor([this.vm.activeDmRaw().length > 0 ? AppColor.brand : AppColor.iconSecondary])
-          Text('时间')
-            .fontSize(11)
-            .fontColor(this.vm.activeDmRaw().length > 0 ? AppColor.brand : AppColor.textSecondary)
+          Text(this.dmChipText())
+            .fontSize(AppText.caption)
+            .fontWeight(this.vm.activeDmRaw().length > 0 ? FontWeight.Medium : FontWeight.Regular)
+            .fontColor(this.vm.activeDmRaw().length > 0 ? AppColor.textEmphasize : AppColor.textSecondary)
+          SymbolGlyph($r('sys.symbol.chevron_down'))
+            .fontSize(10)
+            .fontColor([this.vm.activeDmRaw().length > 0 ? AppColor.iconEmphasize : AppColor.iconSecondary])
         }
-        .height(30)
-        .padding({ left: 8, right: 8 })
-        .borderRadius(9)
+        .height(28)
+        .padding({ left: 9, right: 7 })
+        .borderRadius(AppRadius.pill)
         .backgroundColor(this.vm.activeDmRaw().length > 0 ? AppColor.select : AppColor.surface)
-        .border({ width: 0.5, color: this.vm.activeDmRaw().length > 0 ? AppColor.brand : AppColor.cardBorder })
+        .border({ width: 0.6, color: this.vm.activeDmRaw().length > 0 ? AppColor.selectBorder : AppColor.cardBorder })
+        .hoverEffect(HoverEffect.Highlight)
         .bindMenu(this.dmFilterMenu)
         .accessibilityText('按修改时间筛选')
+      }
+      .flexShrink(0)
 
-        // 排序按钮：语义主图标（时钟/文字/容量）+ 升降序箭头（上/下）
+      Divider()
+        .vertical(true)
+        .height(16)
+        .strokeWidth(0.5)
+        .color(AppColor.divider)
+        .flexShrink(0)
+
+      // 视图控制区（排序 + 显示数量）：与筛选区以竖线隔开
+      Row({ space: 6 }) {
+        // 排序按钮：语义主图标（星星/时钟/文字/容量）+ 升降序箭头（上/下）
         Row({ space: 3 }) {
           SymbolGlyph(this.sortFieldSymbol())
             .fontSize(15)

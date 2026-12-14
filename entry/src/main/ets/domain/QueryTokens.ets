@@ -64,19 +64,19 @@ function sizeLabelFor(alias: string): string | undefined {
   switch (alias) {
     case 'empty':
     case '空':
-      return '大小: 空文件 (0 B)';
+      return '大小: 空文件';
     case 'tiny':
-      return '大小: 微小 (≤16KB)';
+      return '大小: ≤16KB';
     case 'small':
-      return '大小: 较小 (16KB~1MB)';
+      return '大小: 16KB~1MB';
     case 'medium':
-      return '大小: 中等 (1~16MB)';
+      return '大小: 1~16MB';
     case 'large':
-      return '大小: 较大 (16~128MB)';
+      return '大小: 16~128MB';
     case 'huge':
-      return '大小: 巨大 (128MB~1GB)';
+      return '大小: 128MB~1GB';
     case 'gigantic':
-      return '大小: 超大 (>1GB)';
+      return '大小: >1GB';
     default:
       return undefined;
   }
