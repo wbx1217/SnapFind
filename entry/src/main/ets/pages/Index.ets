@@ -53,6 +53,7 @@ struct Index {
   private userToggledPanes: boolean = false;
   @Local searchInputFocused: boolean = false;
   @Local showTokenOverflowPopup: boolean = false;
+  @Local searchBarWidth: number = 460;
   private searchCursorStart: number = 0;
   private searchCursorEnd: number = 0;
   private customExtFocused: boolean = false;
@@ -970,38 +971,52 @@ struct Index {
                 .flexShrink(0)
 
               if (this.vm.queryTokens.length > 0) {
-                if (shouldCollapseTokens(this.vm.queryTokens, this.searchMaxWidth())) {
-                  Row({ space: 4 }) {
+                if (shouldCollapseTokens(this.vm.queryTokens, this.searchBarWidth, 140)) {
+                  Row({ space: 2 }) {
                     Text(`${this.vm.queryTokens.length} 个条件`)
                       .fontSize(11)
                       .fontColor(AppColor.brand)
                       .fontWeight(FontWeight.Medium)
-                    SymbolGlyph($r('sys.symbol.xmark'))
-                      .fontSize(10)
-                      .fontColor([AppColor.brand])
+                      .padding({ left: 8, right: 2, top: 4, bottom: 4 })
+                      .onHover((isHover: boolean) => {
+                        this.showTokenOverflowPopup = isHover;
+                      })
+                      .onClick(() => {
+                        this.showTokenOverflowPopup = !this.showTokenOverflowPopup;
+                      })
+                      .bindPopup(this.showTokenOverflowPopup, {
+                        message: this.vm.queryTokens.map((t: QueryToken): string => t.label).join(' · '),
+                        placement: Placement.Bottom,
+                        enableArrow: true,
+                        focusable: false,
+                        mask: false,
+                        autoCancel: true,
+                        onStateChange: (e) => {
+                          if (!e.isVisible) {
+                            this.showTokenOverflowPopup = false;
+                          }
+                        },
+                      })
+                    Stack() {
+                      SymbolGlyph($r('sys.symbol.xmark'))
+                        .fontSize(10)
+                        .fontColor([AppColor.brand])
+                    }
+                    .width(20)
+                    .height(20)
+                    .borderRadius(10)
+                    .hoverEffect(HoverEffect.Highlight)
+                    .accessibilityText('清除全部筛选条件')
+                    .onClick(() => {
+                      this.showTokenOverflowPopup = false;
+                      this.vm.clearQueryTokens();
+                    })
                   }
                   .height(24)
-                  .padding({ left: 8, right: 6 })
+                  .padding({ right: 3 })
                   .borderRadius(12)
                   .backgroundColor(AppColor.select)
                   .flexShrink(0)
-                  .onHover((isHover: boolean) => {
-                    this.showTokenOverflowPopup = isHover;
-                  })
-                  .bindPopup(this.showTokenOverflowPopup, {
-                    message: this.vm.queryTokens.map((t: QueryToken): string => t.label).join(' · '),
-                    placementOnTop: false,
-                    autoCancel: true,
-                    onStateChange: (e) => {
-                      if (!e.isVisible) {
-                        this.showTokenOverflowPopup = false;
-                      }
-                    },
-                  })
-                  .onClick(() => {
-                    this.showTokenOverflowPopup = false;
-                    this.vm.clearQueryTokens();
-                  })
                 } else {
                   Row({ space: 4 }) {
                     ForEach(this.vm.queryTokens, (tok: QueryToken) => {
@@ -1090,6 +1105,12 @@ struct Index {
             .width('100%')
             .constraintSize({ maxWidth: this.searchMaxWidth() })
             .height(38)
+            .onAreaChange((_oldArea: Area, newArea: Area) => {
+              const w: number = Number(newArea.width);
+              if (w > 0 && Math.abs(w - this.searchBarWidth) >= 2) {
+                this.searchBarWidth = w;
+              }
+            })
             .padding({ left: 12, right: 10 })
             .borderRadius(AppRadius.search)
             .backgroundColor(AppColor.surface)

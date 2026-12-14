@@ -62,6 +62,12 @@ describe('QueryTokens / 语法提取与 IME 保护', () => {
     const t1 = parseSingleToken('size:>10mb')!;
     const t2 = parseSingleToken('dm:7d')!;
     const t3 = parseSingleToken('size:large')!;
+    const t4 = parseSingleToken('size:1mb..10mb')!;
+    const t5 = parseSingleToken('size:<1mb')!;
+    const t6 = parseSingleToken('size:>1gb')!;
+    expect(t4.label).assertEqual('大小: 1MB~10MB');
+    expect(t5.label).assertEqual('大小: <1MB');
+    expect(t6.label).assertEqual('大小: >1GB');
     let list = upsertFacetToken([], t1, 'size');
     list = upsertFacetToken(list, t2, 'dm');
     list = upsertFacetToken(list, t3, 'size');

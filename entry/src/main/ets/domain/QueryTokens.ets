@@ -153,6 +153,14 @@ function formatSizeLabel(val: string): string {
   if (named !== undefined) {
     return named;
   }
+  const rangeIdx = low.indexOf('..');
+  if (rangeIdx >= 0) {
+    const lo = low.slice(0, rangeIdx).toUpperCase();
+    const hi = low.slice(rangeIdx + 2).toUpperCase();
+    if (lo.length > 0 && hi.length > 0) {
+      return `大小: ${lo}~${hi}`;
+    }
+  }
   return `大小: ${val.toUpperCase()}`;
 }
 

@@ -163,30 +163,44 @@ export struct SearchFilterBar {
           this.onInteract();
           this.vm.setSizeToken(null);
         })
-      MenuItem({ content: '空文件 (0 B)' })
-        .selected(this.vm.activeSizeRaw() === 'empty')
-        .onClick(() => {
-          this.onInteract();
-          this.vm.setSizeToken('empty');
-        })
-      MenuItem({ content: '大于 1 MB' })
-        .selected(this.vm.activeSizeRaw() === '>1mb')
-        .onClick(() => {
-          this.onInteract();
-          this.vm.setSizeToken('>1mb');
-        })
-      MenuItem({ content: '大于 10 MB' })
-        .selected(this.vm.activeSizeRaw() === '>10mb')
-        .onClick(() => {
-          this.onInteract();
-          this.vm.setSizeToken('>10mb');
-        })
-      MenuItem({ content: '大于 100 MB' })
-        .selected(this.vm.activeSizeRaw() === '>100mb')
-        .onClick(() => {
-          this.onInteract();
-          this.vm.setSizeToken('>100mb');
-        })
+      MenuItemGroup({ header: '常用分档' }) {
+        MenuItem({ content: '空文件 (0 B)' })
+          .selected(this.vm.activeSizeRaw() === 'empty')
+          .onClick(() => {
+            this.onInteract();
+            this.vm.setSizeToken('empty');
+          })
+        MenuItem({ content: '小于 1 MB (0 ~ 1 MB)' })
+          .selected(this.vm.activeSizeRaw() === '<1mb')
+          .onClick(() => {
+            this.onInteract();
+            this.vm.setSizeToken('<1mb');
+          })
+        MenuItem({ content: '较小 (1 ~ 10 MB)' })
+          .selected(this.vm.activeSizeRaw() === '1mb..10mb')
+          .onClick(() => {
+            this.onInteract();
+            this.vm.setSizeToken('1mb..10mb');
+          })
+        MenuItem({ content: '中等 (10 ~ 100 MB)' })
+          .selected(this.vm.activeSizeRaw() === '10mb..100mb')
+          .onClick(() => {
+            this.onInteract();
+            this.vm.setSizeToken('10mb..100mb');
+          })
+        MenuItem({ content: '较大 (100 MB ~ 1 GB)' })
+          .selected(this.vm.activeSizeRaw() === '100mb..1gb')
+          .onClick(() => {
+            this.onInteract();
+            this.vm.setSizeToken('100mb..1gb');
+          })
+        MenuItem({ content: '超大 (> 1 GB)' })
+          .selected(this.vm.activeSizeRaw() === '>1gb')
+          .onClick(() => {
+            this.onInteract();
+            this.vm.setSizeToken('>1gb');
+          })
+      }
     }
   }
 
