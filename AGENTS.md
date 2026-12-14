@@ -9,6 +9,7 @@ Git root is `fileSearch_ohos/` (not the outer workspace folder).
 
 ## Context Pointers (Read On Demand)
 - **Reviewing a diff or checking repo conventions**: read `CODING_STANDARDS.md`.
+- **Verifying a feature on the HarmonyOS 2in1 emulator**: read `.agents/skills/verify-snapfind/SKILL.md` and its `features/README.md`.
 - **Changing directory scope, permissions, or excludes**: read `docs/adr/ADR-001-directory-scope-and-permission.md`, `ADR-002-directory-tree-and-blacklist.md`, `ADR-003-default-excludes-and-conflict.md`.
 - **Changing ArkUI navigation, V2 state, or result list rendering**: read `docs/adr/ADR-004-navigation-hds-and-v2.md` and `ADR-005-result-identity-and-incremental-updates.md`.
 - **Using or adding domain terms**: read `docs/GLOSSARY.md`.

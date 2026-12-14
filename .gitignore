@@ -25,3 +25,6 @@
 
 # 调试用临时截图与布局导出
 /.tmp
+
+# Local emulator verification proof artifacts
+.verify-artifacts/
