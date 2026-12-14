@@ -19,6 +19,8 @@ export struct SearchFilterBar {
   @Event onCustomFocusChange: (focused: boolean) => void = (_focused: boolean): void => {};
   @Event onInteract: () => void = (): void => {};
   @Local customInput: string = '';
+  @Local hoverSizeTip: boolean = false;
+  @Local hoverDmTip: boolean = false;
 
   @Monitor('vm.activeMask')
   onCategoryChanged(): void {
@@ -460,41 +462,75 @@ export struct SearchFilterBar {
         .color(AppColor.divider)
         .flexShrink(0)
 
-      // 条件筛选区（大小 / 时间）：采用纯文本 + 下拉箭头，与右侧排序图标彻底区分
+      // 条件筛选区（大小 / 时间）：纯语义彩色图标按钮，与右侧排序/数量风格统一并以竖线隔开
       Row({ space: 6 }) {
-        Row({ space: 3 }) {
-          Text(this.sizeChipText())
-            .fontSize(AppText.caption)
-            .fontWeight(this.vm.activeSizeRaw().length > 0 ? FontWeight.Medium : FontWeight.Regular)
-            .fontColor(this.vm.activeSizeRaw().length > 0 ? AppColor.textEmphasize : AppColor.textSecondary)
-          SymbolGlyph($r('sys.symbol.chevron_down'))
-            .fontSize(10)
-            .fontColor([this.vm.activeSizeRaw().length > 0 ? AppColor.iconEmphasize : AppColor.iconSecondary])
+        Stack() {
+          SymbolGlyph($r('sys.symbol.externaldrive'))
+            .fontSize(15)
+            .renderingStrategy(SymbolRenderingStrategy.MULTIPLE_COLOR)
+            .fontColor(['#D97706', '#F59E0B'])
         }
-        .height(28)
-        .padding({ left: 9, right: 7 })
-        .borderRadius(AppRadius.pill)
+        .width(30)
+        .height(30)
+        .borderRadius(9)
         .backgroundColor(this.vm.activeSizeRaw().length > 0 ? AppColor.select : AppColor.surface)
-        .border({ width: 0.6, color: this.vm.activeSizeRaw().length > 0 ? AppColor.selectBorder : AppColor.cardBorder })
+        .border({
+          width: this.vm.activeSizeRaw().length > 0 ? 0.8 : 0.5,
+          color: this.vm.activeSizeRaw().length > 0 ? AppColor.selectBorder : AppColor.cardBorder,
+        })
         .hoverEffect(HoverEffect.Highlight)
+        .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.92 })
+        .onHover((isHover: boolean) => {
+          this.hoverSizeTip = isHover;
+        })
+        .bindPopup(this.hoverSizeTip, {
+          message: this.vm.activeSizeRaw().length > 0 ? `大小: ${this.sizeChipText()}` : '按大小筛选',
+          placement: Placement.Bottom,
+          enableArrow: true,
+          focusable: false,
+          mask: false,
+          autoCancel: true,
+          onStateChange: (e) => {
+            if (!e.isVisible) {
+              this.hoverSizeTip = false;
+            }
+          },
+        })
         .bindMenu(this.sizeFilterMenu)
         .accessibilityText('按大小筛选')
 
-        Row({ space: 3 }) {
-          Text(this.dmChipText())
-            .fontSize(AppText.caption)
-            .fontWeight(this.vm.activeDmRaw().length > 0 ? FontWeight.Medium : FontWeight.Regular)
-            .fontColor(this.vm.activeDmRaw().length > 0 ? AppColor.textEmphasize : AppColor.textSecondary)
-          SymbolGlyph($r('sys.symbol.chevron_down'))
-            .fontSize(10)
-            .fontColor([this.vm.activeDmRaw().length > 0 ? AppColor.iconEmphasize : AppColor.iconSecondary])
+        Stack() {
+          SymbolGlyph($r('sys.symbol.clock'))
+            .fontSize(15)
+            .renderingStrategy(SymbolRenderingStrategy.MULTIPLE_COLOR)
+            .fontColor(['#059669', '#34D399'])
         }
-        .height(28)
-        .padding({ left: 9, right: 7 })
-        .borderRadius(AppRadius.pill)
+        .width(30)
+        .height(30)
+        .borderRadius(9)
         .backgroundColor(this.vm.activeDmRaw().length > 0 ? AppColor.select : AppColor.surface)
-        .border({ width: 0.6, color: this.vm.activeDmRaw().length > 0 ? AppColor.selectBorder : AppColor.cardBorder })
+        .border({
+          width: this.vm.activeDmRaw().length > 0 ? 0.8 : 0.5,
+          color: this.vm.activeDmRaw().length > 0 ? AppColor.selectBorder : AppColor.cardBorder,
+        })
         .hoverEffect(HoverEffect.Highlight)
+        .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.92 })
+        .onHover((isHover: boolean) => {
+          this.hoverDmTip = isHover;
+        })
+        .bindPopup(this.hoverDmTip, {
+          message: this.vm.activeDmRaw().length > 0 ? `时间: ${this.dmChipText()}` : '按修改时间筛选',
+          placement: Placement.Bottom,
+          enableArrow: true,
+          focusable: false,
+          mask: false,
+          autoCancel: true,
+          onStateChange: (e) => {
+            if (!e.isVisible) {
+              this.hoverDmTip = false;
+            }
+          },
+        })
         .bindMenu(this.dmFilterMenu)
         .accessibilityText('按修改时间筛选')
       }
