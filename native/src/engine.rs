@@ -36,7 +36,7 @@ struct NarrowCacheEntry {
 
 fn can_narrow_query(q: &str) -> bool {
     let t = q.trim();
-    !t.is_empty() && !t.contains([':', '*', '\'', '/', '\\', '"'])
+    !t.is_empty() && !t.contains([':', '：', '*', '\'', '/', '\\', '"'])
 }
 
 fn can_store_narrow(q: &str) -> bool {

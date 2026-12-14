@@ -168,7 +168,16 @@ export function parseSingleToken(atom: string): QueryToken | null {
     const raw = `ext:${ext}`;
     return { id: raw, facet: 'ext', raw, label: `后缀: ${ext}` };
   }
-  const colon = atom.indexOf(':');
+  const halfColon = atom.indexOf(':');
+  const fullColon = atom.indexOf('：');
+  let colon = -1;
+  if (halfColon > 0 && fullColon > 0) {
+    colon = Math.min(halfColon, fullColon);
+  } else if (halfColon > 0) {
+    colon = halfColon;
+  } else if (fullColon > 0) {
+    colon = fullColon;
+  }
   if (colon <= 0) {
     return null;
   }
@@ -176,7 +185,7 @@ export function parseSingleToken(atom: string): QueryToken | null {
   const val = atom.slice(colon + 1);
   if (key === 'ext' && val.length > 0) {
     const list = val
-      .split(/[;,|]/)
+      .split(/[;,|；，]/)
       .map((s) => s.trim().toLowerCase().replace(/^[*\.]+|\.+$/g, ''))
       .filter((s) => s.length > 0);
     if (list.length === 0) {
@@ -186,7 +195,7 @@ export function parseSingleToken(atom: string): QueryToken | null {
     return { id: raw, facet: 'ext', raw, label: `后缀: ${list.join(', ')}` };
   }
   if (key === 'type' && val.length > 0) {
-    const parts = val.split(/[;,|]/).map((s) => s.trim().toLowerCase()).filter((s) => s.length > 0);
+    const parts = val.split(/[;,|；，]/).map((s) => s.trim().toLowerCase()).filter((s) => s.length > 0);
     const labels: string[] = [];
     for (const p of parts) {
       const lbl = typeLabelFor(p);

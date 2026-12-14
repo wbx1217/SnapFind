@@ -103,8 +103,8 @@ pub fn parse_query(input: &str, now_sec: i64, utc_offset_sec: i64) -> ParsedQuer
             }
         }
 
-        // `key:value` 语法
-        if let Some((key, val)) = raw_atom.split_once(':') {
+        // `key:value` / `key：value` 语法（兼容中文全角冒号）
+        if let Some((key, val)) = raw_atom.split_once([':', '：']) {
             let key_lower = key.to_ascii_lowercase();
             match key_lower.as_str() {
                 "ext" => {
@@ -213,7 +213,7 @@ fn split_atoms(input: &str) -> Vec<&str> {
 }
 
 fn push_exts(out: &mut Vec<String>, raw: &str) {
-    for part in raw.split([';', ',', '|']) {
+    for part in raw.split([';', ',', '|', '；', '，']) {
         let clean = part
             .trim()
             .to_ascii_lowercase()
@@ -228,7 +228,7 @@ fn push_exts(out: &mut Vec<String>, raw: &str) {
 
 fn parse_type_list(val: &str) -> Option<u32> {
     let mut mask = 0u32;
-    for part in val.split([';', ',', '|']) {
+    for part in val.split([';', ',', '|', '；', '，']) {
         let w = part.trim().to_ascii_lowercase();
         let bit = match w.as_str() {
             "folder" | "folders" | "dir" | "文件夹" | "目录" => KIND_FOLDER,
@@ -522,5 +522,15 @@ mod tests {
         let nov_start = days_from_civil(2026, 11, 1) * DAY_SECS - offset;
         let dec_start = days_from_civil(2026, 12, 1) * DAY_SECS - offset;
         assert_eq!(q_month.mtime_range, Some((nov_start, dec_start)));
+    }
+
+    #[test]
+    fn parses_full_width_chinese_colon_and_separators() {
+        let q = parse_query("ext：pdf；docx type：图片，视频 size：>10mb dm：7d folder：", 1_700_000_000, 0);
+        assert_eq!(q.exts, vec!["pdf", "docx"]);
+        assert_eq!(q.type_mask, KIND_IMAGE | KIND_VIDEO);
+        assert!(q.size_range.is_some());
+        assert!(q.mtime_range.is_some());
+        assert_eq!(q.item_kind, Some(ItemKindFilter::Folder));
     }
 }

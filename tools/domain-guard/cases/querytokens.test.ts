@@ -42,6 +42,13 @@ describe('QueryTokens / 语法提取与 IME 保护', () => {
     const multi = extractCompletedTokens('size:>10mb ext:pdf 年度报告', false);
     expect(multi.tokens.length).assertEqual(2);
     expect(multi.rest).assertEqual('年度报告');
+
+    const fullWidth = extractCompletedTokens('ext：pdf；docx type：图片 dm：今天 报告 ', false);
+    expect(fullWidth.tokens.length).assertEqual(3);
+    expect(fullWidth.tokens[0].raw).assertEqual('ext:pdf;docx');
+    expect(fullWidth.tokens[1].raw).assertEqual('type:图片');
+    expect(fullWidth.tokens[2].raw).assertEqual('dm:今天');
+    expect(fullWidth.rest).assertEqual('报告 ');
   });
 
   it('未知 foo: 保留为普通文本且 *.png 转为 ext:png', () => {
