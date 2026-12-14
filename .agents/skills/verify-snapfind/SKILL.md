@@ -23,7 +23,7 @@ node $EMU <subcommand> [args]
 
 Supported subcommands: `doctor`, `install [hap]`, `launch`, `stop`, `layout [out.json]`, `click <selector>`, `ime <en|zh>`, `type <selector> <text>`, `key <Enter|Backspace|Escape|Down|Up|Space|Shift>`, `screenshot <out.png>`, `logs [out.txt]`, `seed-file <subpath>`, `rm-file <subpath>`.
 
-**IME rule**: Always run `node $EMU ime en` before typing ASCII search terms or filter syntax (`ext:pdf `, `size:>10mb `, pinyin queries), and `node $EMU ime zh` when testing Chinese input. `ime <en|zh>` probes `:` (`:` = English, `：` = Chinese) in `main_search_input`, erases the probe, and toggles with `Shift` (`keyEvent 2047`) if needed.
+**IME rule**: Always run `node $EMU ime en` **before** typing English, pinyin, or filter syntax (`ext:pdf `, `size:>10mb `). If you ever type English while Chinese IME (`zh`) is active, text stays uncommitted in `pinyinTextInput` until you press `Enter` (`node $EMU key Enter`), so prefer switching to `en` upfront. `ime <en|zh>` probes `:` (`:` = English, `：` = Chinese) in `main_search_input`, erases the probe, and toggles with `Shift` (`keyEvent 2047`) if needed.
 
 Override `hdc` path via `HDC_BIN` if DevEco Studio is not at `D:\Program Files\Huawei\DevEco Studio`.
 
