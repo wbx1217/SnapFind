@@ -560,7 +560,7 @@ impl Task for SearchTask {
             &self.exts,
             self.mode,
             self.utc_offset_sec,
-            Some(u64::from(self.seq)),
+            (self.seq > 0).then_some(u64::from(self.seq)),
         ))
     }
 
