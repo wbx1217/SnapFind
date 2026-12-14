@@ -4,11 +4,11 @@
 
 | 术语 | 文档口径 | 本工程口径（2026-12-06） |
 |---|---|---|
-| FileEntry | 24B 紧凑结构（name_offset + parent 坐标 + category），无堆指针 | `model.rs` 的 16B `CompactEntry` + 24B `MetaCell`（seqlock + 原子状态位），文件名存于连续 `lower_arena`/`orig_arena` |
-| IndexChunk / Arena | 4096 条不可变分块 + `name_arena` 字节池 | `model.rs` 的不可变 `IndexStore`（去重父目录表 + CSR 目录索引 + 双字节池），搜索时 O(1) `Arc::clone` |
+| FileEntry | 24B 紧凑结构（name_offset + parent 坐标 + category），无堆指针 | `model.rs` 的 16B `CompactEntry` + `UniqueName`（16B 去重名池 + 32-bit `char_mask` + 按需 `pinyin_arena`）+ 24B `MetaCell`（seqlock + 原子状态位） |
+| IndexChunk / Arena | 4096 条不可变分块 + `name_arena` 字节池 | `model.rs` 的不可变 `IndexStore`（去重父目录表 + CSR 目录索引 + 唯一名去重池），搜索时 O(1) `Arc::clone` |
 | 双缓冲 / arc-swap | 前台 FrontStore + 后台 BackStore，扫完原子替换 | `index.rs` 在写锁内原子替换 `Arc<IndexStore>`，配合两阶段扫描（命名空间提交 + 后台 `fstatat` 元数据校准） |
 | 缓存秒开 | rkyv + mmap 冷启动 <5ms | `snapshot.rs` 自研二进制前缀压缩快照 + CRC 校验，冷启动约 ~200ms 秒开；退后台经 `flushSnapshot` 同步落盘 |
-| search_seq 取消 | 每次输入递增序号，旧搜索在分块间隙中止 | ArkTS 侧 120ms 防抖；Rust 搜索是流式有界 Top-K 短任务，无序号取消 |
+| search_seq 取消 | 每次输入递增序号，旧搜索在分块间隙中止 | 已实现：`searchAsync` 基于 `napi AsyncTask` + 20ms 防抖 + `SearchSeqGate` + 16K 分块 `latest_search_seq` 取消 + `within` 递增收窄缓存 |
 | getResultsSlice | search 只回命中数，UI 按 offset/limit 取可见切片 | `search()` 一次回传最多 `MAX_RESULTS=200` 条完整 `SearchHit`，前端按 20/50/100/200 切片展示 |
 | FileCategory | u8 位掩码，Folder=1<<0、Document=1<<1... | `file_kind.rs` u32 位掩码，Document=1<<0、Folder=1<<6（值不同，语义一致） |
 | 分类零分配 | 栈上 `[u8;10]` 小写化，扫描热路径零堆分配 | `classify_lower()` 复用扫描期已小写化的文件名 + `OnceLock<HashMap>` O(1) 查表 |
@@ -18,7 +18,7 @@
 | Preferences 持久化 | 自定义目录存 Preferences，冷启动 `activatePermission` 自动激活 | 已实现：`RootAuthStore` 只存 uri/path/label，冷启动 activate 实测有效 |
 | openFileItem | `fileUri.getUriFromPath` + `startAbility(viewData)` + 双击/Enter | 已实现：`FileActionService` 支持打开文件/定位目录/系统快速预览（Space）/复制路径（Ctrl+Shift+C）/ShareKit 与碰一碰分享 |
 | 高亮区间 | 前端对文件名做多关键词区间合并 | Rust `query.rs` 收集全部命中并合并重叠/相邻区间，转 UTF-16 码元回传，前端 `buildHighlightSegments` 切 Span |
-| 搜索语法 | 空格分词 AND + 类型位掩码 | 一致；另有后缀白名单过滤、名称/修改时间/大小排序与空查询按 mtime 倒序 |
+| 搜索语法 | 空格分词 AND + 类型位掩码 | 已升级：`query_parser.rs` + `QueryTokens.ets` 统一支持 `ext:`/`*.`/`type:`/`size:`/`dm:`/`file:`/`folder:`/`dir/name`/`'exact` 与内联 Token 胶囊；支持中文拼音与 `Frecency` 智能相关度排序；跳字模糊收于底部「相似结果」折叠行；`Overlay` 增量层支持 `ENOENT` 隐藏与局部刷新 |
 | 授权根 | 文档称「自定义目录」/「个人目录根」 | 一次 Picker 选中的目录（实际为 `存储位置 → user → 个人`），URI 持久化后覆盖其整棵子树 |
 | 索引根 | 文档未区分 | 真正交给 Rust 扫描的目录，由勾选结果归一化得出，不等于用户点的每个节点 |
 | 包含集合 / 排除集合 | 文档未涉及 | 三态勾选的结果：include 为要搜的根；exclude 为父已被包含、但被单独取消的子目录 |
