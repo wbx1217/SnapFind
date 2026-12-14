@@ -16,6 +16,11 @@ export const KIND_OTHER: number = 1 << 7;
 export const SORT_NAME: number = 0;
 export const SORT_MTIME: number = 1;
 export const SORT_SIZE: number = 2;
+export const SORT_RELEVANCE: number = 3;
+
+/** 搜索模式：0 = 主结果（字面 + 拼音），1 = 仅相似结果（严格排除主结果命中）。 */
+export const SEARCH_MODE_PRIMARY: number = 0;
+export const SEARCH_MODE_SIMILAR_ONLY: number = 1;
 
 /** 一次排序选择：字段 + 方向。 */
 export class SortOrder {
@@ -28,13 +33,10 @@ export class SortOrder {
   }
 
   /**
-   * 默认排序：按修改时间降序（最近改过的在前）。
-   *
-   * 为什么不是名称升序：用户打开搜索框的第一批结果应该是「我最近动过的文件」，
-   * 这比字典序更符合直觉。名称升序仍可选，只是不作为默认。
+   * 默认排序：智能相关度（有搜索词时按匹配度 + 常用度 + 路径权重；空查询自动回退「最近修改」）。
    */
   static defaultOrder(): SortOrder {
-    return new SortOrder(SORT_MTIME, false);
+    return new SortOrder(SORT_RELEVANCE, false);
   }
 
   static of(field: number, asc: boolean): SortOrder {
@@ -58,7 +60,12 @@ export class SortOrder {
       return fallback;
     }
     const field: number = Number(parts[0]);
-    if (field !== SORT_NAME && field !== SORT_MTIME && field !== SORT_SIZE) {
+    if (
+      field !== SORT_NAME &&
+      field !== SORT_MTIME &&
+      field !== SORT_SIZE &&
+      field !== SORT_RELEVANCE
+    ) {
       return fallback;
     }
     // 方向只认 '0'/'1'，别把 'true' / ' 1' 之类悄悄当成合法值。
@@ -71,6 +78,8 @@ export class SortOrder {
   /** 菜单文案。 */
   label(): string {
     switch (this.field) {
+      case SORT_RELEVANCE:
+        return '智能相关度';
       case SORT_MTIME:
         return this.asc ? '修改时间（最早）' : '修改时间（最近）';
       case SORT_SIZE:
@@ -82,11 +91,8 @@ export class SortOrder {
 
   /**
    * 该排序是否依赖 stat 结果。
-   *
-   * 名称不依赖：扫描期间也能给出精确顺序，所以切到它无需任何提示。
-   * 时间与大小依赖：扫描未完成时顺序依据可能是旧值，界面需要说明。
    */
   dependsOnMeta(): boolean {
-    return this.field !== SORT_NAME;
+    return this.field === SORT_MTIME || this.field === SORT_SIZE;
   }
 }

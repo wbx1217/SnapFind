@@ -24,7 +24,7 @@ export const DISPLAY_COUNT_OPTIONS: number[] = [20, 50, 100, 200];
 /** 首次启动的默认显示数量。 */
 export const DEFAULT_DISPLAY_COUNT: number = 50;
 
-export const SEARCH_DEBOUNCE_MS: number = 120;
+export const SEARCH_DEBOUNCE_MS: number = 20;
 export const PROGRESS_POLL_MS: number = 500;
 /** 「重新扫描」的最小点击间隔：连点会中断上一次扫描并让它重头遍历，纯属浪费。 */
 export const RESCAN_MIN_INTERVAL_MS: number = 800;

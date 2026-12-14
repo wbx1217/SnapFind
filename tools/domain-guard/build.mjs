@@ -25,6 +25,9 @@ const SEEDS = [
   'domain/ExtFilter.ets',
   'domain/ExtTable.ets',
   'domain/TreemapViewport.ets',
+  'domain/QueryTokens.ets',
+  'domain/SimilarListModel.ets',
+  'domain/SearchSeqGate.ets',
   'common/util/FormatUtils.ets',
   'common/util/HighlightUtils.ets',
 ];
