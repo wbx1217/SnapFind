@@ -8,6 +8,7 @@ import {
 } from '../common/constants/AppConfig';
 import { KIND_ALL, KIND_FOLDER } from '../common/constants/SearchKinds';
 import { AppColor, AppRadius, AppSpace, AppText } from '../common/theme/AppTheme';
+import { QueryToken, shouldCollapseTokens, shouldPopTokenOnBackspace } from '../domain/QueryTokens';
 import { Breadcrumb, buildBreadcrumbs, parentPathOf } from '../domain/TreemapViewport';
 import { DirectoryScopeSheet } from '../components/DirectoryScopeSheet';
 import { IndexStatusPill } from '../components/IndexStatusPill';
@@ -48,9 +49,12 @@ struct Index {
   @Local scopeInitialSetup: boolean = false;
   @Local scopeCloseToken: number = 0;
   private listScroller: Scroller = new Scroller();
-  private searchController: SearchController = new SearchController();
+  private searchController: TextInputController = new TextInputController();
   private userToggledPanes: boolean = false;
-  private searchInputFocused: boolean = false;
+  @Local searchInputFocused: boolean = false;
+  @Local showTokenOverflowPopup: boolean = false;
+  private searchCursorStart: number = 0;
+  private searchCursorEnd: number = 0;
   private customExtFocused: boolean = false;
   private disposed: boolean = false;
   private authorizing: boolean = false;
@@ -325,9 +329,23 @@ struct Index {
       return false;
     }
 
+    if (event.keyCode === KeyCode.KEYCODE_DEL
+      && shouldPopTokenOnBackspace(
+        this.vm.query,
+        this.searchCursorStart,
+        this.searchCursorEnd,
+        this.vm.queryTokens.length
+      )) {
+      if (this.vm.popLastQueryToken()) {
+        return true;
+      }
+    }
+
     if (event.keyCode === KeyCode.KEYCODE_ESCAPE) {
       if (this.vm.query.length > 0) {
         this.vm.onQueryChanged('');
+      } else if (this.vm.queryTokens.length > 0) {
+        this.vm.clearQueryTokens();
       } else {
         this.focusWorkspace();
       }
@@ -459,6 +477,11 @@ struct Index {
         event.stopPropagation();
         return;
       }
+      if (this.vm.queryTokens.length > 0) {
+        this.vm.clearQueryTokens();
+        event.stopPropagation();
+        return;
+      }
       if (this.searchInputFocused) {
         this.focusWorkspace();
         event.stopPropagation();
@@ -499,6 +522,11 @@ struct Index {
     // 非文本输入态（焦点位于工作台锚点或结果列表）时，承接无修饰键 Enter 打开与 Space 快速预览。
     if ((event.keyCode === KeyCode.KEYCODE_ENTER || event.keyCode === KeyCode.KEYCODE_NUMPAD_ENTER)
       && !this.searchInputFocused && !this.customExtFocused) {
+      if (this.vm.similarFocused) {
+        this.vm.toggleSimilarSection();
+        event.stopPropagation();
+        return;
+      }
       if (this.openCurrentSelection()) {
         event.stopPropagation();
       }
@@ -507,6 +535,11 @@ struct Index {
 
     if (event.keyCode === KeyCode.KEYCODE_SPACE
       && !this.searchInputFocused && !this.customExtFocused) {
+      if (this.vm.similarFocused) {
+        this.vm.toggleSimilarSection();
+        event.stopPropagation();
+        return;
+      }
       const target: ResultItem | null = this.vm.selectedItem;
       if (target !== null && (target.hit.kind & KIND_FOLDER) === 0) {
         this.previewSelectedByKey(target);
@@ -924,44 +957,142 @@ struct Index {
           .justifyContent(FlexAlign.Start)
           .alignItems(VerticalAlign.Center)
 
-          // 中间：左锚定搜索框（左留 AppSpace.md 与下方结果列表卡片左边界像素级对齐，永不被右侧推挤）
+          // 中间：统一视觉外框搜索栏（左放大镜 + 内联条件 Token 胶囊 + 无边框 TextInput + 清除按钮）
           Row() {
-            Search({
-              value: this.vm.query,
-              placeholder: this.viewMode === 1
-                ? '在空间分布中过滤高亮...'
-                : '搜索文件名，空格分隔多词（如：鸿蒙 pdf）…',
-              controller: this.searchController,
-            })
-              .id(MAIN_SEARCH_ID)
-              .width('100%')
-              .constraintSize({ maxWidth: this.searchMaxWidth() })
-              .height(38)
-              .borderRadius(AppRadius.search)
-              .backgroundColor(AppColor.surface)
-              .border({ width: 0.6, color: AppColor.cardBorder })
-              .placeholderColor(AppColor.textTertiary)
-              .placeholderFont({ size: AppText.body })
-              .textFont({ size: AppText.body })
-              .copyOption(CopyOptions.LocalDevice)
-              .onFocus(() => {
-                this.searchInputFocused = true;
-              })
-              .onBlur(() => {
-                this.searchInputFocused = false;
-              })
-              .onChange((value: string) => {
-                this.vm.onQueryChanged(value);
-                this.treemapVm.onQueryChanged(value);
-              })
-              .onSubmit(() => {
-                if (this.viewMode === 1) {
-                  this.focusWorkspace();
+            Row({ space: 6 }) {
+              SymbolGlyph($r('sys.symbol.magnifyingglass'))
+                .fontSize(15)
+                .fontColor([AppColor.iconSecondary])
+                .flexShrink(0)
+
+              if (this.vm.queryTokens.length > 0) {
+                if (shouldCollapseTokens(this.vm.queryTokens, this.searchMaxWidth())) {
+                  Row({ space: 4 }) {
+                    Text(`${this.vm.queryTokens.length} 个条件`)
+                      .fontSize(11)
+                      .fontColor(AppColor.brand)
+                      .fontWeight(FontWeight.Medium)
+                    SymbolGlyph($r('sys.symbol.xmark'))
+                      .fontSize(10)
+                      .fontColor([AppColor.brand])
+                  }
+                  .height(24)
+                  .padding({ left: 8, right: 6 })
+                  .borderRadius(12)
+                  .backgroundColor(AppColor.select)
+                  .flexShrink(0)
+                  .onHover((isHover: boolean) => {
+                    this.showTokenOverflowPopup = isHover;
+                  })
+                  .bindPopup(this.showTokenOverflowPopup, {
+                    message: this.vm.queryTokens.map((t: QueryToken): string => t.label).join(' · '),
+                    placementOnTop: false,
+                    autoCancel: true,
+                    onStateChange: (e) => {
+                      if (!e.isVisible) {
+                        this.showTokenOverflowPopup = false;
+                      }
+                    },
+                  })
+                  .onClick(() => {
+                    this.showTokenOverflowPopup = false;
+                    this.vm.clearQueryTokens();
+                  })
                 } else {
-                  this.openCurrentSelection();
+                  Row({ space: 4 }) {
+                    ForEach(this.vm.queryTokens, (tok: QueryToken) => {
+                      Row({ space: 4 }) {
+                        Text(tok.label)
+                          .fontSize(11)
+                          .fontColor(AppColor.brand)
+                          .maxLines(1)
+                        SymbolGlyph($r('sys.symbol.xmark'))
+                          .fontSize(10)
+                          .fontColor([AppColor.brand])
+                      }
+                      .height(24)
+                      .padding({ left: 8, right: 6 })
+                      .borderRadius(12)
+                      .backgroundColor(AppColor.select)
+                      .onClick(() => {
+                        this.vm.removeQueryToken(tok.id);
+                      })
+                    }, (tok: QueryToken): string => tok.id)
+                  }
+                  .flexShrink(0)
                 }
+              }
+
+              TextInput({
+                text: this.vm.query,
+                placeholder: this.viewMode === 1
+                  ? '在空间分布中过滤高亮...'
+                  : '搜索文件名或输入 ext:pdf size:>10mb dm:7d…',
+                controller: this.searchController,
               })
-              .onKeyPreIme((event: KeyEvent): boolean => this.handleSearchPreImeKey(event))
+                .id(MAIN_SEARCH_ID)
+                .layoutWeight(1)
+                .height('100%')
+                .padding({ left: 2, right: 2 })
+                .backgroundColor(Color.Transparent)
+                .placeholderColor(AppColor.textTertiary)
+                .placeholderFont({ size: AppText.body })
+                .fontSize(AppText.body)
+                .fontColor(AppColor.textPrimary)
+                .copyOption(CopyOptions.LocalDevice)
+                .onFocus(() => {
+                  this.searchInputFocused = true;
+                })
+                .onBlur(() => {
+                  this.searchInputFocused = false;
+                  this.vm.setComposingIme(false);
+                })
+                .onWillInsert((info: InsertValue): boolean => {
+                  this.vm.setComposingIme(false);
+                  return info.insertValue.length >= 0;
+                })
+                .onTextSelectionChange((selectionStart: number, selectionEnd: number) => {
+                  this.searchCursorStart = selectionStart;
+                  this.searchCursorEnd = selectionEnd;
+                })
+                .onChange((value: string, previewText?: PreviewText) => {
+                  const composing: boolean = previewText !== undefined && previewText.value.length > 0;
+                  this.vm.setComposingIme(composing);
+                  this.vm.onQueryChanged(value);
+                  this.treemapVm.onQueryChanged(value);
+                })
+                .onSubmit(() => {
+                  if (this.viewMode === 1) {
+                    this.focusWorkspace();
+                  } else {
+                    this.openCurrentSelection();
+                  }
+                })
+                .onKeyPreIme((event: KeyEvent): boolean => this.handleSearchPreImeKey(event))
+
+              if (this.vm.query.length > 0 || this.vm.queryTokens.length > 0) {
+                SymbolGlyph($r('sys.symbol.xmark_circle_fill'))
+                  .fontSize(15)
+                  .fontColor([AppColor.iconSecondary])
+                  .flexShrink(0)
+                  .onClick(() => {
+                    this.vm.onQueryChanged('');
+                    this.vm.clearQueryTokens();
+                    this.treemapVm.onQueryChanged('');
+                  })
+              }
+            }
+            .width('100%')
+            .constraintSize({ maxWidth: this.searchMaxWidth() })
+            .height(38)
+            .padding({ left: 12, right: 10 })
+            .borderRadius(AppRadius.search)
+            .backgroundColor(AppColor.surface)
+            .border({
+              width: this.searchInputFocused ? 1.2 : 0.6,
+              color: this.searchInputFocused ? AppColor.brand : AppColor.cardBorder,
+            })
+            .alignItems(VerticalAlign.Center)
           }
           .layoutWeight(1)
           .padding({ left: AppSpace.md, right: AppSpace.md })

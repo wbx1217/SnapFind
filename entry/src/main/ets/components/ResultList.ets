@@ -61,6 +61,7 @@ export struct ResultList {
 
   private hasActiveFilter(): boolean {
     return this.vm.query.trim().length > 0
+      || this.vm.queryTokens.length > 0
       || this.vm.activeMask !== KIND_ALL
       || this.vm.extFilter.length > 0;
   }
@@ -213,7 +214,7 @@ export struct ResultList {
         .width('100%')
         .layoutWeight(1)
         .justifyContent(FlexAlign.Center)
-      } else if (this.vm.resultCount === 0) {
+      } else if (this.vm.resultCount === 0 && this.vm.similarState !== 'auto_fallback') {
         Column({ space: AppSpace.sm }) {
           Stack() {
             SymbolGlyph(this.vm.selectedCount === 0 || (!this.hasActiveFilter() && this.vm.indexedCount === 0)
@@ -241,70 +242,158 @@ export struct ResultList {
         .layoutWeight(1)
         .justifyContent(FlexAlign.Center)
       } else {
-        List({ scroller: this.listScroller }) {
-          Repeat<ResultItem>(this.vm.hits)
-            .each((ri: RepeatItem<ResultItem>) => {
-              ListItem() {
-                ResultRow({
-                  item: ri.item,
-                  selected: ri.item.path === this.vm.selectedPath,
-                  hideDivider: this.hideDividerAfter(ri.index),
-                  contextMenuFocused: this.contextMenuPath.length > 0 && ri.item.path === this.contextMenuPath,
-                  contextMenuDimmed: this.contextMenuPath.length > 0 && ri.item.path !== this.contextMenuPath,
-                  rowIndex: ri.index,
-                  animBatch: this.vm.animBatch,
-                  onSelect: () => {
-                    this.onRowInteract();
-                    this.vm.selectItem(ri.item);
-                  },
-                  onHoverChanged: (hovered: boolean) => {
-                    if (hovered) {
-                      this.hoveredIndex = ri.index;
-                    } else if (this.hoveredIndex === ri.index) {
-                      this.hoveredIndex = -1;
-                    }
-                  },
-                  onContextMenuOpen: (path: string) => {
-                    this.hoveredIndex = -1;
-                    this.getUIContext().animateTo({
-                      duration: 160,
-                      curve: Curve.EaseOut,
-                    }, () => {
-                      this.contextMenuPath = path;
-                    });
-                  },
-                  onContextMenuClose: (path: string) => {
-                    if (this.contextMenuPath !== path) {
-                      return;
-                    }
-                    this.getUIContext().animateTo({
-                      duration: 150,
-                      curve: Curve.EaseOut,
-                    }, () => {
-                      this.contextMenuPath = '';
-                    });
-                  },
-                })
-              }
-            })
-            .key((item: ResultItem): string => item.path)
-            .virtualScroll()
-        }
-        .width('100%')
-        .layoutWeight(1)
-        .padding({ top: 4, bottom: 4 })
-        .maintainVisibleContentPosition(true)
-        .onHover((isHover: boolean) => {
-          if (!isHover) {
-            this.hoveredIndex = -1;
+        if (this.vm.queryCalibratingHint) {
+          Row({ space: 6 }) {
+            SymbolGlyph($r('sys.symbol.info_circle'))
+              .fontSize(13)
+              .fontColor([AppColor.iconEmphasize])
+            Text('文件大小与修改时间正在后台校准，筛选结果将自动更新…')
+              .fontSize(AppText.caption)
+              .fontColor(AppColor.textSecondary)
           }
-        })
-        .onScrollIndex((start: number, end: number) => {
-          this.vm.hydrateVisible(start, end);
-        })
-        .onAppear(() => {
-          this.vm.hydrateVisible(0, VISIBLE_GUESS);
-        })
+          .width('100%')
+          .height(28)
+          .padding({ left: AppSpace.lg, right: AppSpace.lg })
+          .backgroundColor(AppColor.select)
+        }
+
+        // ADR-005 约束：主列表 List 内仅包含唯一 Repeat，绝不混用 ListItem/ForEach。
+        if (this.vm.hits.length > 0) {
+          List({ scroller: this.listScroller }) {
+            Repeat<ResultItem>(this.vm.hits)
+              .each((ri: RepeatItem<ResultItem>) => {
+                ListItem() {
+                  ResultRow({
+                    item: ri.item,
+                    selected: ri.item.path === this.vm.selectedPath,
+                    hideDivider: this.hideDividerAfter(ri.index),
+                    contextMenuFocused: this.contextMenuPath.length > 0 && ri.item.path === this.contextMenuPath,
+                    contextMenuDimmed: this.contextMenuPath.length > 0 && ri.item.path !== this.contextMenuPath,
+                    rowIndex: ri.index,
+                    animBatch: this.vm.animBatch,
+                    onSelect: () => {
+                      this.onRowInteract();
+                      this.vm.selectItem(ri.item);
+                    },
+                    onHoverChanged: (hovered: boolean) => {
+                      if (hovered) {
+                        this.hoveredIndex = ri.index;
+                      } else if (this.hoveredIndex === ri.index) {
+                        this.hoveredIndex = -1;
+                      }
+                    },
+                    onContextMenuOpen: (path: string) => {
+                      this.hoveredIndex = -1;
+                      this.getUIContext().animateTo({
+                        duration: 160,
+                        curve: Curve.EaseOut,
+                      }, () => {
+                        this.contextMenuPath = path;
+                      });
+                    },
+                    onContextMenuClose: (path: string) => {
+                      if (this.contextMenuPath !== path) {
+                        return;
+                      }
+                      this.getUIContext().animateTo({
+                        duration: 150,
+                        curve: Curve.EaseOut,
+                      }, () => {
+                        this.contextMenuPath = '';
+                      });
+                    },
+                  })
+                }
+              })
+              .key((item: ResultItem): string => item.path)
+              .virtualScroll()
+          }
+          .width('100%')
+          .layoutWeight(1)
+          .padding({ top: 4, bottom: 4 })
+          .maintainVisibleContentPosition(true)
+          .onHover((isHover: boolean) => {
+            if (!isHover) {
+              this.hoveredIndex = -1;
+            }
+          })
+          .onScrollIndex((start: number, end: number) => {
+            this.vm.hydrateVisible(start, end);
+          })
+          .onAppear(() => {
+            this.vm.hydrateVisible(0, VISIBLE_GUESS);
+          })
+        }
+
+        // 「相似结果」独立折叠面板（位于主 Repeat 列表外，严格遵守 ADR-005 单一 Repeat 约束）
+        if (this.vm.similarState !== 'hidden') {
+          Column() {
+            Divider().strokeWidth(0.5).color(AppColor.divider)
+            Row({ space: 8 }) {
+              SymbolGlyph(
+                this.vm.similarState === 'expanded' || this.vm.similarState === 'auto_fallback'
+                  ? $r('sys.symbol.chevron_down')
+                  : $r('sys.symbol.chevron_right')
+              )
+                .fontSize(13)
+                .fontColor([AppColor.iconSecondary])
+              Text(
+                this.vm.similarState === 'auto_fallback'
+                  ? `未找到完全匹配，以下为相似结果（${this.vm.similarHits.length} 项）`
+                  : (this.vm.similarState === 'expanded'
+                    ? `相似结果（${this.vm.similarHits.length} 项）`
+                    : '相似结果（点击或按回车展开）')
+              )
+                .fontSize(AppText.caption)
+                .fontColor(AppColor.textSecondary)
+            }
+            .width('100%')
+            .height(36)
+            .padding({ left: AppSpace.lg, right: AppSpace.lg })
+            .backgroundColor(this.vm.similarFocused ? AppColor.select : Color.Transparent)
+            .onClick(() => {
+              this.onRowInteract();
+              this.vm.toggleSimilarSection();
+            })
+
+            if (this.vm.similarState === 'expanded' || this.vm.similarState === 'auto_fallback') {
+              List() {
+                ForEach(this.vm.similarHits, (simItem: ResultItem, simIdx: number) => {
+                  ListItem() {
+                    ResultRow({
+                      item: simItem,
+                      selected: simItem.path === this.vm.selectedPath,
+                      hideDivider: simIdx === this.vm.similarHits.length - 1,
+                      contextMenuFocused: this.contextMenuPath.length > 0 && simItem.path === this.contextMenuPath,
+                      contextMenuDimmed: this.contextMenuPath.length > 0 && simItem.path !== this.contextMenuPath,
+                      rowIndex: this.vm.hits.length + 1 + simIdx,
+                      animBatch: this.vm.animBatch,
+                      onSelect: () => {
+                        this.onRowInteract();
+                        this.vm.selectItem(simItem);
+                      },
+                      onHoverChanged: (_hovered: boolean) => {},
+                      onContextMenuOpen: (path: string) => {
+                        this.contextMenuPath = path;
+                      },
+                      onContextMenuClose: (path: string) => {
+                        if (this.contextMenuPath === path) {
+                          this.contextMenuPath = '';
+                        }
+                      },
+                    })
+                  }
+                }, (item: ResultItem): string => `sim:${item.path}`)
+              }
+              .width('100%')
+              .layoutWeight(this.vm.hits.length === 0 ? 1 : 0)
+              .constraintSize(this.vm.hits.length > 0 ? { maxHeight: 240 } : {})
+              .padding({ bottom: 4 })
+            }
+          }
+          .width('100%')
+          .layoutWeight(this.vm.hits.length === 0 ? 1 : 0)
+        }
       }
     }
     .width('100%')

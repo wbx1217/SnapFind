@@ -3,17 +3,37 @@ import { BusinessError } from '@kit.BasicServicesKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { EngineStatus, FileMeta, SearchHit } from 'libfilesearch.so';
 import { DEFAULT_DISPLAY_COUNT, LOG_DOMAIN, LOG_TAG, HYDRATE_BUFFER, HYDRATE_MAX, MAX_RESULTS, PROGRESS_POLL_MS, RESCAN_MIN_INTERVAL_MS, SEARCH_DEBOUNCE_MS } from '../common/constants/AppConfig';
-import { KIND_ALL, KIND_FOLDER, SORT_NAME, SortOrder } from '../common/constants/SearchKinds';
+import {
+  KIND_ALL,
+  KIND_FOLDER,
+  SEARCH_MODE_PRIMARY,
+  SEARCH_MODE_SIMILAR_ONLY,
+  SORT_NAME,
+  SORT_RELEVANCE,
+  SortOrder,
+} from '../common/constants/SearchKinds';
 import { PreferenceStore } from '../data/repository/PreferenceStore';
 import { SearchRepository } from '../data/repository/SearchRepository';
 import { SoundFeedbackService } from '../data/service/SoundFeedbackService';
+import { RootWatcherService } from '../data/service/RootWatcherService';
 import { ResultItem } from '../data/model/ResultItem';
+import { SearchSeqGate } from '../domain/SearchSeqGate';
 import { normalizeExtInput } from '../domain/ExtFilter';
 import { extsMatchMask } from '../domain/ExtTable';
 import { sortScanRoots } from '../common/util/FileKindIcon';
 import { MERGE_DROP, MERGE_NEW, planMerge } from '../domain/ResultMerge';
+import {
+  composeFullQuery,
+  extractCompletedTokens,
+  hasPlainNameTerm,
+  hasStrictLiteralToken,
+  parseSingleToken,
+  QueryToken,
+  upsertFacetToken,
+} from '../domain/QueryTokens';
 import { ScanConfig } from '../domain/ScanConfig';
 import { ScanRootManager } from '../domain/ScanRootManager';
+import { SimilarListModel, SimilarMappingInput, SimilarRowRef, SimilarSectionState } from '../domain/SimilarListModel';
 
 /**
  * 页面状态与交互逻辑。UI 组件只依赖这里的响应式字段。
@@ -111,11 +131,29 @@ export class SearchViewModel {
   /** 上次后台校准耗时（ms），用于 hilog 诊断。 */
   @Trace calibrationCostMs: number = 0;
 
+  /** 是否启用常用度（Frecency）加权排序。 */
+  @Trace frecencyEnabled: boolean = true;
+  /** 搜索框内已提交的语法条件 Token 胶囊（单数据源）。 */
+  @Trace queryTokens: QueryToken[] = [];
+  /** 中文输入法是否处于组合态（防止半截拼音误转 Token）。 */
+  @Trace isComposingIme: boolean = false;
+  /** 「相似结果」折叠行状态机。 */
+  @Trace similarState: SimilarSectionState = 'hidden';
+  /** 相似结果列表（仅在展开或主结果为 0 自动兜底时加载）。 */
+  @Trace similarHits: ResultItem[] = [];
+  /** 键盘光标是否停靠在「相似结果」折叠行上。 */
+  @Trace similarFocused: boolean = false;
+  /** 本次含元数据条件（size:/dm:）查询时后端元数据是否仍在校准中。 */
+  @Trace queryCalibratingHint: boolean = false;
+  private similarSeq: number = 0;
+
   private rootManager: ScanRootManager | null = null;
   private destroyed: boolean = false;
   private engineStarted: boolean = false;
   /** 应用沙箱缓存目录，供 Rust 侧读写索引快照。空串表示禁用快照。 */
   private cacheDir: string = '';
+  /** 应用沙箱 files 目录，供 Rust 侧持久化 frecency.json。 */
+  private filesDir: string = '';
   /** 上次真正提交给引擎的扫描参数，用于判断本次是否需要重扫。 */
   private appliedConfig: ScanConfig | null = null;
   private lastIndexedCount: number = -1;
@@ -143,13 +181,23 @@ export class SearchViewModel {
   private lastRawHits: SearchHit[] = [];
   /** 扫描完成时的轻柔提示音服务。 */
   private soundFeedback: SoundFeedbackService | null = null;
+  /** 异步搜索序号门禁（Stale-while-revalidate）。 */
+  private searchGate: SearchSeqGate = new SearchSeqGate();
+  /** 顶层高频目录浅层监听器。 */
+  private rootWatcher: RootWatcherService | null = null;
 
   /** 冷启动初始化：恢复偏好、校验持久化授权并在已授权时启动引擎扫描。 */
   async initialize(context: common.UIAbilityContext): Promise<void> {
     // 快照固定放沙箱 cacheDir：它是「可重建数据」，系统空间紧张时允许清理，
     // 清掉也只是下次启动慢一点，语义正好对得上。
     this.cacheDir = context.cacheDir;
+    this.filesDir = context.filesDir;
     this.soundFeedback = new SoundFeedbackService(context);
+    this.rootWatcher = new RootWatcherService(() => {
+      if (!this.destroyed) {
+        this.doSearch(false);
+      }
+    });
 
     // 先恢复用户偏好，再启动引擎：否则第一次查询会用错排序/数量，
     // 用户会看到列表闪一下再变。
@@ -162,6 +210,8 @@ export class SearchViewModel {
       if (!this.userSetSortOrder) {
         this.sortOrder = await this.prefs.readSortOrder(SortOrder.defaultOrder());
       }
+      this.frecencyEnabled = await this.prefs.readFrecencyEnabled(true);
+      SearchRepository.setFrecencyEnabled(this.frecencyEnabled);
       if (this.userSetDisplayCount || this.userSetSortOrder) {
         this.persistPrefs();
       }
@@ -188,7 +238,7 @@ export class SearchViewModel {
     if (this.prefs === null) {
       return;
     }
-    this.prefs.save(this.displayCount, this.sortOrder);
+    this.prefs.save(this.displayCount, this.sortOrder, this.frecencyEnabled);
   }
 
   /** 从目录页返回时重新读勾选结果，只有扫描参数真正变化才会重扫。 */
@@ -236,11 +286,140 @@ export class SearchViewModel {
       this.soundFeedback.release();
       this.soundFeedback = null;
     }
+    if (this.rootWatcher !== null) {
+      this.rootWatcher.stopAll();
+      this.rootWatcher = null;
+    }
   }
 
   onQueryChanged(value: string): void {
-    this.query = value;
+    const extracted = extractCompletedTokens(value, this.isComposingIme);
+    if (extracted.tokens.length > 0) {
+      let next: QueryToken[] = this.queryTokens.slice();
+      for (const tok of extracted.tokens) {
+        if (tok.facet === 'ext' || tok.facet === 'type') {
+          if (!next.some((t) => t.id === tok.id)) {
+            next.push(tok);
+          }
+        } else {
+          next = upsertFacetToken(next, tok, tok.facet);
+        }
+      }
+      this.queryTokens = next;
+      this.query = extracted.rest;
+    } else {
+      this.query = value;
+    }
     this.scheduleSearch();
+  }
+
+  setComposingIme(composing: boolean): void {
+    this.isComposingIme = composing;
+  }
+
+  removeQueryToken(id: string): void {
+    const next: QueryToken[] = this.queryTokens.filter((t) => t.id !== id);
+    if (next.length === this.queryTokens.length) {
+      return;
+    }
+    this.queryTokens = next;
+    this.doSearch(true);
+  }
+
+  popLastQueryToken(): boolean {
+    if (this.queryTokens.length === 0) {
+      return false;
+    }
+    this.queryTokens = this.queryTokens.slice(0, this.queryTokens.length - 1);
+    this.doSearch(true);
+    return true;
+  }
+
+  clearQueryTokens(): void {
+    if (this.queryTokens.length === 0) {
+      return;
+    }
+    this.queryTokens = [];
+    this.doSearch(true);
+  }
+
+  setSizeToken(rawSize: string | null): void {
+    const tok: QueryToken | null = rawSize !== null ? parseSingleToken(`size:${rawSize}`) : null;
+    this.queryTokens = upsertFacetToken(this.queryTokens, tok, 'size');
+    this.doSearch(true);
+  }
+
+  setDmToken(rawDm: string | null): void {
+    const tok: QueryToken | null = rawDm !== null ? parseSingleToken(`dm:${rawDm}`) : null;
+    this.queryTokens = upsertFacetToken(this.queryTokens, tok, 'dm');
+    this.doSearch(true);
+  }
+
+  activeSizeRaw(): string {
+    const found = this.queryTokens.find((t) => t.facet === 'size');
+    return found !== undefined ? found.raw.slice('size:'.length) : '';
+  }
+
+  activeDmRaw(): string {
+    const found = this.queryTokens.find((t) => t.facet === 'dm');
+    return found !== undefined ? found.raw.slice('dm:'.length) : '';
+  }
+
+  fullComposedQuery(): string {
+    return composeFullQuery(this.queryTokens, this.query);
+  }
+
+  toggleSimilarSection(): void {
+    const next: SimilarSectionState = SimilarListModel.nextStateOnToggle(this.similarState);
+    if (next === this.similarState) {
+      return;
+    }
+    this.similarState = next;
+    if (next === 'expanded') {
+      this.fetchSimilarHits(false);
+    } else if (next === 'collapsed') {
+      this.similarSeq++;
+      this.similarHits = [];
+    }
+  }
+
+  private fetchSimilarHits(autoFallback: boolean): void {
+    if (!this.engineStarted || this.selectedCount === 0) {
+      this.similarHits = [];
+      if (autoFallback) {
+        this.similarState = 'hidden';
+      }
+      return;
+    }
+    const simSeq: number = ++this.similarSeq;
+    const fullQuery: string = this.fullComposedQuery();
+    const exts: string[] = this.extFilter.length > 0 ? this.extFilter.slice() : [];
+    const maskSnapshot: number = this.activeMask;
+    const sortSnapshot: SortOrder = this.sortOrder;
+
+    SearchRepository.searchAsync(
+      fullQuery,
+      maskSnapshot,
+      50,
+      sortSnapshot,
+      exts,
+      SEARCH_MODE_SIMILAR_ONLY,
+      0
+    ).then((simResult) => {
+      if (this.destroyed || simSeq !== this.similarSeq) {
+        return;
+      }
+      const items: ResultItem[] = simResult.hits.map(
+        (h: SearchHit): ResultItem => new ResultItem(h, false)
+      );
+      this.similarHits = items;
+      if (autoFallback) {
+        this.similarState = items.length > 0 ? 'auto_fallback' : 'hidden';
+      }
+      if (items.length > 0) {
+        this.hydrateItems(items.slice(0, HYDRATE_MAX));
+      }
+    });
   }
 
   /** 立即冲刷待执行的防抖搜索（如用户快速打字后立刻按 Enter 打开首条结果）。 */
@@ -265,6 +444,9 @@ export class SearchViewModel {
     this.activeMask = mask;
     if (this.extFilter.length > 0) {
       this.extFilter = [];
+    }
+    if (this.queryTokens.some((t) => t.facet === 'type' || t.facet === 'ext')) {
+      this.queryTokens = this.queryTokens.filter((t) => t.facet !== 'type' && t.facet !== 'ext');
     }
     this.doSearch(true);
   }
@@ -335,6 +517,7 @@ export class SearchViewModel {
 
   /** 选中某一行用于右侧预览栏展示。 */
   selectItem(item: ResultItem): void {
+    this.similarFocused = false;
     this.selectedPath = item.path;
     this.selectedItem = item;
   }
@@ -345,26 +528,55 @@ export class SearchViewModel {
    */
   moveSelection(delta: number): number {
     const len: number = this.hits.length;
-    if (len === 0) {
+    const simLen: number = this.similarHits.length;
+    const mapping: SimilarMappingInput = { primaryCount: len, similarCount: simLen, state: this.similarState };
+    const totalRows: number = SimilarListModel.totalRows(mapping);
+    if (totalRows === 0) {
       return -1;
     }
-    let cur: number = -1;
-    for (let i = 0; i < len; i++) {
-      if (this.hits[i].path === this.selectedPath) {
-        cur = i;
-        break;
+
+    let curRow: number = -1;
+    if (this.similarFocused) {
+      curRow = len;
+    } else {
+      for (let i = 0; i < len; i++) {
+        if (this.hits[i].path === this.selectedPath) {
+          curRow = i;
+          break;
+        }
+      }
+      if (curRow < 0 && SimilarListModel.showsSimilarHits(this.similarState)) {
+        for (let i = 0; i < simLen; i++) {
+          if (this.similarHits[i].path === this.selectedPath) {
+            curRow = len + 1 + i;
+            break;
+          }
+        }
       }
     }
-    let nextIdx: number;
-    if (cur < 0) {
-      nextIdx = delta >= 0 ? 0 : len - 1;
+
+    let nextRow: number;
+    if (curRow < 0) {
+      nextRow = delta >= 0 ? 0 : totalRows - 1;
     } else {
-      nextIdx = Math.max(0, Math.min(len - 1, cur + delta));
+      nextRow = Math.max(0, Math.min(totalRows - 1, curRow + delta));
     }
-    const target: ResultItem = this.hits[nextIdx];
+
+    const resolved: SimilarRowRef | null = SimilarListModel.resolveRow(nextRow, mapping);
+    if (resolved === null) {
+      return -1;
+    }
+    if (resolved.kind === 'header') {
+      this.similarFocused = true;
+      return nextRow;
+    }
+    this.similarFocused = false;
+    const target: ResultItem = resolved.kind === 'primary'
+      ? this.hits[resolved.index]
+      : this.similarHits[resolved.index];
     this.selectedPath = target.path;
     this.selectedItem = target;
-    return nextIdx;
+    return nextRow;
   }
 
   toggleSidebar(): void {
@@ -505,6 +717,9 @@ export class SearchViewModel {
     }
     try {
       if (next.isEmpty()) {
+        if (this.rootWatcher !== null) {
+          this.rootWatcher.stopAll();
+        }
         // 已启动引擎后把全部目录取消勾选：同步空配置并立即清空界面结果与扫描态，
         // 避免界面残留旧目录文件导致「尚未选择搜索范围」空态不可达。
         SearchRepository.updateRoots([], next.excludeNames, next.excludePaths);
@@ -528,8 +743,10 @@ export class SearchViewModel {
           next.roots,
           next.excludeNames,
           next.excludePaths,
-          this.cacheDir
+          this.cacheDir,
+          this.filesDir
         );
+        SearchRepository.setFrecencyEnabled(this.frecencyEnabled);
         this.engineStarted = true;
         this.startProgressPolling();
         // 启动即查一次，边扫边出结果。
@@ -537,6 +754,9 @@ export class SearchViewModel {
       }
       // 只在提交成功后记录；失败时不更新，下次同配置还会重试。
       this.appliedConfig = next;
+      if (this.rootWatcher !== null) {
+        this.rootWatcher.syncRoots(next.roots);
+      }
       this.markScanStart();
       // 乐观置位：不等 NAPI 回调。点了「重新扫描」要立刻看到按钮置灰 + 转圈，
       // 否则会有几百毫秒的「点了没反应」。真实状态由轮询/回调纠正。
@@ -556,6 +776,7 @@ export class SearchViewModel {
   }
 
   private clearResults(): void {
+    this.similarSeq++;
     this.lastRawHits = [];
     this.hits = [];
     this.resultCount = 0;
@@ -563,6 +784,10 @@ export class SearchViewModel {
     this.selectedItem = null;
     this.selectedPath = '';
     this.searchCostMs = 0;
+    this.similarState = 'hidden';
+    this.similarHits = [];
+    this.similarFocused = false;
+    this.queryCalibratingHint = false;
   }
 
   private syncSelection(): void {
@@ -618,39 +843,67 @@ export class SearchViewModel {
       return;
     }
     const startedAt: number = Date.now();
-    // 始终按 MAX_RESULTS 取：显示数量只决定渲染多少，不影响查询。
-    // 这样切换 20/50/100/200 不必重新查，数据已在本地，瞬间生效。
-    //
-    // 注意传的是 `this.extFilter.slice()` 而不是 `this.extFilter` 本身：
-    // @Trace 数组在 V2 里是观察者代理，直接跨 NAPI 边界传会被拒（ArrayExpected）。
-    // slice() 产出真正的 Array。
+    const seq: number = this.searchGate.nextSeq();
     const exts: string[] = this.extFilter.length > 0 ? this.extFilter.slice() : [];
-    const result = SearchRepository.search(
-      this.query.trim(),
-      this.activeMask,
+    const fullQuery: string = this.fullComposedQuery();
+    const querySnapshot: string = this.query;
+    const maskSnapshot: number = this.activeMask;
+    const sortSnapshot: SortOrder = this.sortOrder;
+
+    // Stale-while-revalidate：异步查询期间保留现有 hits 不清空，避免列表闪烁。
+    SearchRepository.searchAsync(
+      fullQuery,
+      maskSnapshot,
       MAX_RESULTS,
-      this.sortOrder,
-      exts
-    );
-    // 亚毫秒（0 ms）由 formatDuration() 渲染为「<1 ms」。
-    this.searchCostMs = Math.max(0, Date.now() - startedAt);
-    this.totalMatched = result.totalMatched;
-    this.lastRawHits = result.hits;
-    // 截到用户选择的显示数量。注意 resultCount 反映的是**渲染规模**，
-    // totalMatched 才是命中总数 —— 状态栏两个都显示，用户能看出被截了。
-    const wasEmpty: boolean = this.hits.length === 0;
-    const visible: SearchHit[] = result.hits.slice(0, this.displayCount);
-    const now: number = Date.now();
-    // 完整保留错峰入场动效，但 260ms 内连续快速连点多个筛选条件时不反复打断未完成的动画
-    if (visible.length > 0 && (wasEmpty || (userInitiated && now - this.lastAnimBatchAt >= 260))) {
-      this.lastAnimBatchAt = now;
-      this.animBatch++;
-    }
-    this.applyHits(visible);
-    // 用户主动改条件才回顶；扫描推进时保持用户当前的位置。
-    if (userInitiated) {
-      this.scrollResetToken++;
-    }
+      sortSnapshot,
+      exts,
+      SEARCH_MODE_PRIMARY,
+      seq
+    ).then((result) => {
+      if (this.destroyed || !this.searchGate.shouldApply(result.seq ?? seq, Boolean(result.cancelled))) {
+        return;
+      }
+      this.searchCostMs = Math.max(0, Date.now() - startedAt);
+      this.totalMatched = result.totalMatched;
+      const hasMetaFilter: boolean = this.activeSizeRaw().length > 0
+        || this.activeDmRaw().length > 0
+        || fullQuery.toLowerCase().includes('size:')
+        || fullQuery.toLowerCase().includes('dm:');
+      this.queryCalibratingHint = Boolean(result.calibrating) && hasMetaFilter;
+      this.lastRawHits = result.hits;
+      const wasEmpty: boolean = this.hits.length === 0;
+      const visible: SearchHit[] = result.hits.slice(0, this.displayCount);
+      const now: number = Date.now();
+      if (visible.length > 0 && (wasEmpty || (userInitiated && now - this.lastAnimBatchAt >= 260))) {
+        this.lastAnimBatchAt = now;
+        this.animBatch++;
+      }
+      this.applyHits(visible);
+
+      const strictLiteral: boolean = hasStrictLiteralToken(querySnapshot);
+      const hasPlainTerm: boolean = hasPlainNameTerm(querySnapshot);
+      if (hasPlainTerm && SimilarListModel.canOfferSimilar(querySnapshot, strictLiteral)) {
+        if (result.totalMatched === 0) {
+          this.fetchSimilarHits(true);
+        } else if (userInitiated) {
+          this.similarSeq++;
+          this.similarState = 'collapsed';
+          this.similarHits = [];
+        } else if (this.similarState === 'expanded') {
+          this.fetchSimilarHits(false);
+        } else {
+          this.similarState = 'collapsed';
+        }
+      } else {
+        this.similarSeq++;
+        this.similarState = 'hidden';
+        this.similarHits = [];
+      }
+      if (userInitiated) {
+        this.similarFocused = false;
+        this.scrollResetToken++;
+      }
+    });
   }
 
   /**
@@ -665,7 +918,9 @@ export class SearchViewModel {
    */
   onSortChanged(field: number): void {
     this.userSetSortOrder = true;
-    if (this.sortOrder.field === field) {
+    if (field === SORT_RELEVANCE) {
+      this.sortOrder = SortOrder.of(SORT_RELEVANCE, false);
+    } else if (this.sortOrder.field === field) {
       this.sortOrder = SortOrder.of(field, !this.sortOrder.asc);
     } else {
       // 名称 A→Z 符合直觉；大小与时间「大的、新的在前」才是用户要的。
@@ -674,6 +929,22 @@ export class SearchViewModel {
     }
     this.doSearch(true);
     this.persistPrefs();
+  }
+
+  toggleFrecencyEnabled(): void {
+    this.frecencyEnabled = !this.frecencyEnabled;
+    SearchRepository.setFrecencyEnabled(this.frecencyEnabled);
+    this.persistPrefs();
+    if (this.sortOrder.field === SORT_RELEVANCE && this.query.trim().length > 0) {
+      this.doSearch(false);
+    }
+  }
+
+  clearFrecencyHistory(): void {
+    SearchRepository.clearFrecency();
+    if (this.sortOrder.field === SORT_RELEVANCE && this.query.trim().length > 0) {
+      this.doSearch(false);
+    }
   }
 
   /**
@@ -688,11 +959,18 @@ export class SearchViewModel {
     }
     const from: number = Math.max(0, start - HYDRATE_BUFFER);
     const to: number = Math.min(this.hits.length - 1, end + HYDRATE_BUFFER);
+    const slice: ResultItem[] = [];
+    for (let i = from; i <= to && slice.length < HYDRATE_MAX; i++) {
+      slice.push(this.hits[i]);
+    }
+    this.hydrateItems(slice);
+  }
+
+  private hydrateItems(targets: ResultItem[]): void {
     const paths: string[] = [];
-    for (let i = from; i <= to && paths.length < HYDRATE_MAX; i++) {
-      const item: ResultItem = this.hits[i];
+    for (const item of targets) {
       // 已确认的不用再问：省掉一次跨语言往返。
-      if (!item.verified) {
+      if (!item.verified && paths.length < HYDRATE_MAX) {
         paths.push(item.path);
       }
     }
@@ -709,7 +987,7 @@ export class SearchViewModel {
       byPath.set(m.path, m);
     }
     let touched: number = 0;
-    for (const item of this.hits) {
+    for (const item of targets) {
       const m: FileMeta | undefined = byPath.get(item.path);
       // 失败条目也要写回：否则它保留旧值（若旧值是 0 就显示「0 B」）。
       // updateMeta 会按 failed 渲染成占位符。
