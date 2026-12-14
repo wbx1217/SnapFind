@@ -422,6 +422,13 @@ export class SearchViewModel {
     });
   }
 
+  refreshWatchedRoots(): void {
+    if (this.destroyed || !this.engineStarted || this.rootWatcher === null) {
+      return;
+    }
+    this.rootWatcher.refreshAllNow();
+  }
+
   /** 立即冲刷待执行的防抖搜索（如用户快速打字后立刻按 Enter 打开首条结果）。 */
   flushPendingSearch(): void {
     if (this.searchTimer >= 0) {
@@ -755,7 +762,7 @@ export class SearchViewModel {
       // 只在提交成功后记录；失败时不更新，下次同配置还会重试。
       this.appliedConfig = next;
       if (this.rootWatcher !== null) {
-        this.rootWatcher.syncRoots(next.roots);
+        this.rootWatcher.syncRoots(sortScanRoots(next.roots, this.authorizedPath));
       }
       this.markScanStart();
       // 乐观置位：不等 NAPI 回调。点了「重新扫描」要立刻看到按钮置灰 + 转圈，

@@ -27,6 +27,21 @@ describe('QueryTokens / 语法提取与 IME 保护', () => {
     const typing = extractCompletedTokens('ext:pdf', false);
     expect(typing.tokens.length).assertEqual(0);
     expect(typing.rest).assertEqual('ext:pdf');
+
+    const trailingTyping = extractCompletedTokens('报告 ext:pdf', false);
+    expect(trailingTyping.tokens.length).assertEqual(0);
+    expect(trailingTyping.rest).assertEqual('报告 ext:pdf');
+  });
+
+  it('先输关键词再把光标移到首位插入 ext:pdf + 空格也能提取为胶囊', () => {
+    const res = extractCompletedTokens('ext:pdf 报告', false);
+    expect(res.tokens.length).assertEqual(1);
+    expect(res.tokens[0].id).assertEqual('ext:pdf');
+    expect(res.rest).assertEqual('报告');
+
+    const multi = extractCompletedTokens('size:>10mb ext:pdf 年度报告', false);
+    expect(multi.tokens.length).assertEqual(2);
+    expect(multi.rest).assertEqual('年度报告');
   });
 
   it('未知 foo: 保留为普通文本且 *.png 转为 ext:png', () => {

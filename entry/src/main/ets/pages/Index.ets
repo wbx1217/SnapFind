@@ -83,6 +83,10 @@ struct Index {
     this.initApp();
   }
 
+  onPageShow(): void {
+    this.vm.refreshWatchedRoots();
+  }
+
   aboutToDisappear(): void {
     this.disposed = true;
     this.vm.offStatus(this.statusListener);
@@ -1042,6 +1046,7 @@ struct Index {
                 .copyOption(CopyOptions.LocalDevice)
                 .onFocus(() => {
                   this.searchInputFocused = true;
+                  this.vm.refreshWatchedRoots();
                 })
                 .onBlur(() => {
                   this.searchInputFocused = false;

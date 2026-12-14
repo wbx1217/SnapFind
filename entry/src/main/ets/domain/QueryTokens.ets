@@ -243,27 +243,40 @@ function splitAtoms(text: string): string[] {
 }
 
 /**
- * 仅在非 IME 组合态且用户已输入尾部空格（结束当前词）时提取已完成条件为 Token，
- * 正在输入中的半截文本留在输入框内。
+ * 仅在非 IME 组合态且词元后已出现空格（无论是文末还是文首/文中插入）时提取已完成条件为 Token，
+ * 正在输入中且后面尚未敲空格的末尾词元留在输入框内。
  */
 export function extractCompletedTokens(text: string, isComposing: boolean): ExtractedTokensResult {
-  if (isComposing || text.length === 0 || !/\s$/.test(text)) {
+  if (isComposing || text.length === 0 || !/\s/.test(text)) {
     return { tokens: [], rest: text };
   }
+  const trailingSpace = /\s$/.test(text);
+  const atoms = splitAtoms(text);
+  const completedCount = trailingSpace ? atoms.length : Math.max(0, atoms.length - 1);
+  if (completedCount === 0) {
+    return { tokens: [], rest: text };
+  }
+
   const tokens: QueryToken[] = [];
   const restParts: string[] = [];
-  const atoms = splitAtoms(text);
-  for (const atom of atoms) {
-    const parsed = parseSingleToken(atom);
-    if (parsed !== null) {
-      if (!tokens.some((t) => t.id === parsed.id)) {
-        tokens.push(parsed);
+  for (let i = 0; i < atoms.length; i++) {
+    const atom = atoms[i];
+    if (i < completedCount) {
+      const parsed = parseSingleToken(atom);
+      if (parsed !== null) {
+        if (!tokens.some((t) => t.id === parsed.id)) {
+          tokens.push(parsed);
+        }
+        continue;
       }
-    } else {
-      restParts.push(atom);
     }
+    restParts.push(atom);
   }
-  const rest = restParts.length > 0 ? `${restParts.join(' ')} ` : '';
+  if (tokens.length === 0) {
+    return { tokens: [], rest: text };
+  }
+  const joined = restParts.join(' ');
+  const rest = joined.length > 0 && trailingSpace ? `${joined} ` : joined;
   return { tokens, rest };
 }
 
