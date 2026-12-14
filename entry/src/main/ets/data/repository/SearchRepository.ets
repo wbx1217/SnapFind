@@ -40,13 +40,30 @@ export class SearchRepository {
     roots: string[],
     excludeNames: string[],
     excludePaths: string[],
-    cacheDir: string
+    cacheDir: string,
+    filesDir: string = ''
   ): void {
-    SearchEngineBridge.init(roots, excludeNames, excludePaths, cacheDir);
+    SearchEngineBridge.init(roots, excludeNames, excludePaths, cacheDir, filesDir);
   }
 
   static updateRoots(roots: string[], excludeNames: string[], excludePaths: string[]): void {
     SearchEngineBridge.updateRoots(roots, excludeNames, excludePaths);
+  }
+
+  static setFrecencyEnabled(enabled: boolean): void {
+    try {
+      SearchEngineBridge.setFrecencyEnabled(enabled);
+    } catch (_err) {
+      // ignore
+    }
+  }
+
+  static clearFrecency(): void {
+    try {
+      SearchEngineBridge.clearFrecency();
+    } catch (_err) {
+      // ignore
+    }
   }
 
   /** 应用退到后台时把索引落盘。失败不影响任何功能。 */
@@ -81,14 +98,62 @@ export class SearchRepository {
     typeMask: number,
     limit: number,
     order: SortOrder,
-    exts: string[]
+    exts: string[],
+    mode: number = 0
   ): SearchResult {
     try {
-      return SearchEngineBridge.search(query, typeMask, limit, order.field, order.asc, exts);
+      const utcOffsetSec: number = -new Date().getTimezoneOffset() * 60;
+      return SearchEngineBridge.search(
+        query,
+        typeMask,
+        limit,
+        order.field,
+        order.asc,
+        exts,
+        mode,
+        utcOffsetSec
+      );
     } catch (err) {
       const e = err as BusinessError;
       hilog.error(LOG_DOMAIN, LOG_TAG, `search failed: ${e.code}`);
       return emptyResult();
+    }
+  }
+
+  static async searchAsync(
+    query: string,
+    typeMask: number,
+    limit: number,
+    order: SortOrder,
+    exts: string[],
+    mode: number = 0,
+    searchSeq: number = 0
+  ): Promise<SearchResult> {
+    try {
+      const utcOffsetSec: number = -new Date().getTimezoneOffset() * 60;
+      return await SearchEngineBridge.searchAsync(
+        query,
+        typeMask,
+        limit,
+        order.field,
+        order.asc,
+        exts,
+        mode,
+        utcOffsetSec,
+        searchSeq
+      );
+    } catch (err) {
+      const e = err as BusinessError;
+      hilog.error(LOG_DOMAIN, LOG_TAG, `searchAsync failed: ${e.code}`);
+      return emptyResult();
+    }
+  }
+
+  static async refreshDir(dirPath: string): Promise<boolean> {
+    try {
+      return await SearchEngineBridge.refreshDir(dirPath);
+    } catch (_err) {
+      return false;
     }
   }
 

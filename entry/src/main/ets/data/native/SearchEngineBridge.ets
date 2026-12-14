@@ -12,13 +12,26 @@ export class SearchEngineBridge {
     roots: string[],
     excludeNames: string[],
     excludePaths: string[],
-    cacheDir: string
+    cacheDir: string,
+    filesDir: string = ''
   ): void {
-    engine.initEngine(roots, excludeNames, excludePaths, cacheDir);
+    engine.initEngine(roots, excludeNames, excludePaths, cacheDir, filesDir);
   }
 
   static updateRoots(roots: string[], excludeNames: string[], excludePaths: string[]): void {
     engine.updateScanRoots(roots, excludeNames, excludePaths);
+  }
+
+  static recordVisit(path: string, isDir: boolean): void {
+    engine.recordVisit(path, isDir);
+  }
+
+  static setFrecencyEnabled(enabled: boolean): void {
+    engine.setFrecencyEnabled(enabled);
+  }
+
+  static clearFrecency(): void {
+    engine.clearFrecency();
   }
 
   /** 应用退到后台时调用：把索引落盘，保证下次冷启动秒开。 */
@@ -32,9 +45,29 @@ export class SearchEngineBridge {
     limit: number,
     sortField: number,
     sortAsc: boolean,
-    exts: string[]
+    exts: string[],
+    mode: number = 0,
+    utcOffsetSec: number = 0
   ): SearchResult {
-    return engine.search(query, typeMask, limit, sortField, sortAsc, exts);
+    return engine.search(query, typeMask, limit, sortField, sortAsc, exts, mode, utcOffsetSec);
+  }
+
+  static searchAsync(
+    query: string,
+    typeMask: number,
+    limit: number,
+    sortField: number,
+    sortAsc: boolean,
+    exts: string[],
+    mode: number = 0,
+    utcOffsetSec: number = 0,
+    searchSeq: number = 0
+  ): Promise<SearchResult> {
+    return engine.searchAsync(query, typeMask, limit, sortField, sortAsc, exts, mode, utcOffsetSec, searchSeq);
+  }
+
+  static refreshDir(dirPath: string): Promise<boolean> {
+    return engine.refreshDir(dirPath);
   }
 
   /** 视口水合：同步返回，单次上限 64 条。 */
