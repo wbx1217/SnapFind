@@ -18,7 +18,7 @@ Users enter structured filters (`ext:`, `*.`, `type:`, `size:`, `dm:`, `file:`, 
 
 Preconditions:
 
-- Baseline seeded files exist and `id:main_search_input` is empty.
+- Baseline seeded files exist, `id:main_search_input` is empty, and IME is English (`node $EMU ime en`).
 
 - **Extract inline token.** Run `node $EMU type id:main_search_input "ext:pdf "`. Layout shows `text:后缀: pdf` pill and only `.pdf` hits (e.g. `2026年度鸿蒙架构方案设计.pdf`), excluding `main.rs`.
 - **Pop token with Backspace.** Run `node $EMU key Backspace`. `text:后缀: pdf` disappears from layout and non-PDF files return.
@@ -28,5 +28,4 @@ Preconditions:
 
 ## Gotchas
 
-- **Chinese IME (`中`) hijacks `uitest uiInput inputText`**: Always run `node $EMU ime en` before typing ASCII syntax (`ext:pdf `, `size:>10mb `), and `node $EMU ime zh` only when testing Chinese IME behavior. `emu-control.mjs type` automatically sends an explicit `Space` keyEvent when the text ends with a space.
 - Do not omit the trailing space in `"ext:pdf "` — without a space, the token intentionally remains plain editable text so users are not interrupted mid-typing.
