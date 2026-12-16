@@ -118,12 +118,11 @@ export struct SearchFilterBar {
       return '大小';
     }
     switch (raw) {
-      case 'empty': return '空文件';
-      case '<1mb': return '极小';
-      case '1mb..10mb': return '中等';
-      case '10mb..100mb': return '较大';
-      case '100mb..1gb': return '大型';
-      case '>1gb': return '超大';
+      case '<1mb': return '1 MB';
+      case '<10mb': return '10 MB';
+      case '<100mb': return '100 MB';
+      case '<1gb': return '1 GB';
+      case '>1gb': return '更多';
       default: return raw.toUpperCase();
     }
   }
@@ -154,7 +153,7 @@ export struct SearchFilterBar {
   private sortMenu() {
     Menu() {
       MenuItem({
-        content: '最相关',
+        content: '推荐',
         symbolEndIcon: this.checkIcon(this.vm.sortOrder.field === SORT_RELEVANCE),
       })
         .contentFontColor(this.menuTextColor(this.vm.sortOrder.field === SORT_RELEVANCE))
@@ -198,23 +197,6 @@ export struct SearchFilterBar {
           this.onInteract();
           this.vm.onSortChanged(SORT_SIZE);
         })
-      MenuItemGroup({ header: '常用优先' }) {
-        MenuItem({
-          content: '常用度加权',
-          symbolEndIcon: this.checkIcon(this.vm.frecencyEnabled),
-        })
-          .contentFontColor(this.menuTextColor(this.vm.frecencyEnabled))
-          .onClick(() => {
-            this.onInteract();
-            this.vm.toggleFrecencyEnabled();
-          })
-        MenuItem({ content: '清空使用记录' })
-          .contentFontColor(AppColor.textSecondary)
-          .onClick(() => {
-            this.onInteract();
-            this.vm.clearFrecencyHistory();
-          })
-      }
     }
   }
 
@@ -231,18 +213,7 @@ export struct SearchFilterBar {
           this.vm.setSizeToken(null);
         })
       MenuItem({
-        content: '空文件',
-        labelInfo: '0 B',
-        symbolEndIcon: this.checkIcon(this.vm.activeSizeRaw() === 'empty'),
-      })
-        .contentFontColor(this.menuTextColor(this.vm.activeSizeRaw() === 'empty'))
-        .onClick(() => {
-          this.onInteract();
-          this.vm.setSizeToken('empty');
-        })
-      MenuItem({
-        content: '极小',
-        labelInfo: '1 MB 内',
+        content: '1 MB',
         symbolEndIcon: this.checkIcon(this.vm.activeSizeRaw() === '<1mb'),
       })
         .contentFontColor(this.menuTextColor(this.vm.activeSizeRaw() === '<1mb'))
@@ -251,38 +222,34 @@ export struct SearchFilterBar {
           this.vm.setSizeToken('<1mb');
         })
       MenuItem({
-        content: '中等',
-        labelInfo: '1–10 MB',
-        symbolEndIcon: this.checkIcon(this.vm.activeSizeRaw() === '1mb..10mb'),
+        content: '10 MB',
+        symbolEndIcon: this.checkIcon(this.vm.activeSizeRaw() === '<10mb'),
       })
-        .contentFontColor(this.menuTextColor(this.vm.activeSizeRaw() === '1mb..10mb'))
+        .contentFontColor(this.menuTextColor(this.vm.activeSizeRaw() === '<10mb'))
         .onClick(() => {
           this.onInteract();
-          this.vm.setSizeToken('1mb..10mb');
+          this.vm.setSizeToken('<10mb');
         })
       MenuItem({
-        content: '较大',
-        labelInfo: '10–100 MB',
-        symbolEndIcon: this.checkIcon(this.vm.activeSizeRaw() === '10mb..100mb'),
+        content: '100 MB',
+        symbolEndIcon: this.checkIcon(this.vm.activeSizeRaw() === '<100mb'),
       })
-        .contentFontColor(this.menuTextColor(this.vm.activeSizeRaw() === '10mb..100mb'))
+        .contentFontColor(this.menuTextColor(this.vm.activeSizeRaw() === '<100mb'))
         .onClick(() => {
           this.onInteract();
-          this.vm.setSizeToken('10mb..100mb');
+          this.vm.setSizeToken('<100mb');
         })
       MenuItem({
-        content: '大型',
-        labelInfo: '100 MB–1 GB',
-        symbolEndIcon: this.checkIcon(this.vm.activeSizeRaw() === '100mb..1gb'),
+        content: '1 GB',
+        symbolEndIcon: this.checkIcon(this.vm.activeSizeRaw() === '<1gb'),
       })
-        .contentFontColor(this.menuTextColor(this.vm.activeSizeRaw() === '100mb..1gb'))
+        .contentFontColor(this.menuTextColor(this.vm.activeSizeRaw() === '<1gb'))
         .onClick(() => {
           this.onInteract();
-          this.vm.setSizeToken('100mb..1gb');
+          this.vm.setSizeToken('<1gb');
         })
       MenuItem({
-        content: '超大',
-        labelInfo: '1 GB 以上',
+        content: '更多',
         symbolEndIcon: this.checkIcon(this.vm.activeSizeRaw() === '>1gb'),
       })
         .contentFontColor(this.menuTextColor(this.vm.activeSizeRaw() === '>1gb'))
@@ -347,19 +314,17 @@ export struct SearchFilterBar {
   @Builder
   private countMenu() {
     Menu() {
-      MenuItemGroup({ header: '每页显示' }) {
-        ForEach(DISPLAY_COUNT_OPTIONS, (n: number) => {
-          MenuItem({
-            content: `${n} 条`,
-            symbolEndIcon: this.checkIcon(this.vm.displayCount === n),
+      ForEach(DISPLAY_COUNT_OPTIONS, (n: number) => {
+        MenuItem({
+          content: `${n} 条`,
+          symbolEndIcon: this.checkIcon(this.vm.displayCount === n),
+        })
+          .contentFontColor(this.menuTextColor(this.vm.displayCount === n))
+          .onClick(() => {
+            this.onInteract();
+            this.vm.onDisplayCountChanged(n);
           })
-            .contentFontColor(this.menuTextColor(this.vm.displayCount === n))
-            .onClick(() => {
-              this.onInteract();
-              this.vm.onDisplayCountChanged(n);
-            })
-        }, (n: number): string => `${n}`)
-      }
+      }, (n: number): string => `${n}`)
     }
   }
 

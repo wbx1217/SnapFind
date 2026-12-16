@@ -33,7 +33,7 @@ const FEATURE_ITEMS: FeatureGuideItem[] = [
   },
   {
     title: '常用优先',
-    desc: '经常打开或预览的文件会自动越搜越靠前，可在筛选栏「排序」中随时开关或清空记录。',
+    desc: '在默认「推荐」排序下，经常打开或预览的文件会自动越搜越靠前。',
     icon: $r('sys.symbol.star'),
     colors: ['#D97706', '#F59E0B'],
   },
