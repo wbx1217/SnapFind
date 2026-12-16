@@ -24,6 +24,7 @@ export struct PreviewPane {
   @Local locateBounce: number = 0;
   @Local shareBounce: number = 0;
   @Local copyBounce: number = 0;
+  @Local pathHovered: boolean = false;
   private disposed: boolean = false;
   private sharing: boolean = false;
 
@@ -249,28 +250,46 @@ export struct PreviewPane {
                   .strokeWidth(0.5)
                   .color(AppColor.divider)
 
-                Column({ space: 4 }) {
-                  Text('位置')
-                    .fontSize(AppText.caption)
-                    .fontColor(AppColor.textTertiary)
-                    .width('100%')
+                Column({ space: 6 }) {
+                  Row() {
+                    Text('位置')
+                      .fontSize(AppText.caption)
+                      .fontColor(AppColor.textTertiary)
+                      .layoutWeight(1)
+                    Row({ space: 3 }) {
+                      SymbolGlyph($r('sys.symbol.doc_text_on_doc_text'))
+                        .fontSize(11)
+                        .fontColor([AppColor.textEmphasize])
+                      Text('复制路径')
+                        .fontSize(AppText.micro)
+                        .fontColor(AppColor.textEmphasize)
+                    }
+                    .opacity(this.pathHovered ? 1 : 0)
+                    .animation({ duration: 140, curve: Curve.EaseOut })
+                    .hitTestBehavior(HitTestMode.None)
+                  }
+                  .width('100%')
+                  .alignItems(VerticalAlign.Center)
+
                   Text(this.item.path)
-                    .fontSize(11)
-                    .fontColor(AppColor.textSecondary)
-                    .lineHeight(16)
+                    .fontSize(11.5)
+                    .fontColor(this.pathHovered ? AppColor.textEmphasize : AppColor.textSecondary)
+                    .lineHeight(17)
                     .width('100%')
                     .maxLines(3)
                     .textOverflow({ overflow: TextOverflow.Ellipsis })
+                    .animation({ duration: 140, curve: Curve.EaseOut })
+                    .onHover((isHover: boolean) => {
+                      this.pathHovered = isHover;
+                    })
+                    .onClick(() => {
+                      if (this.item !== null) {
+                        this.handleCopyPath(this.item);
+                      }
+                    })
                 }
                 .width('100%')
                 .padding({ top: 10, bottom: 10 })
-                .borderRadius(8)
-                .hoverEffect(HoverEffect.Highlight)
-                .onClick(() => {
-                  if (this.item !== null) {
-                    this.handleCopyPath(this.item);
-                  }
-                })
               }
               .width('100%')
             }
