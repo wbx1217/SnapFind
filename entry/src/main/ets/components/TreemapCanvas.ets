@@ -8,7 +8,7 @@ import {
   TREEMAP_ANIM_ZOOM_OUT, TREEMAP_DRILL_COOLDOWN_MS
 } from '../common/constants/AppConfig';
 import { KIND_ALL } from '../common/constants/SearchKinds';
-import { AppColor, AppRadius, AppSpace, AppText } from '../common/theme/AppTheme';
+import { AppColor, AppSpace, AppText } from '../common/theme/AppTheme';
 import { TreemapPalette } from '../common/theme/TreemapPalette';
 import { formatSize } from '../common/util/FormatUtils';
 import { FileActionService } from '../data/service/FileActionService';
@@ -1088,16 +1088,8 @@ export struct TreemapCanvas {
     }
     .width('100%')
     .height('100%')
-    .borderRadius(AppRadius.card)
     .clip(true)
-    .linearGradient({
-      angle: 145,
-      colors: [
-        [AppColor.pageAlt, 0.0],
-        [AppColor.surface, 0.55],
-        [AppColor.pageAlt, 1.0],
-      ]
-    })
+    .backgroundColor(AppColor.surface)
     .onAreaChange((_oldVal: Area, newVal: Area) => {
       this.vm.onViewportChanged(Number(newVal.width), Number(newVal.height));
     })

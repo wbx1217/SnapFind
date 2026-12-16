@@ -162,13 +162,9 @@ export struct TreemapInspector {
     .borderRadius(8)
     .backgroundColor(
       this.isTopSelected(item.path)
-        ? AppColor.select
-        : (this.vm.hoveredId === item.path ? AppColor.hover : Color.Transparent)
+        ? AppColor.rowSelected
+        : (this.vm.hoveredId === item.path ? AppColor.rowHover : Color.Transparent)
     )
-    .border({
-      width: this.isTopSelected(item.path) ? 0.6 : 0,
-      color: AppColor.selectBorder,
-    })
     .onHover((isHover: boolean) => {
       this.vm.onHover(isHover ? item.path : '');
     })
@@ -333,10 +329,7 @@ export struct TreemapInspector {
       .width('100%')
     }
     .width('100%')
-    .padding(AppSpace.sm)
-    .borderRadius(AppRadius.card)
-    .backgroundColor(AppColor.subtleSurface)
-    .border({ width: 0.6, color: AppColor.cardBorder })
+    .padding({ top: AppSpace.xs, bottom: AppSpace.xs })
 
     if (!this.selectedIsOthers()) {
       Row({ space: AppSpace.sm }) {
@@ -409,10 +402,7 @@ export struct TreemapInspector {
             })
         }
         .width('100%')
-        .padding(AppSpace.sm)
-        .borderRadius(AppRadius.field)
-        .backgroundColor(AppColor.subtleSurface)
-        .border({ width: 0.6, color: AppColor.cardBorder })
+        .padding({ top: AppSpace.xs, bottom: AppSpace.xs })
         .alignItems(HorizontalAlign.Start)
       }
 
@@ -429,12 +419,11 @@ export struct TreemapInspector {
             .maxLines(2)
         }
         .width('100%')
-        .padding(AppSpace.md)
-        .borderRadius(AppRadius.card)
-        .backgroundColor(AppColor.subtleSurface)
-        .border({ width: 0.6, color: AppColor.cardBorder })
+        .padding({ top: AppSpace.xs, bottom: AppSpace.xs })
         .alignItems(HorizontalAlign.Start)
       }
+
+      Divider().strokeWidth(0.5).color(AppColor.divider)
 
       Column({ space: 2 }) {
         Text(`Top ${this.vm.topChildren.length} 子项`)
@@ -442,6 +431,7 @@ export struct TreemapInspector {
           .fontWeight(FontWeight.Medium)
           .fontColor(AppColor.textTertiary)
           .width('100%')
+          .padding({ bottom: AppSpace.xs })
         ForEach(this.vm.topChildren, (item: TreemapTopItem) => {
           this.topItemRow(item)
         }, (item: TreemapTopItem): string => item.path)
@@ -451,7 +441,7 @@ export struct TreemapInspector {
     }
     .width(PANEL_WIDTH)
     .height('100%')
-    .padding({ top: AppSpace.md, bottom: AppSpace.md, left: AppSpace.md, right: AppSpace.md })
+    .padding(AppSpace.lg)
     .backgroundColor(AppColor.surface)
     .border({ width: { left: 0.5 }, color: { left: AppColor.cardBorder } })
     .onHover((isHover: boolean) => {

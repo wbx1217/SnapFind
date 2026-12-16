@@ -22,10 +22,9 @@ export default class EntryAbility extends UIAbility {
       }
     });
 
-    // 2in1 的窗口标题栏会再画一遍应用名，与 HDS 标题栏重复成一个“文件搜索 文件搜索”。
-    // 应用身份由窗口图标 + 任务栏保证，标题栏里只留 HDS 那一行，清空 caption 文字。
+    // 2in1 窗口顶栏保留系统原生「应用图标 + 闪搜」标识，下方工具栏不再重复展示应用名。
     try {
-      windowStage.getMainWindowSync().setWindowTitle('');
+      windowStage.getMainWindowSync().setWindowTitle('闪搜');
     } catch (err) {
       hilog.error(LOG_DOMAIN, TAG, 'setWindowTitle failed: %{public}s', JSON.stringify(err));
     }

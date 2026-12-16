@@ -161,7 +161,7 @@ export struct PreviewPane {
         .layoutWeight(1)
     }
     .width('100%')
-    .padding({ left: 12, right: 12, top: 9, bottom: 9 })
+    .padding({ top: 10, bottom: 10 })
   }
 
   build() {
@@ -225,7 +225,11 @@ export struct PreviewPane {
               .alignItems(HorizontalAlign.Center)
               .padding({ top: AppSpace.xs, bottom: AppSpace.xs })
 
-              // 极简信息分组卡片（柔和通透底 + 内部发丝线，零厚重边框）
+              Divider()
+                .strokeWidth(0.5)
+                .color(AppColor.divider)
+
+              // 苹果 Finder 简介风格纯平属性列表（无灰底卡片嵌套，仅以发丝线自然分隔）
               Column() {
                 this.metaRow('类型', this.extLabelOf(this.item))
 
@@ -233,20 +237,17 @@ export struct PreviewPane {
                   Divider()
                     .strokeWidth(0.5)
                     .color(AppColor.divider)
-                    .margin({ left: 12, right: 12 })
                   this.metaRow('大小', this.item.shownSize())
                 }
 
                 Divider()
                   .strokeWidth(0.5)
                   .color(AppColor.divider)
-                  .margin({ left: 12, right: 12 })
                 this.metaRow('修改时间', this.item.shownMtime())
 
                 Divider()
                   .strokeWidth(0.5)
                   .color(AppColor.divider)
-                  .margin({ left: 12, right: 12 })
 
                 Column({ space: 4 }) {
                   Text('位置')
@@ -262,7 +263,8 @@ export struct PreviewPane {
                     .textOverflow({ overflow: TextOverflow.Ellipsis })
                 }
                 .width('100%')
-                .padding({ left: 12, right: 12, top: 9, bottom: 10 })
+                .padding({ top: 10, bottom: 10 })
+                .borderRadius(8)
                 .hoverEffect(HoverEffect.Highlight)
                 .onClick(() => {
                   if (this.item !== null) {
@@ -271,9 +273,6 @@ export struct PreviewPane {
                 })
               }
               .width('100%')
-              .borderRadius(AppRadius.card)
-              .backgroundColor(AppColor.subtleSurface)
-              .clip(true)
             }
             .width('100%')
             .alignItems(HorizontalAlign.Start)
@@ -282,7 +281,11 @@ export struct PreviewPane {
           .scrollBar(BarState.Off)
           .layoutWeight(1)
 
-          // 下部：现代胶囊主操作 + 轻盈中性玻璃次操作 + 3 列极简工具键
+          Divider()
+            .strokeWidth(0.5)
+            .color(AppColor.divider)
+
+          // 下部：现代胶囊主操作 + 轻盈中性玻璃次操作 + 4 列无框轻盈工具键
           Column({ space: 8 }) {
             // 主操作：干净品牌蓝胶囊
             Row({ space: 6 }) {
@@ -351,7 +354,7 @@ export struct PreviewPane {
               .borderRadius(10)
               .justifyContent(FlexAlign.Center)
               .accessibilityText('复制')
-              .backgroundColor(AppColor.subtleSurface)
+              .backgroundColor(Color.Transparent)
               .hoverEffect(HoverEffect.Highlight)
               .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
               .onClick(() => {
@@ -375,7 +378,7 @@ export struct PreviewPane {
               .borderRadius(10)
               .justifyContent(FlexAlign.Center)
               .accessibilityText('在文件管理器中定位')
-              .backgroundColor(AppColor.subtleSurface)
+              .backgroundColor(Color.Transparent)
               .hoverEffect(HoverEffect.Highlight)
               .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
               .onClick(() => {
@@ -399,7 +402,7 @@ export struct PreviewPane {
               .borderRadius(10)
               .justifyContent(FlexAlign.Center)
               .accessibilityText('分享文件')
-              .backgroundColor(AppColor.subtleSurface)
+              .backgroundColor(Color.Transparent)
               .hoverEffect(HoverEffect.Highlight)
               .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
               .opacity(this.item.isFolder ? 0.38 : 1.0)
@@ -423,7 +426,7 @@ export struct PreviewPane {
               .borderRadius(10)
               .justifyContent(FlexAlign.Center)
               .accessibilityText('移至回收站')
-              .backgroundColor(AppColor.subtleSurface)
+              .backgroundColor(Color.Transparent)
               .hoverEffect(HoverEffect.Highlight)
               .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
               .onClick(() => {
@@ -436,7 +439,7 @@ export struct PreviewPane {
             .width('100%')
           }
           .width('100%')
-          .padding({ top: AppSpace.sm })
+          .padding({ top: AppSpace.md })
         }
         .width('100%')
         .height('100%')
@@ -444,10 +447,8 @@ export struct PreviewPane {
     }
     .width(this.paneWidth)
     .height('100%')
-    .padding(AppSpace.md)
-    .borderRadius(16)
+    .padding(AppSpace.lg)
     .backgroundColor(AppColor.surface)
-    .border({ width: 0.5, color: AppColor.glassBorder })
-    .shadow({ radius: 6, color: AppColor.cardShadow, offsetY: 1 })
+    .border({ width: { left: 0.5 }, color: { left: AppColor.cardBorder } })
   }
 }

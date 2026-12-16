@@ -272,6 +272,7 @@ export struct ResultList {
                     contextMenuDimmed: this.contextMenuPath.length > 0 && ri.item.path !== this.contextMenuPath,
                     rowIndex: ri.index,
                     animBatch: this.vm.animBatch,
+                    animBatchAt: this.vm.animBatchAt,
                     onSelect: () => {
                       this.onRowInteract();
                       this.vm.selectItem(ri.item);
@@ -372,6 +373,7 @@ export struct ResultList {
                       contextMenuDimmed: this.contextMenuPath.length > 0 && simItem.path !== this.contextMenuPath,
                       rowIndex: this.vm.hits.length + 1 + simIdx,
                       animBatch: this.vm.animBatch,
+                      animBatchAt: this.vm.animBatchAt,
                       onSelect: () => {
                         this.onRowInteract();
                         this.vm.selectItem(simItem);
@@ -405,11 +407,6 @@ export struct ResultList {
     }
     .width('100%')
     .layoutWeight(1)
-    .borderRadius(16)
-    .backgroundBlurStyle(BlurStyle.COMPONENT_ULTRA_THICK, {
-      policy: BlurStyleActivePolicy.ALWAYS_ACTIVE,
-    })
-    .border({ width: 0.6, color: AppColor.cardBorder })
-    .clip(true)
+    .backgroundColor(AppColor.surface)
   }
 }

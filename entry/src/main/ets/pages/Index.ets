@@ -282,7 +282,7 @@ struct Index {
   private topbarLeftWidth(): number {
     const pillWidth: number = this.windowWidth >= BP_WIDE ? 132 : 88;
     const unauthExtra: number = (this.vm.initialized && !this.vm.authorized) ? 74 : 0;
-    const minNeeded: number = 64 + unauthExtra + pillWidth;
+    const minNeeded: number = 28 + unauthExtra + pillWidth;
     return Math.max(this.sidebarWidth(), minNeeded);
   }
 
@@ -1235,15 +1235,17 @@ struct Index {
       .border({ width: 0.6, color: AppColor.cardBorder })
     }
     .width('100%')
-    .height(36)
+    .height(44)
+    .padding({ left: AppSpace.lg, right: AppSpace.lg })
   }
 
   /** 空间分布右侧内容区：（面包屑/Canvas）+ 可折叠详情栏（左侧栏由外层工作区跨模式常驻复用）。 */
   @Builder
   private treemapWorkspace() {
     Row() {
-      Column({ space: AppSpace.sm }) {
+      Column() {
         this.treemapToolbar()
+        Divider().strokeWidth(0.5).color(AppColor.divider)
         Stack() {
           TreemapCanvas({
             vm: this.treemapVm,
@@ -1262,10 +1264,11 @@ struct Index {
         }
         .width('100%')
         .layoutWeight(1)
+        .padding(AppSpace.sm)
       }
       .layoutWeight(1)
       .height('100%')
-      .padding(AppSpace.md)
+      .backgroundColor(AppColor.surface)
 
       if (this.treemapVm.inspectorVisible) {
         Column() {
@@ -1305,13 +1308,9 @@ struct Index {
         Column() {
         // 顶部 2in1 一体化搜索与状态栏（左区与侧边栏同宽，搜索框左边缘与结果列垂直对齐）
         Row() {
-          // 左侧：应用标题 + 模式切换（与常驻侧边栏等宽，右边缘与结果列纵轴对齐）
+          // 左侧：模式切换（与常驻侧边栏等宽，右边缘与结果列纵轴对齐；应用名由系统顶框承载）
           Row({ space: AppSpace.sm }) {
-            Text('闪搜')
-              .fontSize(AppText.section)
-              .fontWeight(FontWeight.Bold)
-              .fontColor(AppColor.textPrimary)
-              .maxLines(1)
+            this.modeSwitch()
 
             if (this.vm.initialized && !this.vm.authorized) {
               Row({ space: 5 }) {
@@ -1329,8 +1328,6 @@ struct Index {
                 this.requestAuthorize();
               })
             }
-
-            this.modeSwitch()
           }
           .width(this.topbarLeftWidth())
           .height('100%')
@@ -1673,17 +1670,24 @@ struct Index {
           if (this.viewMode === 1) {
             this.treemapWorkspace()
           } else {
-            // 中间：后缀筛选条 + 卡片式结果表
-            Column({ space: AppSpace.sm }) {
-              SearchFilterBar({
-                vm: this.vm,
-                onCustomFocusChange: (focused: boolean) => {
-                  this.customExtFocused = focused;
-                },
-                onInteract: () => {
-                  this.focusWorkspace();
-                },
-              })
+            // 中间：通栏无框搜索工作区（顶部筛选条 + 0.5px 发丝线 + 纯平结果列表）
+            Column() {
+              Row() {
+                SearchFilterBar({
+                  vm: this.vm,
+                  onCustomFocusChange: (focused: boolean) => {
+                    this.customExtFocused = focused;
+                  },
+                  onInteract: () => {
+                    this.focusWorkspace();
+                  },
+                })
+              }
+              .width('100%')
+              .padding({ left: AppSpace.lg, right: AppSpace.lg, top: AppSpace.sm, bottom: AppSpace.sm })
+
+              Divider().strokeWidth(0.5).color(AppColor.divider)
+
               ResultList({
                 vm: this.vm,
                 listScroller: this.listScroller,
@@ -1701,9 +1705,9 @@ struct Index {
             }
             .layoutWeight(1)
             .height('100%')
-            .padding(AppSpace.md)
+            .backgroundColor(AppColor.surface)
 
-            // 右侧：可折叠快速预览面板（从右侧平滑推入/收回）
+            // 右侧：通顶通底无圆角详情栏（与空间分布详情栏视觉完全统一）
             if (this.vm.showPreview) {
               Column() {
                 PreviewPane({
@@ -1719,7 +1723,6 @@ struct Index {
                 })
               }
               .height('100%')
-              .padding({ top: AppSpace.md, bottom: AppSpace.md, right: AppSpace.md })
               .transition(
                 TransitionEffect.move(TransitionEdge.END)
                   .combine(TransitionEffect.OPACITY)
@@ -1730,12 +1733,12 @@ struct Index {
         }
         .width('100%')
         .layoutWeight(1)
-        .backgroundColor(AppColor.pageAlt)
+        .backgroundColor(AppColor.surface)
         .clip(true)
       }
         .width('100%')
         .height('100%')
-        .backgroundColor(AppColor.pageAlt)
+        .backgroundColor(AppColor.surface)
 
         // 右侧滑出式「索引范围」半模态（半透明遮罩 + 悬浮圆角抽屉）
         if (this.showScopeSheet) {

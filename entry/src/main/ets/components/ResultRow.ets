@@ -29,6 +29,7 @@ export struct ResultRow {
   @Param contextMenuDimmed: boolean = false;
   @Param rowIndex: number = 0;
   @Param animBatch: number = 0;
+  @Param animBatchAt: number = 0;
   @Event onSelect: () => void = (): void => {};
   @Event onHoverChanged: (hovered: boolean) => void = (): void => {};
   @Event onContextMenuOpen: (path: string) => void = (): void => {};
@@ -44,7 +45,11 @@ export struct ResultRow {
   private activeMenuPath: string = '';
 
   aboutToAppear(): void {
-    this.playEntrance();
+    // 仅在当前 animBatch 刚触发的短窗口内播放首屏错峰入场；
+    // 后续后台增量刷新或滚动新挂入的行直接静默呈现，不打乱视觉节奏。
+    if (this.animBatch > 0 && this.animBatchAt > 0 && Date.now() - this.animBatchAt <= 220) {
+      this.playEntrance();
+    }
   }
 
   aboutToDisappear(): void {

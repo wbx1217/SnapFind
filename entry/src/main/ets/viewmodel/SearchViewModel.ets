@@ -127,7 +127,8 @@ export class SearchViewModel {
    * - 扫描期轮询增量更新不递增，避免列表每 500ms 重复闪烁。
    */
   @Trace animBatch: number = 0;
-  private lastAnimBatchAt: number = 0;
+  @Trace animBatchAt: number = 0;
+  private pendingBgRefreshTimer: number = -1;
 
   /** 上次后台校准耗时（ms），用于 hilog 诊断。 */
   @Trace calibrationCostMs: number = 0;
@@ -282,6 +283,10 @@ export class SearchViewModel {
     if (this.searchTimer >= 0) {
       clearTimeout(this.searchTimer);
       this.searchTimer = -1;
+    }
+    if (this.pendingBgRefreshTimer >= 0) {
+      clearTimeout(this.pendingBgRefreshTimer);
+      this.pendingBgRefreshTimer = -1;
     }
     if (this.soundFeedback !== null) {
       this.soundFeedback.release();
@@ -906,12 +911,33 @@ export class SearchViewModel {
       clearTimeout(this.searchTimer);
       this.searchTimer = -1;
     }
+    if (userInitiated && this.pendingBgRefreshTimer >= 0) {
+      clearTimeout(this.pendingBgRefreshTimer);
+      this.pendingBgRefreshTimer = -1;
+    }
     if (!this.engineStarted) {
       return;
     }
     if (this.selectedCount === 0) {
       this.clearResults();
       return;
+    }
+    // 首屏错峰入场动画播放期间（460ms），后台增量扫描/校准触发的非用户刷新短暂延后合并，
+    // 防止新修改的文件中途顶入顶部打断正在依次淡入的首屏波浪动效。
+    if (!userInitiated && this.hits.length > 0 && this.animBatchAt > 0) {
+      const elapsed: number = Date.now() - this.animBatchAt;
+      const guardMs: number = 460;
+      if (elapsed < guardMs) {
+        if (this.pendingBgRefreshTimer < 0) {
+          this.pendingBgRefreshTimer = setTimeout(() => {
+            this.pendingBgRefreshTimer = -1;
+            if (!this.destroyed) {
+              this.doSearch(false);
+            }
+          }, guardMs - elapsed + 20) as number;
+        }
+        return;
+      }
     }
     const startedAt: number = Date.now();
     const seq: number = this.searchGate.nextSeq();
@@ -945,8 +971,8 @@ export class SearchViewModel {
       const wasEmpty: boolean = this.hits.length === 0;
       const visible: SearchHit[] = result.hits.slice(0, this.displayCount);
       const now: number = Date.now();
-      if (visible.length > 0 && (wasEmpty || (userInitiated && now - this.lastAnimBatchAt >= 260))) {
-        this.lastAnimBatchAt = now;
+      if (visible.length > 0 && (wasEmpty || (userInitiated && now - this.animBatchAt >= 260))) {
+        this.animBatchAt = now;
         this.animBatch++;
       }
       this.applyHits(visible);
