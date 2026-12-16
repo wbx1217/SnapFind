@@ -1,5 +1,5 @@
 import { common } from '@kit.AbilityKit';
-import { promptAction } from '@kit.ArkUI';
+import { AlertDialog } from '@kit.ArkUI';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { KeyCode } from '@kit.InputKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
@@ -88,6 +88,7 @@ struct Index {
   @Local showQuickActions: boolean = false;
   @Local quickActionIndex: number = 0;
   private deleteDialogOpen: boolean = false;
+  private deleteDialogController: CustomDialogController | null = null;
   private deletingPaths: Set<string> = new Set<string>();
   private searchCursorStart: number = 0;
   private searchCursorEnd: number = 0;
@@ -125,6 +126,10 @@ struct Index {
 
   aboutToDisappear(): void {
     this.disposed = true;
+    if (this.deleteDialogController !== null) {
+      this.deleteDialogController.close();
+      this.deleteDialogController = null;
+    }
     this.vm.offStatus(this.statusListener);
     FileActionService.clearActiveKnockShare();
     this.treemapVm.destroy();
@@ -699,23 +704,42 @@ struct Index {
     this.showQuickActions = false;
     this.focusWorkspace();
     this.deleteDialogOpen = true;
-    this.getUIContext().getPromptAction().showDialog({
-      title: '移至回收站',
-      message: `确定将「${item.hit.name}」移至回收站吗？`,
+    const controller: CustomDialogController = new CustomDialogController({
+      builder: AlertDialog({
+        primaryTitle: '移至回收站',
+        content: `确定将「${item.hit.name}」移至回收站吗？`,
+        primaryButton: {
+          value: '取消',
+          action: () => {
+            this.deleteDialogOpen = false;
+          },
+        },
+        secondaryButton: {
+          value: '确认',
+          role: ButtonRole.ERROR,
+          action: () => {
+            this.deleteDialogOpen = false;
+            if (!this.disposed) {
+              this.executeDeleteToTrash(item);
+            }
+          },
+        },
+      }),
       isModal: true,
+      autoCancel: true,
       backgroundBlurStyle: BlurStyle.COMPONENT_ULTRA_THICK,
-      buttons: [
-        { text: '取消', color: AppColor.textSecondary },
-        { text: '确认', color: AppColor.danger },
-      ],
-    }).then((result: promptAction.ShowDialogSuccessResponse) => {
-      this.deleteDialogOpen = false;
-      if (!this.disposed && result.index === 1) {
-        this.executeDeleteToTrash(item);
-      }
-    }).catch((_err: BusinessError) => {
-      this.deleteDialogOpen = false;
+      cancel: () => {
+        this.deleteDialogOpen = false;
+      },
+      onDidDisappear: () => {
+        this.deleteDialogOpen = false;
+        if (this.deleteDialogController === controller) {
+          this.deleteDialogController = null;
+        }
+      },
     });
+    this.deleteDialogController = controller;
+    controller.open();
   }
 
   private async reauthorizeForWrite(): Promise<void> {
