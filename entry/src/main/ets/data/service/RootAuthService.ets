@@ -61,7 +61,9 @@ export class RootAuthService {
       const uri: string = uris[0];
       try {
         await fileShare.persistPermission([RootAuthService.rwPolicyOf(uri)]);
-      } catch (_rwErr) {
+      } catch (rwErr) {
+        const re = rwErr as BusinessError;
+        hilog.warn(LOG_DOMAIN, LOG_TAG, `persist RW failed (code=${re.code}), degrading to RO`);
         await fileShare.persistPermission([RootAuthService.roPolicyOf(uri)]);
       }
       const rawPath: string = new fileUri.FileUri(uri).path;
@@ -85,7 +87,9 @@ export class RootAuthService {
     try {
       await fileShare.activatePermission([RootAuthService.rwPolicyOf(uri)]);
       return true;
-    } catch (_rwErr) {
+    } catch (rwErr) {
+      const re = rwErr as BusinessError;
+      hilog.warn(LOG_DOMAIN, LOG_TAG, `activate RW failed (code=${re.code}), fallback to RO`);
       try {
         await fileShare.activatePermission([RootAuthService.roPolicyOf(uri)]);
         return true;
@@ -100,7 +104,9 @@ export class RootAuthService {
   async release(uri: string): Promise<void> {
     try {
       await fileShare.deactivatePermission([RootAuthService.rwPolicyOf(uri)]);
-    } catch (_rwErr) {
+    } catch (rwErr) {
+      const re = rwErr as BusinessError;
+      hilog.warn(LOG_DOMAIN, LOG_TAG, `deactivate RW failed (code=${re.code}), fallback to RO`);
       try {
         await fileShare.deactivatePermission([RootAuthService.roPolicyOf(uri)]);
       } catch (err) {

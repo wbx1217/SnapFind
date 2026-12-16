@@ -44,6 +44,11 @@ impl Overlay {
         self.added.is_empty() && self.removed.is_empty() && self.removed_dirs.is_empty()
     }
 
+    #[inline]
+    pub fn has_removed(&self) -> bool {
+        !self.removed.is_empty() || !self.removed_dirs.is_empty()
+    }
+
     pub fn record_added(
         &mut self,
         path: String,
@@ -54,6 +59,10 @@ impl Overlay {
         self.seq += 1;
         let seq = self.seq;
         self.removed.remove(&path);
+        if !self.removed_dirs.is_empty() {
+            self.removed_dirs
+                .retain(|(prefix, _)| !path.starts_with(prefix) && prefix.trim_end_matches('/') != path);
+        }
         let (_, name_str) = split_parent_name(&path);
         let name = name_str.to_string();
         let name_lower = name.to_ascii_lowercase();
@@ -292,6 +301,10 @@ mod tests {
         assert!(ov.is_removed("/a/sub/deep/file.pdf"));
         assert!(!ov.is_removed("/a/sub2/file.pdf"));
         assert!(ov.added_entries().next().is_none());
+
+        // 从回收站还原或重建同名子文件时，必须自动清除旧目录前缀屏蔽
+        ov.record_added("/a/sub/restored.pdf".to_string(), KIND_DOCUMENT, 20, 200);
+        assert!(!ov.is_removed("/a/sub/restored.pdf"));
 
         let seq = ov.seq();
         ov.prune_before(seq);

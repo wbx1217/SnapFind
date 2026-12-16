@@ -489,7 +489,7 @@ fn build_tree(store: &IndexStore, roots: &[String], overlay: Option<&Overlay>) -
         tree.root_indices.push(idx);
     }
 
-    let has_overlay = overlay.is_some_and(|ov| !ov.is_empty());
+    let has_removed = overlay.is_some_and(|ov| ov.has_removed());
 
     // 仅遍历目录表（通常仅为总条目数的 1/15~1/20），每个目录合并直属文件后只做一次祖先汇总。
     for dir_id in 0..store.dir_count() {
@@ -497,7 +497,7 @@ fn build_tree(store: &IndexStore, roots: &[String], overlay: Option<&Overlay>) -
         if !existing.iter().any(|root| is_same_or_under(dir_path, root)) {
             continue;
         }
-        if has_overlay && overlay.is_some_and(|ov| ov.is_removed(dir_path)) {
+        if has_removed && overlay.is_some_and(|ov| ov.is_removed(dir_path)) {
             continue;
         }
         let dir_node_idx = tree.ensure_dir(dir_path);
@@ -514,13 +514,13 @@ fn build_tree(store: &IndexStore, roots: &[String], overlay: Option<&Overlay>) -
             if kind == KIND_FOLDER {
                 // 目录条目只用于还原空目录层级；其 st_size 绝不累加。
                 let full = store.full_path(idx);
-                if has_overlay && overlay.is_some_and(|ov| ov.is_removed(&full)) {
+                if has_removed && overlay.is_some_and(|ov| ov.is_removed(&full)) {
                     continue;
                 }
                 tree.ensure_dir(&full);
                 continue;
             }
-            if has_overlay {
+            if has_removed {
                 let full = store.full_path(idx);
                 if overlay.is_some_and(|ov| ov.is_removed(&full)) {
                     continue;
@@ -691,7 +691,7 @@ impl TreemapCache {
     ) -> Self {
         let tree = build_tree(&store, roots, overlay);
         let (removed_exact, removed_dirs) = match overlay {
-            Some(ov) if !ov.is_empty() => ov.snapshot_removed(),
+            Some(ov) if ov.has_removed() => ov.snapshot_removed(),
             _ => (rustc_hash::FxHashSet::default(), Vec::new()),
         };
         Self {

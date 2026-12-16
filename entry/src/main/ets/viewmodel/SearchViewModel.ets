@@ -555,24 +555,34 @@ export class SearchViewModel {
     this.selectedItem = item;
   }
 
-  /** 文件或目录移入回收站后：立即同步 Rust 索引/空间分布并从当前列表移除，顺延选中下一项。 */
+  /**
+   * 文件或目录移入回收站后：
+   * - O(1) 通知 Rust Overlay 隐藏该路径（含目录子树前缀），不触发全量重搜；
+   * - 仅原地摘除当前可见列表中的对应条目，性能开销最小化。
+   */
   removeDeletedItem(path: string, isDir: boolean): void {
     SearchRepository.removeIndexedPath(path, isDir);
     const clean: string = path.length > 1 ? path.replace(/\/+$/, '') : path;
     const prefix: string = `${clean}/`;
     const matchesDeleted = (p: string): boolean => p === clean || (isDir && p.startsWith(prefix));
 
+    const prevCount: number = this.hits.length;
     const prevIndex: number = this.hits.findIndex((it: ResultItem): boolean => matchesDeleted(it.path));
     const nextHits: ResultItem[] = this.hits.filter((it: ResultItem): boolean => !matchesDeleted(it.path));
+    const removedCount: number = Math.max(1, prevCount - nextHits.length);
     this.lastRawHits = this.lastRawHits.filter((h: SearchHit): boolean => !matchesDeleted(h.path));
     this.similarHits = this.similarHits.filter((it: ResultItem): boolean => !matchesDeleted(it.path));
     this.hits = nextHits;
     this.resultCount = nextHits.length;
     if (this.totalMatched > 0) {
-      this.totalMatched = Math.max(nextHits.length, this.totalMatched - 1);
+      this.totalMatched = Math.max(nextHits.length, this.totalMatched - removedCount);
+    }
+    if (this.indexedCount > 0) {
+      this.indexedCount = Math.max(0, this.indexedCount - removedCount);
     }
 
     if (this.selectedPath.length > 0 && matchesDeleted(this.selectedPath)) {
+      this.similarFocused = false;
       if (nextHits.length > 0) {
         const nextIdx: number = Math.min(Math.max(0, prevIndex), nextHits.length - 1);
         this.selectedPath = nextHits[nextIdx].path;
@@ -582,7 +592,6 @@ export class SearchViewModel {
         this.selectedItem = null;
       }
     }
-    this.doSearch(false);
   }
 
   /**

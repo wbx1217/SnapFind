@@ -168,12 +168,8 @@ export struct ResultRow {
   }
 
   private async copyFileNow(target: ResultItem = this.item): Promise<void> {
-    if (target.failed || !FileActionService.fileExists(target.path)) {
-      this.showToast(target.isFolder ? '文件夹不存在，可能已被移动或删除' : '文件不存在，可能已被移动或删除');
-      return;
-    }
-    const ok: boolean = await FileActionService.copyFile(target.path, target.isFolder);
-    this.showToast(ok ? '已复制' : '复制失败');
+    const msg: string = await FileActionService.copyFileWithMessage(target.path, target.isFolder, target.failed);
+    this.showToast(msg);
   }
 
   private async copyPathNow(target: ResultItem = this.item): Promise<void> {
@@ -371,12 +367,17 @@ export struct ResultRow {
         this.lastClickAt = now;
       }
     })
-    .draggable(true)
-    .onDragStart((event: DragEvent): CustomBuilder => {
+    .draggable(!this.item.failed)
+    .onDragStart((event: DragEvent): CustomBuilder | undefined => {
       const target: ResultItem = this.item;
-      if (!target.failed && FileActionService.fileExists(target.path)) {
-        event.setData(FileActionService.buildFileUnifiedData(target.path, target.isFolder));
+      if (target.failed || !FileActionService.fileExists(target.path)) {
+        return undefined;
       }
+      const data = FileActionService.buildFileUnifiedData(target.path, target.isFolder);
+      if (data === null) {
+        return undefined;
+      }
+      event.setData(data);
       return (): void => {
         this.buildDragPill(target);
       };

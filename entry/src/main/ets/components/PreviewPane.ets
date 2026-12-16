@@ -105,14 +105,10 @@ export struct PreviewPane {
 
   private async handleCopyFile(item: ResultItem): Promise<void> {
     this.onInteract();
-    if (item.failed || !FileActionService.fileExists(item.path)) {
-      this.showToast(item.isFolder ? '文件夹不存在，可能已被移动或删除' : '文件不存在，可能已被移动或删除');
-      return;
-    }
     this.copyBounce++;
-    const ok: boolean = await FileActionService.copyFile(item.path, item.isFolder);
+    const msg: string = await FileActionService.copyFileWithMessage(item.path, item.isFolder, item.failed);
     if (!this.disposed) {
-      this.showToast(ok ? '已复制' : '复制失败');
+      this.showToast(msg);
     }
   }
 

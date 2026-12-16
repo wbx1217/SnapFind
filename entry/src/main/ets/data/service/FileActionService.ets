@@ -227,20 +227,43 @@ export class FileActionService {
     }
   }
 
-  /** 构造可供系统剪贴板与跨应用拖拽共用的 UDMF 文件/目录数据。 */
-  static buildFileUnifiedData(path: string, isFolder: boolean): unifiedDataChannel.UnifiedData {
-    const cleanPath: string = FileActionService.normalizePath(path);
-    const uri: string = fileUri.getUriFromPath(cleanPath);
-    const slash: number = cleanPath.lastIndexOf('/');
-    const leaf: string = slash >= 0 ? cleanPath.slice(slash + 1) : cleanPath;
-    const record: unifiedDataChannel.File = isFolder
-      ? new unifiedDataChannel.Folder()
-      : new unifiedDataChannel.File();
-    record.uri = uri;
-    record.details = {
-      'name': leaf,
-    };
-    return new unifiedDataChannel.UnifiedData(record);
+  /** 构造可供系统剪贴板与跨应用拖拽共用的 UDMF 文件/目录数据；失败统一兜底返回 null。 */
+  static buildFileUnifiedData(path: string, isFolder: boolean): unifiedDataChannel.UnifiedData | null {
+    try {
+      const cleanPath: string = FileActionService.normalizePath(path);
+      if (cleanPath.length === 0) {
+        return null;
+      }
+      const uri: string = fileUri.getUriFromPath(cleanPath);
+      const slash: number = cleanPath.lastIndexOf('/');
+      const leaf: string = slash >= 0 ? cleanPath.slice(slash + 1) : cleanPath;
+      const record: unifiedDataChannel.File = isFolder
+        ? new unifiedDataChannel.Folder()
+        : new unifiedDataChannel.File();
+      record.uri = uri;
+      record.details = {
+        'name': leaf,
+      };
+      try {
+        record.uriAuthorizationPolicies = [unifiedDataChannel.UriPermission.READ];
+      } catch (_policyErr) {
+        // 低版本设备忽略可选授权策略字段
+      }
+      return new unifiedDataChannel.UnifiedData(record);
+    } catch (err) {
+      const e = err as BusinessError;
+      hilog.error(LOG_DOMAIN, LOG_TAG, `buildFileUnifiedData failed: code=${e.code} msg=${e.message}`);
+      return null;
+    }
+  }
+
+  /** 复制真实文件或目录到系统剪贴板，返回面向用户的中文提示文案（统一错误边界与文案）。 */
+  static async copyFileWithMessage(path: string, isFolder: boolean, failed: boolean = false): Promise<string> {
+    if (failed || !FileActionService.fileExists(path)) {
+      return isFolder ? '文件夹不存在，可能已被移动或删除' : '文件不存在，可能已被移动或删除';
+    }
+    const ok: boolean = await FileActionService.copyFile(path, isFolder);
+    return ok ? '已复制' : '复制失败';
   }
 
   /** 复制真实文件或目录到系统剪贴板，支持在桌面/文件管理器/第三方应用中 Ctrl+V 直接粘贴。 */
@@ -249,7 +272,10 @@ export class FileActionService {
       return false;
     }
     try {
-      const data: unifiedDataChannel.UnifiedData = FileActionService.buildFileUnifiedData(path, isFolder);
+      const data: unifiedDataChannel.UnifiedData | null = FileActionService.buildFileUnifiedData(path, isFolder);
+      if (data === null) {
+        return false;
+      }
       await pasteboard.getSystemPasteboard().setUnifiedData(data);
       FileActionService.safeRecordVisit(FileActionService.normalizePath(path), isFolder);
       hilog.info(LOG_DOMAIN, LOG_TAG, `copyFile ok: isFolder=${isFolder}`);
