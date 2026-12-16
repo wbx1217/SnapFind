@@ -1,5 +1,5 @@
 import { common, OpenLinkOptions, Want, wantConstant } from '@kit.AbilityKit';
-import { unifiedDataChannel, uniformTypeDescriptor } from '@kit.ArkData';
+import { unifiedDataChannel, uniformDataStruct, uniformTypeDescriptor } from '@kit.ArkData';
 import { window } from '@kit.ArkUI';
 import { BusinessError, pasteboard } from '@kit.BasicServicesKit';
 import { fileIo, fileUri } from '@kit.CoreFileKit';
@@ -227,7 +227,33 @@ export class FileActionService {
     }
   }
 
-  /** 构造可供系统剪贴板与跨应用拖拽共用的 UDMF 文件/目录数据；失败统一兜底返回 null。 */
+  /** 根据文件名后缀解析标准 UTD 类型（供 UDMF FileUri 跨应用拖拽与剪贴板使用）。 */
+  private static resolveFileUtd(pathOrName: string, isFolder: boolean): string {
+    if (isFolder) {
+      return uniformTypeDescriptor.UniformDataType.FOLDER;
+    }
+    const slash: number = pathOrName.lastIndexOf('/');
+    const name: string = slash >= 0 ? pathOrName.slice(slash + 1) : pathOrName;
+    const dot: number = name.lastIndexOf('.');
+    if (dot > 0 && dot < name.length - 1) {
+      const ext: string = name.slice(dot).toLowerCase();
+      try {
+        const utd: string = uniformTypeDescriptor.getUniformDataTypeByFilenameExtension(ext);
+        if (utd && utd.length > 0) {
+          return utd;
+        }
+      } catch (_err) {
+        // 未知后缀回退 general.file
+      }
+    }
+    return uniformTypeDescriptor.UniformDataType.FILE;
+  }
+
+  /**
+   * 构造可供鸿蒙 2in1 桌面、文件管理器与第三方应用识别的 UDMF FileUri 数据：
+   * 使用标准 `uniformDataStruct.FileUri` (`general.file-uri` + 精确 `fileType` UTD + `CROSS_APP`)，
+   * 解决旧 `unifiedDataChannel.File` 拖到桌面无法触发复制的问题。
+   */
   static buildFileUnifiedData(path: string, isFolder: boolean): unifiedDataChannel.UnifiedData | null {
     try {
       const cleanPath: string = FileActionService.normalizePath(path);
@@ -237,19 +263,28 @@ export class FileActionService {
       const uri: string = fileUri.getUriFromPath(cleanPath);
       const slash: number = cleanPath.lastIndexOf('/');
       const leaf: string = slash >= 0 ? cleanPath.slice(slash + 1) : cleanPath;
-      const record: unifiedDataChannel.File = isFolder
-        ? new unifiedDataChannel.Folder()
-        : new unifiedDataChannel.File();
-      record.uri = uri;
-      record.details = {
-        'name': leaf,
+      const fileType: string = FileActionService.resolveFileUtd(cleanPath, isFolder);
+
+      const fileUriStruct: uniformDataStruct.FileUri = {
+        uniformDataType: 'general.file-uri',
+        oriUri: uri,
+        fileType: fileType,
+        details: {
+          'name': leaf,
+        },
       };
+      const record: unifiedDataChannel.UnifiedRecord = new unifiedDataChannel.UnifiedRecord(
+        uniformTypeDescriptor.UniformDataType.FILE_URI,
+        fileUriStruct
+      );
+      const data: unifiedDataChannel.UnifiedData = new unifiedDataChannel.UnifiedData(record);
       try {
-        record.uriAuthorizationPolicies = [unifiedDataChannel.UriPermission.READ];
-      } catch (_policyErr) {
-        // 低版本设备忽略可选授权策略字段
+        data.properties.shareOptions = unifiedDataChannel.ShareOptions.CROSS_APP;
+        data.properties.uriAuthorizationPolicies = [unifiedDataChannel.UriPermission.READ];
+      } catch (_propErr) {
+        // 低版本设备忽略可选属性
       }
-      return new unifiedDataChannel.UnifiedData(record);
+      return data;
     } catch (err) {
       const e = err as BusinessError;
       hilog.error(LOG_DOMAIN, LOG_TAG, `buildFileUnifiedData failed: code=${e.code} msg=${e.message}`);

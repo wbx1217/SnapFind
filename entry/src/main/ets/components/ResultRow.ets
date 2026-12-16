@@ -378,6 +378,7 @@ export struct ResultRow {
         return undefined;
       }
       event.setData(data);
+      event.dragBehavior = DragBehavior.COPY;
       return (): void => {
         this.buildDragPill(target);
       };
