@@ -6,7 +6,7 @@ use crate::overlay::Overlay;
 use crate::query::{QueryResult, SearchOptions, SortField, SortSpec};
 use crate::query_parser::SearchMode;
 use crate::rank::RankContext;
-use crate::scanner::ScanJob;
+use crate::scanner::{ScanJob, ScanMode};
 use crate::snapshot;
 use crate::treemap::{self, Metric, TreemapCache, TreemapResult};
 use parking_lot::{Mutex, RwLock};
@@ -172,34 +172,49 @@ impl SearchEngine {
         exclude_names: Vec<String>,
         exclude_paths: Vec<String>,
         cache_dir: Option<String>,
+        force_full: bool,
     ) -> Result<(), String> {
-        let cfg = {
+        let (cfg, config_changed) = {
             let mut cfg = self.config.write();
+            let changed = !self.index.is_empty()
+                && (cfg.roots != roots
+                    || cfg.exclude_names != exclude_names
+                    || cfg.exclude_paths != exclude_paths);
             cfg.roots = roots;
             cfg.exclude_names = exclude_names;
             cfg.exclude_paths = exclude_paths;
             if let Some(dir) = cache_dir {
                 cfg.cache_dir = dir;
             }
-            cfg.clone()
+            (cfg.clone(), changed)
         };
-        self.start_scan_with_config(cfg)
+        self.start_scan_with_config(cfg, force_full || config_changed)
     }
 
-    fn start_scan_with_config(self: &Arc<Self>, cfg: EngineConfig) -> Result<(), String> {
+    fn start_scan_with_config(
+        self: &Arc<Self>,
+        cfg: EngineConfig,
+        force_full: bool,
+    ) -> Result<(), String> {
         if self.index.is_empty() {
             self.restore_snapshot(&cfg);
         }
 
         let overlay_seq_at_start = self.overlay.read().seq();
         let gen = self.index.begin_generation();
+        let mode = if force_full {
+            ScanMode::Full
+        } else {
+            ScanMode::Incremental
+        };
         let job = ScanJob::new(
             cfg.roots,
             cfg.exclude_names,
             cfg.exclude_paths,
             Arc::clone(&self.index),
             gen,
-        );
+        )
+        .with_mode(mode);
         // 阶段 1 命名空间完成立刻裁剪扫描前旧 Overlay 并落一次盘；
         // 阶段 2 元数据校准完成再补落一次盘（force=true，确保真实 mtime/size 持久化）。
         let me_ns = Arc::clone(self);
@@ -245,6 +260,8 @@ impl SearchEngine {
         if self.index.restore(loaded.store) {
             if loaded.config_matches {
                 self.saved_config_hash.store(hash, Ordering::Release);
+                self.saved_persist_version
+                    .store(self.index.persist_version(), Ordering::Release);
             }
             crate::log_info!(
                 "snapshot restored {} entries in {}ms (config_match={})",
@@ -480,7 +497,7 @@ impl SearchEngine {
             rank_ctx: &ctx,
             within: within.as_deref().map(Vec::as_slice),
             collect_matched,
-            cancel: seq.map(|_| &cancel_fn as &dyn Fn() -> bool),
+            cancel: seq.map(|_| &cancel_fn as &(dyn Fn() -> bool + Sync)),
             overlay: Some(&*overlay_guard),
         };
         let result = crate::query::search_with_options(&store, gen, &opts);
@@ -612,7 +629,7 @@ mod tests {
         let mut b = IndexBuilder::with_capacity(1);
         b.push_path("/a/hello.txt", 1, 10, 100);
         engine.index.commit_namespace(g, b.finish(), true).unwrap();
-        engine.index.finish_calibration(g);
+        engine.index.finish_calibration(g, true);
 
         engine.flush_snapshot_sync();
         assert!(snap_path.exists());
@@ -643,7 +660,7 @@ mod tests {
         let mut b = IndexBuilder::with_capacity(1);
         b.push_path("/a/one.txt", KIND_DOCUMENT, 10, 0);
         engine.index.commit_namespace(g1, b.finish(), true).unwrap();
-        engine.index.finish_calibration(g1);
+        engine.index.finish_calibration(g1, true);
 
         let first = engine.compute_treemap("", 800.0, 600.0, 3, Metric::Bytes);
         assert_eq!(first.total_bytes, 10);
@@ -661,7 +678,7 @@ mod tests {
         b2.push_path("/a/one.txt", KIND_DOCUMENT, 10, 0);
         b2.push_path("/a/two.txt", KIND_DOCUMENT, 20, 0);
         engine.index.commit_namespace(g2, b2.finish(), true).unwrap();
-        engine.index.finish_calibration(g2);
+        engine.index.finish_calibration(g2, true);
         engine.compute_treemap("", 800.0, 600.0, 3, Metric::Bytes);
         let key2 = engine.treemap_cache.lock().as_ref().unwrap().key();
         assert_ne!(key2, key1);

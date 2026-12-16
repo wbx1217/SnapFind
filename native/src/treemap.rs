@@ -341,14 +341,6 @@ impl DirNode {
             KIND_ORDER[best]
         }
     }
-
-    #[inline]
-    fn value(&self, metric: Metric) -> u64 {
-        match metric {
-            Metric::Bytes => self.bytes,
-            Metric::Files => self.files,
-        }
-    }
 }
 
 /// 一次扫描代内的不可变目录聚合树（不含文件节点，百万级文件场景内存降低 >95%）。

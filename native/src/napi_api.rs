@@ -334,6 +334,7 @@ fn start_scan(
     exclude_names: Vec<String>,
     exclude_paths: Vec<String>,
     cache_dir: Option<String>,
+    force_full: bool,
 ) -> Result<()> {
     let sanitized_cache = match cache_dir {
         Some(dir) if dir.is_empty() => Some(dir),
@@ -349,7 +350,13 @@ fn start_scan(
     // 单把写锁内原子更新配置并启动扫描；spawn 失败转 NAPI 错误，不 panic 穿过 FFI。
     engine
         .clone()
-        .update_and_start_scan(roots, exclude_names, exclude_paths, sanitized_cache)
+        .update_and_start_scan(
+            roots,
+            exclude_names,
+            exclude_paths,
+            sanitized_cache,
+            force_full,
+        )
         .map_err(Error::from_reason)
 }
 
@@ -365,11 +372,18 @@ pub fn init_engine(
     exclude_paths: Vec<String>,
     cache_dir: Option<String>,
     files_dir: Option<String>,
+    force_full: Option<bool>,
 ) -> Result<()> {
     if let Some(dir) = files_dir.as_deref().filter(|d| !d.is_empty() && is_valid_abs_path(d)) {
         engine().set_frecency_dir(dir);
     }
-    start_scan(roots, exclude_names, exclude_paths, cache_dir)
+    start_scan(
+        roots,
+        exclude_names,
+        exclude_paths,
+        cache_dir,
+        force_full.unwrap_or(false),
+    )
 }
 
 #[napi(js_name = "recordVisit")]
@@ -394,8 +408,15 @@ pub fn update_scan_roots(
     roots: Vec<String>,
     exclude_names: Vec<String>,
     exclude_paths: Vec<String>,
+    force_full: Option<bool>,
 ) -> Result<()> {
-    start_scan(roots, exclude_names, exclude_paths, None)
+    start_scan(
+        roots,
+        exclude_names,
+        exclude_paths,
+        None,
+        force_full.unwrap_or(false),
+    )
 }
 
 /// 应用退到后台时调用：把索引落盘，保证下次冷启动能秒开。

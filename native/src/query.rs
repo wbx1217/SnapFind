@@ -472,7 +472,7 @@ pub struct SearchOptions<'a> {
     pub rank_ctx: &'a RankContext,
     pub within: Option<&'a [u32]>,
     pub collect_matched: bool,
-    pub cancel: Option<&'a dyn Fn() -> bool>,
+    pub cancel: Option<&'a (dyn Fn() -> bool + Sync)>,
     pub overlay: Option<&'a Overlay>,
 }
 
@@ -796,6 +796,40 @@ pub fn search_with_options(
             chunk_start = chunk_end;
         }
         NameMatchTable::Sparse(map)
+    } else if unique_count >= 64_000 {
+        // 百万级索引（>= 64K 唯一名）：按分块并行评估唯一名，每块边界检查取消标志。
+        let mut vec_matches = vec![NameMatchMeta::default(); unique_count];
+        let threads = std::thread::available_parallelism()
+            .map(|n| (n.get() / 2).clamp(2, 4))
+            .unwrap_or(2);
+        let block = (unique_count + threads - 1) / threads;
+        let cancelled = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|s| {
+            for (t_idx, slice) in vec_matches.chunks_mut(block).enumerate() {
+                let base = t_idx * block;
+                let eval_ref = &eval_name;
+                let cancel_ref = &is_cancelled;
+                let flag_ref = &cancelled;
+                s.spawn(move || {
+                    let mut off = 0usize;
+                    while off < slice.len() {
+                        if flag_ref.load(std::sync::atomic::Ordering::Relaxed) || cancel_ref() {
+                            flag_ref.store(true, std::sync::atomic::Ordering::Relaxed);
+                            return;
+                        }
+                        let end = (off + CHUNK_SIZE).min(slice.len());
+                        for i in off..end {
+                            slice[i] = eval_ref((base + i) as u32);
+                        }
+                        off = end;
+                    }
+                });
+            }
+        });
+        if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+            return empty_cancelled;
+        }
+        NameMatchTable::Dense(vec_matches)
     } else {
         let mut vec_matches = vec![NameMatchMeta::default(); unique_count];
         let mut u_start = 0usize;

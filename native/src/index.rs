@@ -188,6 +188,7 @@ impl FileIndex {
         let total = new_store.len();
         let arc = Arc::new(new_store);
         let old_store = std::mem::replace(&mut guard.store, Arc::clone(&arc));
+        let was_empty = old_store.is_empty();
         guard.scanning = false;
         guard.calibrating = total > 0;
         guard.meta_total = total;
@@ -195,7 +196,9 @@ impl FileIndex {
         if changed {
             self.bump_revision();
         }
-        self.bump_persist_version();
+        if changed || (was_empty && total > 0) {
+            self.bump_persist_version();
+        }
         drop(guard);
         // 在写锁外释放旧索引，避免释放数十 MB 时阻塞并发搜索读锁。
         drop(old_store);
@@ -220,15 +223,17 @@ impl FileIndex {
         }
     }
 
-    /// 元数据校准结束：复位 `calibrating`。
-    pub fn finish_calibration(&self, gen: u64) -> bool {
+    /// 元数据校准结束：复位 `calibrating`。仅在有真实元数据变更时推进 `persist_version`。
+    pub fn finish_calibration(&self, gen: u64, mutated: bool) -> bool {
         let mut guard = self.data.write();
         if gen != guard.generation {
             return false;
         }
         guard.calibrating = false;
         self.meta_done.store(guard.meta_total, Ordering::Relaxed);
-        self.bump_persist_version();
+        if mutated {
+            self.bump_persist_version();
+        }
         true
     }
 
@@ -319,7 +324,7 @@ mod tests {
 
         index.advance_calibration(g1, 2);
         assert_eq!(index.snapshot().meta_done, 2);
-        assert!(index.finish_calibration(g1));
+        assert!(index.finish_calibration(g1, true));
         let done = index.snapshot();
         assert!(!done.calibrating);
         assert_eq!(done.meta_done, 3);
@@ -345,13 +350,13 @@ mod tests {
         barrier.wait();
 
         assert!(old.join().unwrap().is_none(), "旧代提交必须被拒绝");
-        assert!(!index.finish_calibration(g1), "旧代不能结束新代校准");
+        assert!(!index.finish_calibration(g1, true), "旧代不能结束新代校准");
         assert!(index.snapshot().calibrating);
 
         let mut paths = index.paths();
         paths.sort();
         assert_eq!(paths, vec!["/a", "/c"]);
-        assert!(index.finish_calibration(g2));
+        assert!(index.finish_calibration(g2, true));
         assert!(!index.snapshot().calibrating);
     }
 
