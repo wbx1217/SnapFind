@@ -1446,14 +1446,18 @@ struct Index {
               },
             })
 
-            // 预览栏开关
+            // 右侧详情栏开关
             Row({ space: 5 }) {
-              SymbolGlyph($r('sys.symbol.eye'))
+              SymbolGlyph($r('sys.symbol.info_circle'))
                 .fontSize(15)
                 .renderingStrategy(SymbolRenderingStrategy.MULTIPLE_COLOR)
-                .fontColor(['#3B82F6', '#93C5FD'])
+                .fontColor(['#6366F1', '#A5B4FC'])
+                .symbolEffect(
+                  new ScaleSymbolEffect(EffectScope.WHOLE, EffectDirection.UP),
+                  this.vm.showPreview
+                )
               if (this.windowWidth >= BP_COMPACT) {
-                Text('预览')
+                Text('详情')
                   .fontSize(AppText.caption)
                   .fontWeight(this.vm.showPreview ? FontWeight.Medium : FontWeight.Regular)
                   .fontColor(this.vm.showPreview ? AppColor.textPrimary : AppColor.textSecondary)
@@ -1462,7 +1466,7 @@ struct Index {
             .height(32)
             .padding({ left: 10, right: 10 })
             .borderRadius(9)
-            .accessibilityText('切换预览面板')
+            .accessibilityText('切换详情面板')
             .backgroundColor(this.vm.showPreview ? AppColor.rowSelected : Color.Transparent)
             .hoverEffect(HoverEffect.Highlight)
             .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })

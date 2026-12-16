@@ -1,6 +1,6 @@
 import { common } from '@kit.AbilityKit';
 import { KIND_FOLDER } from '../common/constants/SearchKinds';
-import { AppColor, AppSpace, AppText } from '../common/theme/AppTheme';
+import { AppColor, AppRadius, AppSpace, AppText } from '../common/theme/AppTheme';
 import { kindSymbol, kindSymbolColors } from '../common/util/FileKindIcon';
 import { ResultItem } from '../data/model/ResultItem';
 import { FileActionService } from '../data/service/FileActionService';
@@ -65,9 +65,17 @@ export struct PreviewPane {
     }
     const dot: number = item.hit.name.lastIndexOf('.');
     if (dot > 0 && dot < item.hit.name.length - 1) {
-      return item.hit.name.slice(dot).toUpperCase();
+      return item.hit.name.slice(dot + 1).toUpperCase();
     }
     return '文件';
+  }
+
+  private subtitleOf(item: ResultItem): string {
+    const ext: string = this.extLabelOf(item);
+    if ((item.hit.kind & KIND_FOLDER) !== 0) {
+      return ext;
+    }
+    return `${ext} · ${item.shownSize()}`;
   }
 
   private async handleOpen(item: ResultItem): Promise<void> {
@@ -160,14 +168,41 @@ export struct PreviewPane {
     }
   }
 
+  @Builder
+  private metaRow(label: string, value: string) {
+    Row({ space: 8 }) {
+      Text(label)
+        .fontSize(AppText.caption)
+        .fontColor(AppColor.textTertiary)
+        .flexShrink(0)
+      Text(value)
+        .fontSize(AppText.caption)
+        .fontColor(AppColor.textPrimary)
+        .textAlign(TextAlign.End)
+        .maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
+        .layoutWeight(1)
+    }
+    .width('100%')
+    .padding({ left: 12, right: 12, top: 9, bottom: 9 })
+  }
+
   build() {
     Column() {
       if (this.item === null) {
         Column({ space: AppSpace.sm }) {
-          SymbolGlyph($r('sys.symbol.eye'))
-            .fontSize(28)
-            .fontColor([AppColor.iconSecondary])
-          Text('选择任意文件查看详情')
+          Stack() {
+            SymbolGlyph($r('sys.symbol.info_circle'))
+              .fontSize(26)
+              .renderingStrategy(SymbolRenderingStrategy.MULTIPLE_COLOR)
+              .fontColor(['#6366F1', '#A5B4FC'])
+          }
+          .width(52)
+          .height(52)
+          .borderRadius(16)
+          .backgroundColor(AppColor.subtleSurface)
+
+          Text('选择文件查看详情')
             .fontSize(AppText.caption)
             .fontColor(AppColor.textTertiary)
         }
@@ -176,91 +211,92 @@ export struct PreviewPane {
         .justifyContent(FlexAlign.Center)
       } else {
         Column() {
-          // 上部：贴顶对齐的大图标 + 文件名 + 元数据（全屏不会漂移居中）
+          // 上部：苹果 Finder 风格文件头 + 极简无硬框属性卡片
           Scroll() {
             Column({ space: AppSpace.md }) {
-              Column({ space: AppSpace.sm }) {
+              Column({ space: 8 }) {
                 Stack() {
                   SymbolGlyph(kindSymbol(this.item.hit.kind))
-                    .fontSize(42)
+                    .fontSize(40)
                     .renderingStrategy(SymbolRenderingStrategy.MULTIPLE_COLOR)
                     .fontColor(kindSymbolColors(this.item.hit.kind))
                 }
-                .width(74)
-                .height(74)
-                .borderRadius(20)
+                .width(68)
+                .height(68)
+                .borderRadius(18)
                 .backgroundColor(AppColor.subtleSurface)
 
-                Text(this.item.hit.name)
-                  .fontSize(AppText.body)
-                  .fontWeight(FontWeight.Medium)
-                  .fontColor(AppColor.textPrimary)
-                  .textAlign(TextAlign.Center)
-                  .maxLines(3)
-                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+                Column({ space: 4 }) {
+                  Text(this.item.hit.name)
+                    .fontSize(AppText.body)
+                    .fontWeight(FontWeight.Medium)
+                    .fontColor(AppColor.textPrimary)
+                    .textAlign(TextAlign.Center)
+                    .lineHeight(20)
+                    .maxLines(3)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
 
-                Text(this.extLabelOf(this.item))
-                  .fontSize(11)
-                  .fontWeight(FontWeight.Medium)
-                  .fontColor(AppColor.textSecondary)
-                  .padding({ left: 10, right: 10, top: 3, bottom: 3 })
-                  .borderRadius(10)
-                  .backgroundColor(AppColor.rowSelected)
+                  Text(this.subtitleOf(this.item))
+                    .fontSize(AppText.micro)
+                    .fontColor(AppColor.textTertiary)
+                    .maxLines(1)
+                }
+                .width('100%')
+                .alignItems(HorizontalAlign.Center)
               }
               .width('100%')
               .alignItems(HorizontalAlign.Center)
-              .padding({ top: AppSpace.xs })
+              .padding({ top: AppSpace.xs, bottom: AppSpace.xs })
 
-              Divider()
-                .strokeWidth(0.5)
-                .color(AppColor.cardBorder)
+              // 极简信息分组卡片（柔和通透底 + 内部发丝线，零厚重边框）
+              Column() {
+                this.metaRow('类型', this.extLabelOf(this.item))
 
-              // 信息卡片块
-              Column({ space: AppSpace.sm }) {
                 if ((this.item.hit.kind & KIND_FOLDER) === 0) {
-                  Row() {
-                    Text('大小')
-                      .fontSize(AppText.caption)
-                      .fontColor(AppColor.textTertiary)
-                    Blank()
-                    Text(this.item.shownSize())
-                      .fontSize(AppText.caption)
-                      .fontWeight(FontWeight.Medium)
-                      .fontColor(AppColor.textPrimary)
-                  }
-                  .width('100%')
+                  Divider()
+                    .strokeWidth(0.5)
+                    .color(AppColor.divider)
+                    .margin({ left: 12, right: 12 })
+                  this.metaRow('大小', this.item.shownSize())
                 }
 
-                Row() {
-                  Text('修改时间')
-                    .fontSize(AppText.caption)
-                    .fontColor(AppColor.textTertiary)
-                  Blank()
-                  Text(this.item.shownMtime())
-                    .fontSize(AppText.caption)
-                    .fontColor(AppColor.textPrimary)
-                }
-                .width('100%')
+                Divider()
+                  .strokeWidth(0.5)
+                  .color(AppColor.divider)
+                  .margin({ left: 12, right: 12 })
+                this.metaRow('修改时间', this.item.shownMtime())
+
+                Divider()
+                  .strokeWidth(0.5)
+                  .color(AppColor.divider)
+                  .margin({ left: 12, right: 12 })
 
                 Column({ space: 4 }) {
-                  Text('完整路径')
+                  Text('位置')
                     .fontSize(AppText.caption)
                     .fontColor(AppColor.textTertiary)
                     .width('100%')
                   Text(this.item.path)
                     .fontSize(11)
                     .fontColor(AppColor.textSecondary)
+                    .lineHeight(16)
                     .width('100%')
-                    .padding(10)
-                    .borderRadius(10)
-                    .backgroundColor(AppColor.subtleSurface)
-                    .border({ width: 0.6, color: AppColor.cardBorder })
-                    .maxLines(4)
+                    .maxLines(3)
                     .textOverflow({ overflow: TextOverflow.Ellipsis })
                 }
                 .width('100%')
+                .padding({ left: 12, right: 12, top: 9, bottom: 10 })
+                .hoverEffect(HoverEffect.Highlight)
+                .onClick(() => {
+                  if (this.item !== null) {
+                    this.handleCopy(this.item);
+                  }
+                })
               }
               .width('100%')
+              .borderRadius(AppRadius.card)
+              .backgroundColor(AppColor.subtleSurface)
+              .clip(true)
             }
             .width('100%')
             .alignItems(HorizontalAlign.Start)
@@ -269,137 +305,128 @@ export struct PreviewPane {
           .scrollBar(BarState.Off)
           .layoutWeight(1)
 
-          // 下部：两层轻盈操作区（第 1 行：打开文件 3 + 快速预览 2；第 2 行：位置 / 复制路径 / 分享 纯图标）
+          // 下部：现代胶囊主操作 + 轻盈中性玻璃次操作 + 3 列极简工具键
           Column({ space: 8 }) {
-            Row({ space: 8 }) {
-              // 主操作「打开文件 / 打开文件夹」（干净纯平系统品牌色，去渐变去阴影，与全应用极简语言统一）
-              Row() {
-                Text(this.item.isFolder ? '打开文件夹' : '打开文件')
-                  .fontSize(AppText.body)
-                  .fontWeight(FontWeight.Medium)
-                  .fontColor(AppColor.textOnBrand)
-                  .maxLines(1)
+            // 主操作：干净品牌蓝胶囊
+            Row({ space: 6 }) {
+              SymbolGlyph(this.item.isFolder ? $r('sys.symbol.folder') : $r('sys.symbol.arrow_up_right'))
+                .fontSize(14)
+                .fontColor([AppColor.textOnBrand])
+              Text(this.item.isFolder ? '打开文件夹' : '打开文件')
+                .fontSize(AppText.caption)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(AppColor.textOnBrand)
+                .maxLines(1)
+            }
+            .width('100%')
+            .height(36)
+            .borderRadius(AppRadius.pill)
+            .justifyContent(FlexAlign.Center)
+            .backgroundColor(AppColor.brand)
+            .hoverEffect(HoverEffect.Highlight)
+            .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+            .onClick(() => {
+              if (this.item !== null) {
+                this.handleOpen(this.item);
               }
-              .layoutWeight(3)
-              .height(36)
-              .borderRadius(10)
-              .justifyContent(FlexAlign.Center)
-              .backgroundColor(AppColor.brand)
-              .hoverEffect(HoverEffect.Highlight)
-              .stateStyles({
-                pressed: {
-                  .opacity(0.86)
-                },
-              })
-              .onClick(() => {
-                if (this.item !== null) {
-                  this.handleOpen(this.item);
-                }
-              })
+            })
 
-              // 次主操作「预览」（鸿蒙通透中性玻璃材质 + 主色加粗字，与主按钮拉开清晰主次层级）
-              Row() {
-                Text('预览')
-                  .fontSize(AppText.body)
+            // 次操作：快速预览（中性通透玻璃胶囊，仅文件显示）
+            if (!this.item.isFolder) {
+              Row({ space: 6 }) {
+                SymbolGlyph($r('sys.symbol.eye'))
+                  .fontSize(14)
+                  .fontColor([AppColor.iconPrimary])
+                Text('快速预览')
+                  .fontSize(AppText.caption)
                   .fontWeight(FontWeight.Medium)
                   .fontColor(AppColor.textPrimary)
                   .maxLines(1)
               }
-              .layoutWeight(2)
-              .height(36)
-              .borderRadius(10)
+              .width('100%')
+              .height(34)
+              .borderRadius(AppRadius.pill)
               .justifyContent(FlexAlign.Center)
               .backgroundColor(AppColor.rowSelected)
-              .border({ width: 0.6, color: AppColor.glassBorder })
+              .border({ width: 0.5, color: AppColor.glassBorder })
               .hoverEffect(HoverEffect.Highlight)
               .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
-              .stateStyles({
-                pressed: {
-                  .opacity(0.82)
-                },
-              })
-              .opacity(this.item.isFolder ? 0.42 : 1.0)
-              .enabled(!this.item.isFolder)
               .onClick(() => {
                 if (this.item !== null) {
                   this.handlePreview(this.item);
                 }
               })
             }
-            .width('100%')
 
-            // 第 2 层：3 列极简单色工具图标键（统一轻浅底 + 0.6vp 细腻微边框 + 标准线宽单色图标）
-            Row({ space: 8 }) {
-              // 位置（文件管理器定位）
-              Stack() {
+            // 3 列无框轻盈工具键（图标 + 简洁单字/双字标签）
+            Row({ space: 6 }) {
+              Column({ space: 3 }) {
                 SymbolGlyph($r('sys.symbol.folder'))
-                  .fontSize(18)
-                  .fontColor([AppColor.iconPrimary])
+                  .fontSize(16)
+                  .renderingStrategy(SymbolRenderingStrategy.MULTIPLE_COLOR)
+                  .fontColor(['#D97706', '#F59E0B'])
                   .symbolEffect(new BounceSymbolEffect(EffectScope.WHOLE, EffectDirection.UP), this.locateBounce)
+                Text('定位')
+                  .fontSize(10.5)
+                  .fontColor(AppColor.textSecondary)
               }
               .layoutWeight(1)
-              .height(36)
+              .height(48)
               .borderRadius(10)
+              .justifyContent(FlexAlign.Center)
               .accessibilityText('在文件管理器中定位')
               .backgroundColor(AppColor.subtleSurface)
-              .border({ width: 0.6, color: AppColor.cardBorder })
               .hoverEffect(HoverEffect.Highlight)
-              .stateStyles({
-                pressed: {
-                  .backgroundColor(AppColor.fill)
-                },
-              })
+              .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
               .onClick(() => {
                 if (this.item !== null) {
                   this.handleLocate(this.item);
                 }
               })
 
-              // 复制路径（复制成功后短暂切换为绿色打勾反馈）
-              Stack() {
+              Column({ space: 3 }) {
                 SymbolGlyph(this.copied ? $r('sys.symbol.checkmark') : $r('sys.symbol.doc_text_on_doc_text'))
-                  .fontSize(18)
+                  .fontSize(16)
                   .fontColor([this.copied ? AppColor.success : AppColor.iconPrimary])
                   .symbolEffect(new ReplaceSymbolEffect(EffectScope.WHOLE), this.copied ? 1 : 0)
+                Text(this.copied ? '已复制' : '复制')
+                  .fontSize(10.5)
+                  .fontColor(this.copied ? AppColor.success : AppColor.textSecondary)
               }
               .layoutWeight(1)
-              .height(36)
+              .height(48)
               .borderRadius(10)
+              .justifyContent(FlexAlign.Center)
               .accessibilityText('复制文件路径')
               .backgroundColor(AppColor.subtleSurface)
-              .border({ width: 0.6, color: AppColor.cardBorder })
               .hoverEffect(HoverEffect.Highlight)
-              .stateStyles({
-                pressed: {
-                  .backgroundColor(AppColor.fill)
-                },
-              })
+              .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
               .onClick(() => {
                 if (this.item !== null) {
                   this.handleCopy(this.item);
                 }
               })
 
-              // 分享（ShareKit + 同步碰一碰）
-              Stack() {
+              Column({ space: 3 }) {
                 SymbolGlyph($r('sys.symbol.share'))
-                  .fontSize(18)
-                  .fontColor([AppColor.iconPrimary])
+                  .fontSize(16)
+                  .renderingStrategy(SymbolRenderingStrategy.MULTIPLE_COLOR)
+                  .fontColor(['#0284C7', '#38BDF8'])
                   .symbolEffect(new BounceSymbolEffect(EffectScope.WHOLE, EffectDirection.UP), this.shareBounce)
+                Text('分享')
+                  .fontSize(10.5)
+                  .fontColor(AppColor.textSecondary)
               }
               .layoutWeight(1)
-              .height(36)
+              .height(48)
               .borderRadius(10)
+              .justifyContent(FlexAlign.Center)
               .accessibilityText('分享文件')
               .backgroundColor(AppColor.subtleSurface)
-              .border({ width: 0.6, color: AppColor.cardBorder })
               .hoverEffect(HoverEffect.Highlight)
-              .stateStyles({
-                pressed: {
-                  .backgroundColor(AppColor.fill)
-                },
-              })
-              .opacity(this.item.isFolder ? 0.42 : 1.0)
+              .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
+              .opacity(this.item.isFolder ? 0.38 : 1.0)
+              .enabled(!this.item.isFolder)
               .onClick(() => {
                 if (this.item !== null) {
                   this.handleShare(this.item);
@@ -417,10 +444,10 @@ export struct PreviewPane {
     }
     .width(this.paneWidth)
     .height('100%')
-    .padding(AppSpace.lg)
+    .padding(AppSpace.md)
     .borderRadius(16)
     .backgroundColor(AppColor.surface)
-    .border({ width: 0.6, color: AppColor.cardBorder })
+    .border({ width: 0.5, color: AppColor.glassBorder })
     .shadow({ radius: 6, color: AppColor.cardShadow, offsetY: 1 })
   }
 }
