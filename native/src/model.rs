@@ -3,9 +3,14 @@ use std::cmp::Ordering as CmpOrdering;
 use std::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 
-/// 把 `u64` 扫描代压到 31 位非零整数，最高位留给 failed 标记。
-/// 0 是「未确认」哨兵；非零代数永远映射到 `[1, 0x7FFF_FFFF]`（21 亿次扫描不撞车）。
-const GEN_MASK: u32 = 0x7FFF_FFFF;
+/// 把 `u64` 扫描代压到 30 位非零整数，最高两位分别留给 failed 与 inherited 标记。
+/// - `0`：未确认哨兵；
+/// - `INHERITED_BIT`（`gen == 0` 时）：从快照恢复的已校验历史条目（`is_verified` 仍为 false，`is_ever_verified` 为 true）；
+/// - `pack_gen(gen) | INHERITED_BIT`：本代经目录 `dir_mtime` 剪枝可信继承（对排序/筛选/Treemap 有效，视口水合仍会实时升级）；
+/// - `pack_gen(gen)`：本代经真实 `statx`/`fstatat` 或水合确认（live-verified）；
+/// - `pack_gen(gen) | FAILED_BIT`：本代 stat 失败。
+const GEN_MASK: u32 = 0x3FFF_FFFF;
+const INHERITED_BIT: u32 = 0x4000_0000;
 const FAILED_BIT: u32 = 0x8000_0000;
 
 #[inline]
@@ -32,12 +37,38 @@ pub struct MetaCell {
 }
 
 impl MetaCell {
-    /// 新建。`state = 0` 表示从未确认过（快照恢复的条目也走这里）。
+    /// 新建。`state = 0` 表示从未确认过。
     pub fn new(size: u64, mtime: i64) -> Self {
         Self {
             size: AtomicU64::new(size),
             mtime: AtomicI64::new(mtime),
             state: AtomicU32::new(0),
+            seq: AtomicU32::new(0),
+        }
+    }
+
+    /// 从快照恢复：若快照记录该条曾校验过，置 `INHERITED_BIT`（`gen == 0`，
+    /// 因此 `is_verified(any_gen)` 仍为 false，但 `is_ever_verified()` 为 true 供增量扫描剪枝判定）。
+    pub fn new_restored(size: u64, mtime: i64, ever_verified: bool) -> Self {
+        Self {
+            size: AtomicU64::new(size),
+            mtime: AtomicI64::new(mtime),
+            state: AtomicU32::new(if ever_verified { INHERITED_BIT } else { 0 }),
+            seq: AtomicU32::new(0),
+        }
+    }
+
+    /// 本代增量剪枝直接继承：跳过 `fstatat`，对排序/筛选/Treemap 有效，视口水合仍会实时升级。
+    pub fn new_inherited(size: u64, mtime: i64, gen: u64) -> Self {
+        let st = if gen == 0 {
+            INHERITED_BIT
+        } else {
+            pack_gen(gen) | INHERITED_BIT
+        };
+        Self {
+            size: AtomicU64::new(size),
+            mtime: AtomicI64::new(mtime),
+            state: AtomicU32::new(st),
             seq: AtomicU32::new(0),
         }
     }
@@ -116,11 +147,29 @@ impl MetaCell {
         }
     }
 
-    /// 该条在本代是否已被 stat 确认过。
+    /// 该条在本代是否有效（本代实测校验，或本代增量可信继承）。
     #[inline]
     pub fn is_verified(&self, gen: u64) -> bool {
         let g = pack_gen(gen);
+        if g == 0 {
+            return false;
+        }
+        let s = self.state.load(Ordering::Acquire);
+        s == g || s == (g | INHERITED_BIT)
+    }
+
+    /// 该条在本代是否已经过真实磁盘 `stat` 确认（不含继承态）。
+    #[inline]
+    pub fn is_live_verified(&self, gen: u64) -> bool {
+        let g = pack_gen(gen);
         g != 0 && self.state.load(Ordering::Acquire) == g
+    }
+
+    /// 该条是否曾在任意代被成功确认过（供 Snapshot V3 落盘与下次增量剪枝判定）。
+    #[inline]
+    pub fn is_ever_verified(&self) -> bool {
+        let s = self.state.load(Ordering::Acquire);
+        (s & FAILED_BIT) == 0 && ((s & GEN_MASK) != 0 || (s & INHERITED_BIT) != 0)
     }
 
     /// 本代是否已尝试过 stat 但失败。
@@ -130,11 +179,52 @@ impl MetaCell {
         g != 0 && self.state.load(Ordering::Acquire) == (g | FAILED_BIT)
     }
 
-    /// 本代是否已处理过（成功或失败都算）。
+    /// 本代是否已处理过（实测校验、继承或失败都算）。
     #[inline]
     pub fn is_attempted(&self, gen: u64) -> bool {
         let g = pack_gen(gen);
         g != 0 && (self.state.load(Ordering::Acquire) & GEN_MASK) == g
+    }
+
+    /// 本代是否已真实触盘尝试过（实测校验或失败；继承态返回 false，让视口水合实时升级）。
+    #[inline]
+    pub fn is_live_attempted(&self, gen: u64) -> bool {
+        let g = pack_gen(gen);
+        if g == 0 {
+            return false;
+        }
+        let s = self.state.load(Ordering::Acquire);
+        s == g || s == (g | FAILED_BIT)
+    }
+}
+
+/// 目录级原子时间戳（16 字节/目录）：供增量扫描 `plocate` 剪枝与 Snapshot V3 持久化。
+#[derive(Debug)]
+pub struct DirMeta {
+    mtime: AtomicI64,
+    ctime: AtomicI64,
+}
+
+impl DirMeta {
+    pub fn new(mtime: i64, ctime: i64) -> Self {
+        Self {
+            mtime: AtomicI64::new(mtime),
+            ctime: AtomicI64::new(ctime),
+        }
+    }
+
+    #[inline]
+    pub fn load(&self) -> (i64, i64) {
+        (
+            self.mtime.load(Ordering::Acquire),
+            self.ctime.load(Ordering::Acquire),
+        )
+    }
+
+    #[inline]
+    pub fn store(&self, mtime: i64, ctime: i64) {
+        self.mtime.store(mtime, Ordering::Release);
+        self.ctime.store(ctime, Ordering::Release);
     }
 }
 
@@ -209,7 +299,7 @@ pub struct CompactEntry {
     pub orig_off: u32,
     pub name_len: u16,
     pub kind: u8,
-    _pad: u8,
+    pub(crate) _pad: u8,
 }
 
 /// 不可变命名空间 + 无锁原子元数据存储。
@@ -221,6 +311,12 @@ pub struct CompactEntry {
 pub struct IndexStore {
     /// 去重后的父目录路径表。
     pub dirs: Vec<Arc<str>>,
+    /// 目录级原子时间戳 `(dir_mtime, dir_ctime)`，与 `dirs` 等长。
+    pub dir_metas: Vec<DirMeta>,
+    /// 若由 Snapshot V3 恢复，记录快照落盘时刻（Unix 秒），供 `racy-git` 2 秒防竞争窗口判定。
+    pub saved_at_sec: i64,
+    /// 快照配置指纹是否与当前扫描配置一致（不一致时禁用目录剪枝）。
+    pub config_matches_snapshot: bool,
     /// 父目录路径 → `dir_id`。
     dir_by_path: FxHashMap<Arc<str>, u32>,
     /// CSR 目录→子条目索引：`dir_docs[dir_offsets[d]..dir_offsets[d+1]]` 是目录 `d` 下的全部 `doc_id`。
@@ -244,6 +340,9 @@ impl IndexStore {
     pub fn empty() -> Self {
         Self {
             dirs: Vec::new(),
+            dir_metas: Vec::new(),
+            saved_at_sec: 0,
+            config_matches_snapshot: false,
             dir_by_path: FxHashMap::default(),
             dir_offsets: vec![0],
             dir_docs: Vec::new(),
@@ -253,6 +352,75 @@ impl IndexStore {
             pinyin_arena: Vec::new(),
             entries: Vec::new(),
             metas: Vec::new(),
+        }
+    }
+
+    #[inline]
+    pub fn dir_meta(&self, dir_id: u32) -> (i64, i64) {
+        self.dir_metas
+            .get(dir_id as usize)
+            .map_or((0, 0), DirMeta::load)
+    }
+
+    #[inline]
+    pub fn set_dir_meta(&self, dir_id: u32, mtime: i64, ctime: i64) {
+        if let Some(dm) = self.dir_metas.get(dir_id as usize) {
+            dm.store(mtime, ctime);
+        }
+    }
+
+    /// 判断目录 `dir_id` 下全部非文件夹直属条目是否都曾被校验过。
+    pub fn dir_all_files_ever_verified(&self, dir_id: u32) -> bool {
+        let docs = self.docs_in_dir(dir_id);
+        for &doc_id in docs {
+            let idx = doc_id as usize;
+            if u32::from(self.entries[idx].kind) == crate::file_kind::KIND_FOLDER {
+                continue;
+            }
+            if !self.metas[idx].is_ever_verified() {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// 供 Snapshot V3 零拷贝落盘读取只读 arena。
+    #[inline]
+    pub(crate) fn arenas(&self) -> (&[u8], &[u8], &[u8]) {
+        (&self.lower_arena, &self.orig_arena, &self.pinyin_arena)
+    }
+
+    /// 供 Snapshot V3 直接组装已构建完成的 `IndexStore`（零哈希去重、零拼音重算、零排序）。
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_snapshot_v3(
+        dirs: Vec<Arc<str>>,
+        dir_metas: Vec<DirMeta>,
+        dir_by_path: FxHashMap<Arc<str>, u32>,
+        dir_offsets: Vec<u32>,
+        dir_docs: Vec<u32>,
+        unique_names: Vec<UniqueName>,
+        lower_arena: Vec<u8>,
+        orig_arena: Vec<u8>,
+        pinyin_arena: Vec<u8>,
+        entries: Vec<CompactEntry>,
+        metas: Vec<MetaCell>,
+        saved_at_sec: i64,
+        config_matches_snapshot: bool,
+    ) -> Self {
+        Self {
+            dirs,
+            dir_metas,
+            saved_at_sec,
+            config_matches_snapshot,
+            dir_by_path,
+            dir_offsets,
+            dir_docs,
+            unique_names,
+            lower_arena,
+            orig_arena,
+            pinyin_arena,
+            entries,
+            metas,
         }
     }
 
@@ -434,6 +602,7 @@ impl IndexStore {
 /// 批量构建 `IndexStore`：全程零单条堆分配，结束时 O(N) 建出 CSR 目录索引。
 pub struct IndexBuilder {
     dirs: Vec<Arc<str>>,
+    dir_metas: Vec<(i64, i64)>,
     dir_by_path: FxHashMap<Arc<str>, u32>,
     unique_names: Vec<UniqueName>,
     lower_arena: Vec<u8>,
@@ -460,6 +629,7 @@ impl IndexBuilder {
         let est_unique = (est_entries / 2).max(16);
         Self {
             dirs: Vec::with_capacity((est_entries / 20).max(16)),
+            dir_metas: Vec::with_capacity((est_entries / 20).max(16)),
             dir_by_path: FxHashMap::default(),
             unique_names: Vec::with_capacity(est_unique),
             lower_arena: Vec::with_capacity(est_unique * 20),
@@ -558,7 +728,14 @@ impl IndexBuilder {
         let arc: Arc<str> = Arc::from(dir);
         self.dir_by_path.insert(Arc::clone(&arc), id);
         self.dirs.push(arc);
+        self.dir_metas.push((0, 0));
         id
+    }
+
+    pub fn set_dir_meta(&mut self, dir_id: u32, mtime: i64, ctime: i64) {
+        if let Some(slot) = self.dir_metas.get_mut(dir_id as usize) {
+            *slot = (mtime, ctime);
+        }
     }
 
     /// 推入一条记录。若同目录已有同名条目（多根重叠 / 快照重复）则忽略并返回 `false`。
@@ -569,6 +746,50 @@ impl IndexBuilder {
         kind: u32,
         size: u64,
         mtime: i64,
+    ) -> bool {
+        self.push_in_dir_cell(parent_id, name, kind, MetaCell::new(size, mtime))
+    }
+
+    pub fn push_in_dir_restored(
+        &mut self,
+        parent_id: u32,
+        name: &str,
+        kind: u32,
+        size: u64,
+        mtime: i64,
+        ever_verified: bool,
+    ) -> bool {
+        self.push_in_dir_cell(
+            parent_id,
+            name,
+            kind,
+            MetaCell::new_restored(size, mtime, ever_verified),
+        )
+    }
+
+    pub fn push_in_dir_inherited(
+        &mut self,
+        parent_id: u32,
+        name: &str,
+        kind: u32,
+        size: u64,
+        mtime: i64,
+        gen: u64,
+    ) -> bool {
+        self.push_in_dir_cell(
+            parent_id,
+            name,
+            kind,
+            MetaCell::new_inherited(size, mtime, gen),
+        )
+    }
+
+    fn push_in_dir_cell(
+        &mut self,
+        parent_id: u32,
+        name: &str,
+        kind: u32,
+        cell: MetaCell,
     ) -> bool {
         if name.is_empty() {
             return false;
@@ -656,7 +877,7 @@ impl IndexBuilder {
             kind: kind as u8,
             _pad: 0,
         });
-        self.metas.push(MetaCell::new(size, mtime));
+        self.metas.push(cell);
         if collided_first {
             self.seen_overflow.entry(key).or_default().push(doc_id);
         } else {
@@ -750,8 +971,17 @@ impl IndexBuilder {
         self.entries.shrink_to_fit();
         self.metas.shrink_to_fit();
 
+        let dir_metas: Vec<DirMeta> = self
+            .dir_metas
+            .into_iter()
+            .map(|(m, c)| DirMeta::new(m, c))
+            .collect();
+
         IndexStore {
             dirs: self.dirs,
+            dir_metas,
+            saved_at_sec: 0,
+            config_matches_snapshot: false,
             dir_by_path: self.dir_by_path,
             dir_offsets,
             dir_docs,

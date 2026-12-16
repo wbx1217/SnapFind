@@ -28,8 +28,8 @@ pub fn hydrate_paths(store: &IndexStore, paths: &[String], gen: u64) -> (Vec<Hyd
             continue;
         };
         let cell = &store.metas[idx];
-        if cell.is_attempted(gen) {
-            let verified = cell.is_verified(gen);
+        if cell.is_live_attempted(gen) {
+            let verified = cell.is_live_verified(gen);
             let failed = cell.is_failed(gen);
             let (size, mtime) = cell.load();
             out.push(Hydrated {
@@ -150,6 +150,38 @@ mod tests {
             .collect();
         let (out, _) = hydrate_paths(&store, &many, 1);
         assert_eq!(out.len(), HYDRATE_LIMIT);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hydrate_live_refreshes_inherited_entry() {
+        let dir = scratch("inherited");
+        let f = dir.join("doc.txt");
+        std::fs::write(&f, b"updated_12").unwrap();
+        let p = f.to_string_lossy().into_owned();
+        let dir_str = dir.to_string_lossy().into_owned();
+
+        let mut b = IndexBuilder::with_capacity(1);
+        let d_id = b.intern_dir(&dir_str);
+        // 模拟增量剪枝继承自快照的旧元数据（size=3），本代 gen=5 下 is_verified=true 但 is_live_verified=false
+        b.push_in_dir_inherited(d_id, "doc.txt", KIND_DOCUMENT, 3, 100, 5);
+        let store = b.finish();
+        assert!(store.metas[0].is_verified(5));
+        assert!(!store.metas[0].is_live_verified(5));
+
+        // 视口水合必须对 inherited 条目做真实 stat 并升级为 live_verified
+        let (out, mutated) = hydrate_paths(&store, std::slice::from_ref(&p), 5);
+        assert!(mutated);
+        assert_eq!(out.len(), 1);
+        assert!(out[0].verified);
+        assert_eq!(out[0].size, 10);
+        assert!(store.metas[0].is_live_verified(5));
+
+        // 升级为 live_verified 后，同代二次水合应跳过 stat（mutated=false）
+        let (out2, mutated2) = hydrate_paths(&store, std::slice::from_ref(&p), 5);
+        assert!(!mutated2);
+        assert_eq!(out2[0].size, 10);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

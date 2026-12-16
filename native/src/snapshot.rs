@@ -1,45 +1,31 @@
-//! 索引快照：把「名字 + 上次已知的 size/mtime」落盘，下次启动直接读回来。
+//! 索引快照 V3：目录分组 + 目录 `(mtime, ctime)` + 预构建 `UniqueName`/拼音池零重建落盘。
 //!
-//! 只解决一件事：**冷启动不必重新 readdir 全盘**（6.4s → 约 200ms）。
-//! 它**不解决**「元数据是否最新」——读回来的 size/mtime 一律标记为未确认，
-//! 由后续扫描与视口水合覆盖。这条边界必须清楚：快照是草稿，不是真相。
-//!
-//! 格式（小端）：
-//! ```text
-//! Header 28B
-//!   magic       "FSSR"   4B
-//!   version     u16      2B   不匹配直接丢弃
-//!   flags       u16      2B   预留
-//!   count       u32      4B
-//!   saved_at_ms i64      8B
-//!   header_crc  u32      4B   覆盖上面 20 字节，防止头部单 bit 翻转
-//!   payload_crc u32      4B
-//! Payload 变长，每条：
-//!   kind        u32      4B
-//!   size        u64      8B
-//!   mtime       i64      8B
-//!   prefix_len  u16      2B   与上一条 path 的公共前缀字节数
-//!   suffix_len  u16      2B
-//!   suffix      bytes    nB
-//! Footer 8B
-//!   config_hash u64      8B   hash(roots + excludes)，仅作诊断
-//! ```
-//!
-//! 为什么存 path 不存 name：name 就是 path 最后一段，加载时 rsplit 还原即可，
-//! 208k 次 rsplit 约 10ms，换来快照小约 30%。
+//! 相比 V2 的质变：
+//! 1. 落盘按内存 `IndexStore` 目录表顺序线性写出，彻底消除百万级 `full_path()` 分配与 `O(N log N)` 排序；
+//! 2. 持久化每个目录的 `(dir_mtime, dir_ctime)` 与每条文件的 `ever_verified` 位，支撑 `plocate` 级二次启动双剪枝；
+//! 3. `config_matches == true` 时冷启动直接反序列化 `UniqueName` 与拼音 arena，零哈希去重、零拼音重算。
 
-use crate::model::{split_parent_name, IndexBuilder, IndexStore};
+use crate::model::{
+    join_dir_name, CompactEntry, DirMeta, IndexBuilder, IndexStore, MetaCell, UniqueName,
+};
+use rustc_hash::FxHashMap;
 use std::fs;
 use std::io::Write;
 use std::path::Path;
+use std::sync::Arc;
 
 const MAGIC: &[u8; 4] = b"FSSR";
-/// 格式版本。任何字段布局变化都必须 +1，旧快照会被当作「没有快照」丢弃。
-const VERSION: u16 = 2;
+/// 格式版本 3：目录分组 + 目录时间戳 + 预构建唯一名/拼音池。
+const VERSION: u16 = 3;
 const HEADER_SIZE: usize = 28;
 const FOOTER_SIZE: usize = 8;
-/// 单条定长部分：kind(4) + size(8) + mtime(8) + prefix_len(2) + suffix_len(2)
-const ENTRY_FIXED: usize = 24;
+/// 单条定长记录字节数（`name_id(4) + orig_off(4) + name_len(2) + kind(1) + flags(1) + size(8) + mtime(8)`）。
+const ENTRY_FIXED: usize = 28;
+/// 单个 `UniqueName` 序列化字节数（`lower_off(4) + char_mask(4) + pinyin_off(4) + name_len(2)`）。
+const UNIQUE_FIXED: usize = 14;
+/// 单个目录头定长字节数（`mtime(8) + ctime(8) + prefix_len(2) + suffix_len(2)`）。
+const DIR_FIXED: usize = 20;
+const FLAG_EVER_VERIFIED: u8 = 1 << 0;
 
 /// 快照文件名。放在应用沙箱的 cache 目录（ext4/f2fs），不能放 hmdfs。
 pub const SNAPSHOT_FILE: &str = "filesearch-index.snap";
@@ -52,49 +38,94 @@ pub struct Loaded {
     pub config_matches: bool,
 }
 
-/// 把索引写成快照。
-///
-/// 按路径字典序排序下标后再写，使相邻路径的前缀压缩最大化。排序与拼路径都在后台线程执行。
+/// 把索引写成 V3 快照（按目录分组线性写出，零百万级全路径拼接与排序）。
 pub fn save(
     path: &Path,
     store: &IndexStore,
     config_hash: u64,
     saved_at_ms: i64,
 ) -> std::io::Result<()> {
-    let mut order: Vec<usize> = (0..store.len()).collect();
-    order.sort_unstable_by(|&a, &b| store.compare_path(a, b));
+    // 只对目录表排序（通常仅为文件总数的 1/15~1/20），使目录前缀压缩最大化，同时跳过超长目录路径。
+    let mut valid_dirs: Vec<u32> = (0..store.dir_count() as u32)
+        .filter(|&d| store.dir_path(d).len() <= u16::MAX as usize)
+        .collect();
+    let dropped_dirs = store.dir_count().saturating_sub(valid_dirs.len());
+    valid_dirs.sort_unstable_by(|&a, &b| store.dir_path(a).cmp(store.dir_path(b)));
 
-    // 预估容量：定长 24 + 平均后缀约 12 → 按 36 估，避免反复扩容。
-    let mut payload: Vec<u8> = Vec::with_capacity(order.len() * 36);
-    let mut prev_path = String::new();
+    let (lower_arena, orig_arena, pinyin_arena) = store.arenas();
     let mut written: u32 = 0;
-    let mut dropped_overlong: usize = 0;
+    for &d in &valid_dirs {
+        written = written.saturating_add(store.docs_in_dir(d).len() as u32);
+    }
 
-    for idx in order {
-        let cur_path = store.full_path(idx);
-        if cur_path.len() > u16::MAX as usize {
-            dropped_overlong += 1;
-            continue;
-        }
-        let (size, mtime) = store.metas[idx].load();
-        let shared: usize = shared_prefix(&prev_path, &cur_path);
-        let suffix: &[u8] = &cur_path.as_bytes()[shared..];
-        debug_assert!(suffix.len() <= u16::MAX as usize);
+    let est_size = 16
+        + valid_dirs.len() * (DIR_FIXED + 16)
+        + store.unique_names.len() * UNIQUE_FIXED
+        + lower_arena.len()
+        + orig_arena.len()
+        + pinyin_arena.len()
+        + (written as usize) * ENTRY_FIXED;
+    let mut payload: Vec<u8> = Vec::with_capacity(est_size);
 
-        payload.extend_from_slice(&store.kind(idx).to_le_bytes());
-        payload.extend_from_slice(&size.to_le_bytes());
-        payload.extend_from_slice(&mtime.to_le_bytes());
+    // 1. 目录表（前缀压缩 + dir_mtime/dir_ctime）
+    payload.extend_from_slice(&(valid_dirs.len() as u32).to_le_bytes());
+    let mut prev_dir = "";
+    for &d in &valid_dirs {
+        let dir_path = store.dir_path(d);
+        let (dm, dc) = store.dir_meta(d);
+        let shared = shared_prefix(prev_dir, dir_path);
+        let suffix = &dir_path.as_bytes()[shared..];
+        payload.extend_from_slice(&dm.to_le_bytes());
+        payload.extend_from_slice(&dc.to_le_bytes());
         payload.extend_from_slice(&(shared as u16).to_le_bytes());
         payload.extend_from_slice(&(suffix.len() as u16).to_le_bytes());
         payload.extend_from_slice(suffix);
-        prev_path = cur_path;
-        written = written.saturating_add(1);
+        prev_dir = dir_path;
     }
 
-    if dropped_overlong > 0 {
+    // 2. 预构建 UniqueName 与三大只读 arena（冷启动免重算拼音与哈希去重）
+    payload.extend_from_slice(&(store.unique_names.len() as u32).to_le_bytes());
+    for u in &store.unique_names {
+        payload.extend_from_slice(&u.lower_off.to_le_bytes());
+        payload.extend_from_slice(&u.char_mask.to_le_bytes());
+        payload.extend_from_slice(&u.pinyin_off.to_le_bytes());
+        payload.extend_from_slice(&u.name_len.to_le_bytes());
+    }
+    payload.extend_from_slice(&(lower_arena.len() as u32).to_le_bytes());
+    payload.extend_from_slice(lower_arena);
+    payload.extend_from_slice(&(orig_arena.len() as u32).to_le_bytes());
+    payload.extend_from_slice(orig_arena);
+    payload.extend_from_slice(&(pinyin_arena.len() as u32).to_le_bytes());
+    payload.extend_from_slice(pinyin_arena);
+
+    // 3. 按目录顺序线性写出 CSR 条目（保持各目录内文件名有序，加载零重排）
+    for &d in &valid_dirs {
+        let docs = store.docs_in_dir(d);
+        payload.extend_from_slice(&(docs.len() as u32).to_le_bytes());
+        for &doc_id in docs {
+            let idx = doc_id as usize;
+            let e = &store.entries[idx];
+            let cell = &store.metas[idx];
+            let (size, mtime) = cell.load();
+            let flags = if cell.is_ever_verified() {
+                FLAG_EVER_VERIFIED
+            } else {
+                0
+            };
+            payload.extend_from_slice(&e.name_id.to_le_bytes());
+            payload.extend_from_slice(&e.orig_off.to_le_bytes());
+            payload.extend_from_slice(&e.name_len.to_le_bytes());
+            payload.push(e.kind);
+            payload.push(flags);
+            payload.extend_from_slice(&size.to_le_bytes());
+            payload.extend_from_slice(&mtime.to_le_bytes());
+        }
+    }
+
+    if dropped_dirs > 0 {
         crate::log_warn!(
-            "snapshot save dropped {} entries with path > 65535 bytes",
-            dropped_overlong
+            "snapshot save dropped {} dirs with path > 65535 bytes",
+            dropped_dirs
         );
     }
 
@@ -210,13 +241,10 @@ where
         return None;
     }
     let count = u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]) as usize;
-    // 头部里的时间戳仅作诊断，加载时不需要返回。
-    let _saved_at_ms = i64::from_le_bytes(buf[12..20].try_into().ok()?);
+    let saved_at_ms = i64::from_le_bytes(buf[12..20].try_into().ok()?);
     let expected_header_crc = u32::from_le_bytes(buf[20..24].try_into().ok()?);
     let expected_crc = u32::from_le_bytes(buf[24..28].try_into().ok()?);
 
-    // 先校验头部 CRC：count 就在被覆盖的 20 字节里，
-    // 头部任一 bit 翻转都能在分配内存之前被发现。
     if crc32(&buf[0..20]) != expected_header_crc {
         return None;
     }
@@ -232,68 +260,247 @@ where
     let stored_hash = u64::from_le_bytes(buf[payload_end..].try_into().ok()?);
     let config_matches = stored_hash == config_hash;
 
-    // 双保险：即使 CRC 被同时伪造/碰撞，也绝不让 count 触发超大分配。
-    // 每条至少占 ENTRY_FIXED 字节，所以这个上界恒成立。
-    // 分配失败走 handle_alloc_error → abort（不是 unwind），NAPI 边界救不回来。
     if count > payload.len() / ENTRY_FIXED {
         return None;
     }
 
-    // 直接解码进 IndexBuilder，全程只复用 scratch；同时利用快照有序特性缓存上一目录 ID，
-    // 跳过 95%+ 的 dir_by_path 哈希查表。
-    let mut builder = IndexBuilder::with_capacity(count);
-    let mut scratch = String::with_capacity(256);
-    let mut last_dir = String::with_capacity(128);
-    let mut last_dir_id: u32 = u32::MAX;
-    let mut cursor = 0usize;
+    let mut cur = 0usize;
+    let read_u32 = |p: &[u8], c: &mut usize| -> Option<u32> {
+        let slice = p.get(*c..*c + 4)?;
+        *c += 4;
+        Some(u32::from_le_bytes(slice.try_into().ok()?))
+    };
+    let read_u16 = |p: &[u8], c: &mut usize| -> Option<u16> {
+        let slice = p.get(*c..*c + 2)?;
+        *c += 2;
+        Some(u16::from_le_bytes(slice.try_into().ok()?))
+    };
+    let read_i64 = |p: &[u8], c: &mut usize| -> Option<i64> {
+        let slice = p.get(*c..*c + 8)?;
+        *c += 8;
+        Some(i64::from_le_bytes(slice.try_into().ok()?))
+    };
+    let read_u64 = |p: &[u8], c: &mut usize| -> Option<u64> {
+        let slice = p.get(*c..*c + 8)?;
+        *c += 8;
+        Some(u64::from_le_bytes(slice.try_into().ok()?))
+    };
 
-    for _ in 0..count {
-        if cursor + ENTRY_FIXED > payload.len() {
+    // 1. 解码目录表
+    let dir_count = read_u32(payload, &mut cur)? as usize;
+    if dir_count > payload.len() / DIR_FIXED {
+        return None;
+    }
+    let mut dirs: Vec<Arc<str>> = Vec::with_capacity(dir_count);
+    let mut dir_metas: Vec<DirMeta> = Vec::with_capacity(dir_count);
+    let mut dir_by_path: FxHashMap<Arc<str>, u32> =
+        FxHashMap::with_capacity_and_hasher(dir_count, Default::default());
+    let mut dir_scratch = String::with_capacity(128);
+    for d in 0..dir_count {
+        let dm = read_i64(payload, &mut cur)?;
+        let dc = read_i64(payload, &mut cur)?;
+        let prefix_len = read_u16(payload, &mut cur)? as usize;
+        let suffix_len = read_u16(payload, &mut cur)? as usize;
+        if prefix_len > dir_scratch.len() || !dir_scratch.is_char_boundary(prefix_len) {
             return None;
         }
-        let kind = u32::from_le_bytes(payload[cursor..cursor + 4].try_into().ok()?);
-        let size = u64::from_le_bytes(payload[cursor + 4..cursor + 12].try_into().ok()?);
-        let mtime = i64::from_le_bytes(payload[cursor + 12..cursor + 20].try_into().ok()?);
-        let prefix_len =
-            u16::from_le_bytes(payload[cursor + 20..cursor + 22].try_into().ok()?) as usize;
-        let suffix_len =
-            u16::from_le_bytes(payload[cursor + 22..cursor + 24].try_into().ok()?) as usize;
-        cursor += ENTRY_FIXED;
-
-        if cursor + suffix_len > payload.len()
-            || prefix_len > scratch.len()
-            || !scratch.is_char_boundary(prefix_len)
-        {
-            return None;
-        }
-        let suffix = std::str::from_utf8(&payload[cursor..cursor + suffix_len]).ok()?;
-        cursor += suffix_len;
-
-        scratch.truncate(prefix_len);
-        scratch.push_str(suffix);
-
-        if !config_matches && !allow_on_mismatch(scratch.as_str()) {
-            continue;
-        }
-        let (dir, name) = split_parent_name(scratch.as_str());
-        if name.is_empty() {
-            continue;
-        }
-        let parent_id = if last_dir_id != u32::MAX && last_dir == dir {
-            last_dir_id
-        } else {
-            let id = builder.intern_dir(dir);
-            last_dir.clear();
-            last_dir.push_str(dir);
-            last_dir_id = id;
-            id
-        };
-        builder.push_in_dir(parent_id, name, kind, size, mtime);
+        let suffix = std::str::from_utf8(payload.get(cur..cur + suffix_len)?).ok()?;
+        cur += suffix_len;
+        dir_scratch.truncate(prefix_len);
+        dir_scratch.push_str(suffix);
+        let arc: Arc<str> = Arc::from(dir_scratch.as_str());
+        dir_by_path.insert(Arc::clone(&arc), d as u32);
+        dirs.push(arc);
+        dir_metas.push(DirMeta::new(dm, dc));
     }
 
+    // 2. 解码预构建 UniqueName 与三大 arena（校验 UTF-8 与全部偏移边界）
+    let unique_count = read_u32(payload, &mut cur)? as usize;
+    if unique_count > payload.len() / UNIQUE_FIXED {
+        return None;
+    }
+    let mut unique_names: Vec<UniqueName> = Vec::with_capacity(unique_count);
+    for _ in 0..unique_count {
+        let lower_off = read_u32(payload, &mut cur)?;
+        let char_mask = read_u32(payload, &mut cur)?;
+        let pinyin_off = read_u32(payload, &mut cur)?;
+        let name_len = read_u16(payload, &mut cur)?;
+        unique_names.push(UniqueName {
+            lower_off,
+            char_mask,
+            pinyin_off,
+            name_len,
+            _pad: 0,
+        });
+    }
+
+    let lower_len = read_u32(payload, &mut cur)? as usize;
+    let lower_slice = payload.get(cur..cur + lower_len)?;
+    cur += lower_len;
+    let orig_len = read_u32(payload, &mut cur)? as usize;
+    let orig_slice = payload.get(cur..cur + orig_len)?;
+    cur += orig_len;
+    let pinyin_len = read_u32(payload, &mut cur)? as usize;
+    let pinyin_slice = payload.get(cur..cur + pinyin_len)?;
+    cur += pinyin_len;
+
+    // 校验所有 UniqueName 偏移与 UTF-8 合法性，防止损坏快照触发 UB。
+    for u in &unique_names {
+        let ls = u.lower_off as usize;
+        let le = ls.checked_add(u.name_len as usize)?;
+        if std::str::from_utf8(lower_slice.get(ls..le)?).is_err() {
+            return None;
+        }
+        if u.pinyin_off != u32::MAX {
+            let ps = u.pinyin_off as usize;
+            let pcount = *pinyin_slice.get(ps + 4)? as usize;
+            let mut ppos = ps + 5;
+            for _ in 0..pcount {
+                let slen = u16::from_le_bytes(pinyin_slice.get(ppos..ppos + 2)?.try_into().ok()?)
+                    as usize;
+                ppos += 2;
+                if std::str::from_utf8(pinyin_slice.get(ppos..ppos + slen)?).is_err() {
+                    return None;
+                }
+                ppos += slen;
+            }
+        }
+    }
+
+    let saved_at_sec = saved_at_ms / 1000;
+
+    // 3a. 快路径（config_matches == true）：直接零重建组装 IndexStore！
+    if config_matches {
+        let mut dir_offsets: Vec<u32> = Vec::with_capacity(dir_count + 1);
+        let mut dir_docs: Vec<u32> = Vec::with_capacity(count);
+        let mut entries: Vec<CompactEntry> = Vec::with_capacity(count);
+        let mut metas: Vec<MetaCell> = Vec::with_capacity(count);
+        dir_offsets.push(0);
+
+        for d in 0..dir_count {
+            let doc_count = read_u32(payload, &mut cur)? as usize;
+            if doc_count > (payload.len() - cur) / ENTRY_FIXED {
+                return None;
+            }
+            for _ in 0..doc_count {
+                let name_id = read_u32(payload, &mut cur)?;
+                let orig_off = read_u32(payload, &mut cur)?;
+                let name_len = read_u16(payload, &mut cur)?;
+                let kind = *payload.get(cur)?;
+                let flags = *payload.get(cur + 1)?;
+                cur += 2;
+                let size = read_u64(payload, &mut cur)?;
+                let mtime = read_i64(payload, &mut cur)?;
+
+                let u = unique_names.get(name_id as usize)?;
+                if u.name_len != name_len {
+                    return None;
+                }
+                if orig_off != u32::MAX {
+                    let os = orig_off as usize;
+                    let oe = os.checked_add(name_len as usize)?;
+                    if std::str::from_utf8(orig_slice.get(os..oe)?).is_err() {
+                        return None;
+                    }
+                }
+                let doc_id = entries.len() as u32;
+                entries.push(CompactEntry {
+                    parent_id: d as u32,
+                    name_id,
+                    orig_off,
+                    name_len,
+                    kind,
+                    _pad: 0,
+                });
+                metas.push(MetaCell::new_restored(
+                    size,
+                    mtime,
+                    (flags & FLAG_EVER_VERIFIED) != 0,
+                ));
+                dir_docs.push(doc_id);
+            }
+            dir_offsets.push(dir_docs.len() as u32);
+        }
+
+        let store = IndexStore::from_snapshot_v3(
+            dirs,
+            dir_metas,
+            dir_by_path,
+            dir_offsets,
+            dir_docs,
+            unique_names,
+            lower_slice.to_vec(),
+            orig_slice.to_vec(),
+            pinyin_slice.to_vec(),
+            entries,
+            metas,
+            saved_at_sec,
+            true,
+        );
+        return Some(Loaded {
+            store,
+            config_matches: true,
+        });
+    }
+
+    // 3b. 配置变更慢路径：按 allow_on_mismatch 过滤重建。
+    let mut builder = IndexBuilder::with_capacity(count);
+    for d in 0..dir_count {
+        let doc_count = read_u32(payload, &mut cur)? as usize;
+        if doc_count > (payload.len() - cur) / ENTRY_FIXED {
+            return None;
+        }
+        let dir_str = dirs[d].as_ref();
+        let (dm, dc) = dir_metas[d].load();
+        let mut mapped_dir: Option<u32> = None;
+        for _ in 0..doc_count {
+            let name_id = read_u32(payload, &mut cur)?;
+            let orig_off = read_u32(payload, &mut cur)?;
+            let name_len = read_u16(payload, &mut cur)?;
+            let kind = *payload.get(cur)?;
+            let flags = *payload.get(cur + 1)?;
+            cur += 2;
+            let size = read_u64(payload, &mut cur)?;
+            let mtime = read_i64(payload, &mut cur)?;
+
+            let u = unique_names.get(name_id as usize)?;
+            if u.name_len != name_len {
+                return None;
+            }
+            let name_bytes = if orig_off == u32::MAX {
+                let ls = u.lower_off as usize;
+                lower_slice.get(ls..ls + name_len as usize)?
+            } else {
+                let os = orig_off as usize;
+                orig_slice.get(os..os + name_len as usize)?
+            };
+            let name = std::str::from_utf8(name_bytes).ok()?;
+            let full = join_dir_name(dir_str, name);
+            if !allow_on_mismatch(&full) {
+                continue;
+            }
+            let pid = *mapped_dir.get_or_insert_with(|| {
+                let id = builder.intern_dir(dir_str);
+                builder.set_dir_meta(id, dm, dc);
+                id
+            });
+            builder.push_in_dir_restored(
+                pid,
+                name,
+                u32::from(kind),
+                size,
+                mtime,
+                (flags & FLAG_EVER_VERIFIED) != 0,
+            );
+        }
+    }
+
+    let mut store = builder.finish();
+    store.saved_at_sec = saved_at_sec;
+    store.config_matches_snapshot = false;
     Some(Loaded {
-        store: builder.finish(),
-        config_matches,
+        store,
+        config_matches: false,
     })
 }
 
@@ -587,6 +794,40 @@ mod tests {
         });
         let loaded = load(&file, 0).expect("并发写后仍应有完整快照");
         assert_eq!(loaded.store.len(), 1);
+        let _ = fs::remove_dir_all(file.parent().unwrap());
+    }
+
+    #[test]
+    fn v3_preserves_dir_meta_and_ever_verified_and_rejects_v2() {
+        let file = scratch("v3_meta");
+        let mut b = IndexBuilder::with_capacity(2);
+        let d_id = b.intern_dir("/old_archive");
+        b.set_dir_meta(d_id, 1_700_000_000, 1_700_000_050);
+        b.push_in_dir_restored(d_id, "verified.pdf", KIND_DOCUMENT, 4096, 1_700_000_000, true);
+        b.push_in_dir_restored(d_id, "unverified.txt", KIND_DOCUMENT, 0, 0, false);
+        let store = b.finish();
+
+        save(&file, &store, 99, 1_700_100_000_000).unwrap();
+        let loaded = load(&file, 99).expect("V3 快照应成功加载");
+        assert!(loaded.config_matches);
+        assert_eq!(loaded.store.saved_at_sec, 1_700_100_000);
+        assert!(loaded.store.config_matches_snapshot);
+
+        let loaded_d = loaded.store.dir_id_of("/old_archive").unwrap();
+        assert_eq!(loaded.store.dir_meta(loaded_d), (1_700_000_000, 1_700_000_050));
+
+        let idx_v = loaded.store.find_in_dir(loaded_d, "verified.pdf").unwrap();
+        let idx_u = loaded.store.find_in_dir(loaded_d, "unverified.txt").unwrap();
+        assert!(loaded.store.metas[idx_v].is_ever_verified());
+        assert!(!loaded.store.metas[idx_u].is_ever_verified());
+        assert!(!loaded.store.dir_all_files_ever_verified(loaded_d));
+
+        // 篡改版本号为 2，应静默拒绝（触发洁净冷启动重建）
+        let mut bytes = fs::read(&file).unwrap();
+        bytes[4..6].copy_from_slice(&2u16.to_le_bytes());
+        fs::write(&file, &bytes).unwrap();
+        assert!(load(&file, 99).is_none(), "旧版 V2 快照必须被拒绝");
+
         let _ = fs::remove_dir_all(file.parent().unwrap());
     }
 }
