@@ -518,7 +518,9 @@ impl SearchEngine {
         let mut guard = self.treemap_cache.lock();
         let stale = guard.as_ref().map_or(true, |cache| !cache.is_fresh(key));
         if stale {
-            *guard = Some(TreemapCache::build(&store, &roots, key));
+            // 先释放旧缓存再建新缓存，防止大索引重建瞬间双倍峰值内存。
+            *guard = None;
+            *guard = Some(TreemapCache::build(Arc::clone(&store), &roots, key));
         }
         guard
             .as_ref()

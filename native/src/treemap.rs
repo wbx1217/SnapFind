@@ -40,7 +40,7 @@ use crate::file_kind::{
     KIND_VIDEO,
 };
 use crate::index::IndexSnapshot;
-use crate::model::{join_dir_name, split_parent_name, IndexStore};
+use crate::model::{split_parent_name, IndexStore};
 use rustc_hash::FxHashMap;
 use std::hash::Hasher;
 use std::sync::Arc;
@@ -263,75 +263,65 @@ pub fn make_cache_key(
     }
 }
 
-/// 聚合树节点。目录的 `bytes/files/kind_*` 是所有子孙文件的合计，
-/// 绝不包含目录条目自身的 st_size。
-struct TreeNode {
+/// 聚合树目录节点（仅存储目录，绝不为文件建树节点；文件在可见布局时直接零拷贝读取 `IndexStore`）。
+/// 目录的 `bytes/files/kind_*` 是所有子孙文件的合计，绝不包含目录条目自身的 st_size。
+struct DirNode {
     path: String,
-    name: String,
-    parent: usize,
-    is_dir: bool,
-    kind: u32,
+    parent: u32,
+    /// 对应 `IndexStore::dirs` 下标；仅作为中间祖先合成且 `store` 中无直属文件时为 `u32::MAX`。
+    store_dir_id: u32,
     bytes: u64,
     files: u64,
     kind_bytes: [u64; KIND_SLOTS],
     kind_files: [u64; KIND_SLOTS],
-    children: Vec<usize>,
+    child_dirs: Vec<u32>,
 }
 
-impl TreeNode {
+impl DirNode {
     fn dir(path: &str) -> Self {
-        let (_, name) = split_parent_name(path);
         Self {
             path: path.to_string(),
-            name: if name.is_empty() {
-                path.to_string()
-            } else {
-                name.to_string()
-            },
-            parent: usize::MAX,
-            is_dir: true,
-            kind: KIND_FOLDER,
+            parent: u32::MAX,
+            store_dir_id: u32::MAX,
             bytes: 0,
             files: 0,
             kind_bytes: [0; KIND_SLOTS],
             kind_files: [0; KIND_SLOTS],
-            children: Vec::new(),
+            child_dirs: Vec::new(),
         }
     }
 
-    fn file(path: &str, name: &str, parent: usize, kind: u32, bytes: u64) -> Self {
-        let mut kind_bytes = [0u64; KIND_SLOTS];
-        let mut kind_files = [0u64; KIND_SLOTS];
-        let slot = kind_slot(kind);
-        kind_bytes[slot] = bytes;
-        kind_files[slot] = 1;
-        Self {
-            path: path.to_string(),
-            name: name.to_string(),
-            parent,
-            is_dir: false,
-            kind,
-            bytes,
-            files: 1,
-            kind_bytes,
-            kind_files,
-            children: Vec::new(),
+    #[inline]
+    fn name(&self) -> &str {
+        if self.path.is_empty() {
+            return "全部目录";
+        }
+        let (_, name) = split_parent_name(&self.path);
+        if name.is_empty() {
+            &self.path
+        } else {
+            name
         }
     }
 
-    fn add_to_ancestor(&mut self, bytes: u64, kind: u32) {
+    #[inline]
+    fn add_totals(
+        &mut self,
+        bytes: u64,
+        files: u64,
+        kb: &[u64; KIND_SLOTS],
+        kf: &[u64; KIND_SLOTS],
+    ) {
         self.bytes = self.bytes.saturating_add(bytes);
-        self.files = self.files.saturating_add(1);
-        let slot = kind_slot(kind);
-        self.kind_bytes[slot] = self.kind_bytes[slot].saturating_add(bytes);
-        self.kind_files[slot] = self.kind_files[slot].saturating_add(1);
+        self.files = self.files.saturating_add(files);
+        for i in 0..KIND_SLOTS {
+            self.kind_bytes[i] = self.kind_bytes[i].saturating_add(kb[i]);
+            self.kind_files[i] = self.kind_files[i].saturating_add(kf[i]);
+        }
     }
 
     /// 主类型：先按字节取最大；全零（校准初期）退化到文件数，仍全零则用 Other。
     fn dominant_kind(&self) -> u32 {
-        if !self.is_dir {
-            return self.kind;
-        }
         let mut best = 0usize;
         for i in 1..KIND_SLOTS {
             if self.kind_bytes[i] > self.kind_bytes[best] {
@@ -352,6 +342,7 @@ impl TreeNode {
         }
     }
 
+    #[inline]
     fn value(&self, metric: Metric) -> u64 {
         match metric {
             Metric::Bytes => self.bytes,
@@ -360,35 +351,39 @@ impl TreeNode {
     }
 }
 
-/// 一次扫描代内的不可变聚合树。缓存命中时 layout 只遍历可见节点。
+/// 一次扫描代内的不可变目录聚合树（不含文件节点，百万级文件场景内存降低 >95%）。
 struct AggregatedTree {
-    nodes: Vec<TreeNode>,
-    by_path: FxHashMap<String, usize>,
-    root_indices: Vec<usize>,
+    nodes: Vec<DirNode>,
+    by_path: FxHashMap<String, u32>,
+    root_indices: Vec<u32>,
 }
 
 impl AggregatedTree {
     fn new() -> Self {
         Self {
-            nodes: vec![TreeNode {
-                path: String::new(),
-                name: "全部目录".to_string(),
-                parent: usize::MAX,
-                is_dir: true,
-                kind: KIND_FOLDER,
-                bytes: 0,
-                files: 0,
-                kind_bytes: [0; KIND_SLOTS],
-                kind_files: [0; KIND_SLOTS],
-                children: Vec::new(),
-            }],
+            nodes: vec![DirNode::dir("")],
             by_path: FxHashMap::default(),
             root_indices: Vec::new(),
         }
     }
 
+    #[cfg(test)]
+    fn approx_heap_bytes(&self) -> usize {
+        let mut total = self.nodes.capacity() * std::mem::size_of::<DirNode>();
+        for n in &self.nodes {
+            total += n.path.capacity();
+            total += n.child_dirs.capacity() * std::mem::size_of::<u32>();
+        }
+        total += self.by_path.capacity() * (std::mem::size_of::<(String, u32)>() + 1);
+        for k in self.by_path.keys() {
+            total += k.capacity();
+        }
+        total += self.root_indices.capacity() * std::mem::size_of::<u32>();
+        total
+    }
+
     /// 确保目录节点存在，并沿路径建立父链。返回值永不为 0（空串表示虚拟根）。
-    fn ensure_dir(&mut self, path: &str) -> usize {
+    fn ensure_dir(&mut self, path: &str) -> u32 {
         if path.is_empty() {
             return 0;
         }
@@ -397,7 +392,7 @@ impl AggregatedTree {
         }
         let mut chain: Vec<String> = Vec::new();
         let mut cursor = path;
-        let mut anchor = usize::MAX;
+        let mut anchor = u32::MAX;
         loop {
             if cursor.is_empty() {
                 break;
@@ -416,58 +411,58 @@ impl AggregatedTree {
         // 从最远祖先向 path 方向创建：新节点的 parent 是上一层，方向不能反。
         let mut parent_idx = anchor;
         for ancestor in chain.iter().rev() {
-            let idx = self.nodes.len();
-            let mut node = TreeNode::dir(ancestor);
+            let idx = self.nodes.len() as u32;
+            let mut node = DirNode::dir(ancestor);
             node.parent = parent_idx;
             self.nodes.push(node);
             self.by_path.insert(ancestor.clone(), idx);
-            if parent_idx != usize::MAX {
-                self.nodes[parent_idx].children.push(idx);
+            if parent_idx != u32::MAX {
+                self.nodes[parent_idx as usize].child_dirs.push(idx);
             }
             parent_idx = idx;
         }
         self.by_path[path]
     }
 
-    fn add_file(&mut self, path: String, name: &str, parent: usize, kind: u32, bytes: u64) {
-        let idx = self.nodes.len();
-        self.nodes.push(TreeNode::file(&path, name, parent, kind, bytes));
-        self.nodes[parent].children.push(idx);
-    }
-
-    /// 把文件的体积/类型向上汇总到所有祖先（含所在目录与扫描根），不含虚拟根。
-    fn accumulate_up(&mut self, parent: usize, bytes: u64, kind: u32) {
-        let mut cursor = parent;
-        while cursor != usize::MAX && cursor != 0 {
-            self.nodes[cursor].add_to_ancestor(bytes, kind);
-            cursor = self.nodes[cursor].parent;
+    /// 将单个目录的直属文件合计一次性向上汇总到自身及所有祖先（不含虚拟根）。
+    fn accumulate_dir_up(
+        &mut self,
+        dir_idx: u32,
+        bytes: u64,
+        files: u64,
+        kb: &[u64; KIND_SLOTS],
+        kf: &[u64; KIND_SLOTS],
+    ) {
+        let mut cursor = dir_idx;
+        while cursor != u32::MAX && cursor != 0 {
+            self.nodes[cursor as usize].add_totals(bytes, files, kb, kf);
+            cursor = self.nodes[cursor as usize].parent;
         }
     }
 
     /// 把选中的扫描根挂到虚拟根下；被更浅根覆盖的子根已在调用方剔除。
     fn attach_roots(&mut self) {
         for &idx in &self.root_indices {
-            let old = self.nodes[idx].parent;
-            if old != usize::MAX && old != 0 {
-                self.nodes[old].children.retain(|c| *c != idx);
+            let old = self.nodes[idx as usize].parent;
+            if old != u32::MAX && old != 0 {
+                self.nodes[old as usize].child_dirs.retain(|c| *c != idx);
             }
-            self.nodes[idx].parent = 0;
-            self.nodes[0].children.push(idx);
+            self.nodes[idx as usize].parent = 0;
+            self.nodes[0].child_dirs.push(idx);
         }
         // 虚拟根的总量 = 各扫描根之和（根级节点已包含全部子孙）。
         for &idx in &self.root_indices {
             let (bytes, files, kind_bytes, kind_files) = {
-                let n = &self.nodes[idx];
+                let n = &self.nodes[idx as usize];
                 (n.bytes, n.files, n.kind_bytes, n.kind_files)
             };
-            let root = &mut self.nodes[0];
-            root.bytes = root.bytes.saturating_add(bytes);
-            root.files = root.files.saturating_add(files);
-            for i in 0..KIND_SLOTS {
-                root.kind_bytes[i] = root.kind_bytes[i].saturating_add(kind_bytes[i]);
-                root.kind_files[i] = root.kind_files[i].saturating_add(kind_files[i]);
-            }
+            self.nodes[0].add_totals(bytes, files, &kind_bytes, &kind_files);
         }
+        self.nodes.shrink_to_fit();
+        for n in &mut self.nodes {
+            n.child_dirs.shrink_to_fit();
+        }
+        self.by_path.shrink_to_fit();
     }
 }
 
@@ -501,25 +496,40 @@ fn build_tree(store: &IndexStore, roots: &[String]) -> AggregatedTree {
         tree.root_indices.push(idx);
     }
 
-    for idx in 0..store.len() {
-        let entry = &store.entries[idx];
-        let parent_path = store.dir_path(entry.parent_id);
-        if !existing.iter().any(|root| is_same_or_under(parent_path, root)) {
+    // 仅遍历目录表（通常仅为总条目数的 1/15~1/20），每个目录合并直属文件后只做一次祖先汇总。
+    for dir_id in 0..store.dir_count() {
+        let dir_path = store.dir_path(dir_id as u32);
+        if !existing.iter().any(|root| is_same_or_under(dir_path, root)) {
             continue;
         }
-        let parent = tree.ensure_dir(parent_path);
-        let kind = u32::from(entry.kind);
-        if kind == KIND_FOLDER {
-            // 目录条目只用于还原层级；其 st_size 不是文件内容，绝不累加。
-            let full = store.full_path(idx);
-            tree.ensure_dir(&full);
-            continue;
+        let dir_node_idx = tree.ensure_dir(dir_path);
+        tree.nodes[dir_node_idx as usize].store_dir_id = dir_id as u32;
+
+        let mut dir_bytes = 0u64;
+        let mut dir_files = 0u64;
+        let mut dir_kb = [0u64; KIND_SLOTS];
+        let mut dir_kf = [0u64; KIND_SLOTS];
+
+        for &doc_id in store.docs_in_dir(dir_id as u32) {
+            let idx = doc_id as usize;
+            let kind = u32::from(store.entries[idx].kind);
+            if kind == KIND_FOLDER {
+                // 目录条目只用于还原空目录层级；其 st_size 绝不累加。
+                let full = store.full_path(idx);
+                tree.ensure_dir(&full);
+                continue;
+            }
+            let (bytes, _) = store.metas[idx].load();
+            dir_bytes = dir_bytes.saturating_add(bytes);
+            dir_files = dir_files.saturating_add(1);
+            let slot = kind_slot(kind);
+            dir_kb[slot] = dir_kb[slot].saturating_add(bytes);
+            dir_kf[slot] = dir_kf[slot].saturating_add(1);
         }
-        let (bytes, _) = store.metas[idx].load();
-        let name = store.name(idx).to_string();
-        let path = join_dir_name(parent_path, &name);
-        tree.add_file(path, &name, parent, kind, bytes);
-        tree.accumulate_up(parent, bytes, kind);
+
+        if dir_files > 0 {
+            tree.accumulate_dir_up(dir_node_idx, dir_bytes, dir_files, &dir_kb, &dir_kf);
+        }
     }
     tree.attach_roots();
     tree
@@ -528,16 +538,131 @@ fn build_tree(store: &IndexStore, roots: &[String]) -> AggregatedTree {
 /// 聚合树缓存：仅在扫描代次 / 校准进度 / 根目录集合变化时重建。
 pub struct TreemapCache {
     key: CacheKey,
+    store: Arc<IndexStore>,
     tree: AggregatedTree,
     /// 来自同一次快照的真实校准状态；布局只透传，不根据字节数伪造。
     calibrating: bool,
 }
 
+#[derive(Clone, Copy)]
+enum ChildItem {
+    Dir(u32),
+    File(u32),
+}
+
+impl ChildItem {
+    #[inline]
+    fn bytes(self, tree: &AggregatedTree, store: &IndexStore) -> u64 {
+        match self {
+            ChildItem::Dir(idx) => tree.nodes[idx as usize].bytes,
+            ChildItem::File(doc_id) => store.metas[doc_id as usize].load().0,
+        }
+    }
+
+    #[inline]
+    fn files(self, tree: &AggregatedTree) -> u64 {
+        match self {
+            ChildItem::Dir(idx) => tree.nodes[idx as usize].files,
+            ChildItem::File(_) => 1,
+        }
+    }
+
+    #[inline]
+    fn value(self, tree: &AggregatedTree, store: &IndexStore, metric: Metric) -> u64 {
+        match metric {
+            Metric::Bytes => self.bytes(tree, store),
+            Metric::Files => self.files(tree),
+        }
+    }
+
+    #[inline]
+    fn is_dir(self) -> bool {
+        matches!(self, ChildItem::Dir(_))
+    }
+
+    #[inline]
+    fn kind(self, tree: &AggregatedTree, store: &IndexStore) -> u32 {
+        match self {
+            ChildItem::Dir(idx) => tree.nodes[idx as usize].dominant_kind(),
+            ChildItem::File(doc_id) => u32::from(store.entries[doc_id as usize].kind),
+        }
+    }
+
+    fn path_string(self, tree: &AggregatedTree, store: &IndexStore) -> String {
+        match self {
+            ChildItem::Dir(idx) => tree.nodes[idx as usize].path.clone(),
+            ChildItem::File(doc_id) => store.full_path(doc_id as usize),
+        }
+    }
+
+    fn name_str<'a>(self, tree: &'a AggregatedTree, store: &'a IndexStore) -> &'a str {
+        match self {
+            ChildItem::Dir(idx) => tree.nodes[idx as usize].name(),
+            ChildItem::File(doc_id) => store.name(doc_id as usize),
+        }
+    }
+
+    fn cmp_path(self, other: Self, tree: &AggregatedTree, store: &IndexStore) -> std::cmp::Ordering {
+        // 同父目录下比较完整路径：若二者同为当前目录的直属子项，比较 name 即可；
+        // 跨根（如虚拟根下各扫描根）按完整路径比较，保持完全确定性。
+        match (self, other) {
+            (ChildItem::Dir(a), ChildItem::Dir(b)) => {
+                tree.nodes[a as usize].path.cmp(&tree.nodes[b as usize].path)
+            }
+            (ChildItem::File(a), ChildItem::File(b)) => {
+                let da = store.dir_path(store.entries[a as usize].parent_id);
+                let db = store.dir_path(store.entries[b as usize].parent_id);
+                da.cmp(db)
+                    .then_with(|| store.name(a as usize).cmp(store.name(b as usize)))
+            }
+            _ => self
+                .path_string(tree, store)
+                .cmp(&other.path_string(tree, store)),
+        }
+    }
+}
+
+fn collect_ranked_children(
+    tree: &AggregatedTree,
+    store: &IndexStore,
+    parent: usize,
+    metric: Metric,
+) -> Vec<ChildItem> {
+    let dir_node = &tree.nodes[parent];
+    let mut ranked: Vec<ChildItem> = Vec::with_capacity(dir_node.child_dirs.len());
+    for &c in &dir_node.child_dirs {
+        let item = ChildItem::Dir(c);
+        if item.value(tree, store, metric) > 0 {
+            ranked.push(item);
+        }
+    }
+    if dir_node.store_dir_id != u32::MAX {
+        for &doc_id in store.docs_in_dir(dir_node.store_dir_id) {
+            let idx = doc_id as usize;
+            if u32::from(store.entries[idx].kind) == KIND_FOLDER {
+                continue;
+            }
+            let item = ChildItem::File(doc_id);
+            if item.value(tree, store, metric) > 0 {
+                ranked.push(item);
+            }
+        }
+    }
+    ranked.sort_by(|&a, &b| {
+        b.value(tree, store, metric)
+            .cmp(&a.value(tree, store, metric))
+            .then_with(|| a.cmp_path(b, tree, store))
+    });
+    ranked
+}
+
 impl TreemapCache {
-    pub fn build(store: &IndexStore, roots: &[String], key: CacheKey) -> Self {
+    pub fn build(store: Arc<IndexStore>, roots: &[String], key: CacheKey) -> Self {
+        let tree = build_tree(&store, roots);
         Self {
             key,
-            tree: build_tree(store, roots),
+            store,
+            tree,
             calibrating: !key.calibration_done,
         }
     }
@@ -574,11 +699,11 @@ impl TreemapCache {
             ..TreemapResult::default()
         };
         let root_idx = if root_path.is_empty() {
-            0
+            0usize
         } else {
             match self.tree.by_path.get(root_path) {
-                Some(&idx) if self.tree.nodes[idx].is_dir => idx,
-                _ => return result,
+                Some(&idx) => idx as usize,
+                None => return result,
             }
         };
         let root = &self.tree.nodes[root_idx];
@@ -594,31 +719,17 @@ impl TreemapCache {
             })
             .collect();
 
-        let mut ranked: Vec<usize> = root
-            .children
-            .iter()
-            .copied()
-            .filter(|&i| self.tree.nodes[i].value(metric) > 0)
-            .collect();
-        ranked.sort_by(|&a, &b| {
-            self.tree.nodes[b]
-                .value(metric)
-                .cmp(&self.tree.nodes[a].value(metric))
-                .then_with(|| self.tree.nodes[a].path.cmp(&self.tree.nodes[b].path))
-        });
+        let ranked = collect_ranked_children(&self.tree, &self.store, root_idx, metric);
         result.top_children = ranked
             .iter()
             .take(8)
-            .map(|&i| {
-                let child = &self.tree.nodes[i];
-                TopItem {
-                    name: child.name.clone(),
-                    path: child.path.clone(),
-                    is_dir: child.is_dir,
-                    kind: child.dominant_kind(),
-                    bytes: child.bytes,
-                    files: child.files,
-                }
+            .map(|&item| TopItem {
+                name: item.name_str(&self.tree, &self.store).to_string(),
+                path: item.path_string(&self.tree, &self.store),
+                is_dir: item.is_dir(),
+                kind: item.kind(&self.tree, &self.store),
+                bytes: item.bytes(&self.tree, &self.store),
+                files: item.files(&self.tree),
             })
             .collect();
 
@@ -634,7 +745,17 @@ impl TreemapCache {
         let opts = LayoutOptions::default();
         let area = Rect::new(0.0, 0.0, width, height);
         let max_depth = max_depth.clamp(1, 6);
-        layout_children(&self.tree, root_idx, area, 0, max_depth, metric, &opts, &mut result.tiles);
+        layout_children(
+            &self.tree,
+            &self.store,
+            root_idx,
+            area,
+            0,
+            max_depth,
+            metric,
+            &opts,
+            &mut result.tiles,
+        );
         result
     }
 }
@@ -671,8 +792,10 @@ fn header_band(rect: Rect, opts: &LayoutOptions, depth: u32) -> Option<Rect> {
     Some(Rect::new(rect.x, rect.y, rect.w, height))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn layout_children(
     tree: &AggregatedTree,
+    store: &IndexStore,
     parent: usize,
     area: Rect,
     depth: u32,
@@ -684,54 +807,43 @@ fn layout_children(
     if area.w <= 0.0 || area.h <= 0.0 {
         return;
     }
-    let mut ranked: Vec<usize> = tree.nodes[parent]
-        .children
-        .iter()
-        .copied()
-        .filter(|&i| tree.nodes[i].value(metric) > 0)
-        .collect();
+    let ranked = collect_ranked_children(tree, store, parent, metric);
     if ranked.is_empty() {
         return;
     }
-    ranked.sort_by(|&a, &b| {
-        tree.nodes[b]
-            .value(metric)
-            .cmp(&tree.nodes[a].value(metric))
-            .then_with(|| tree.nodes[a].path.cmp(&tree.nodes[b].path))
-    });
 
     let kept = ranked.len().min(opts.max_children);
     let mut slots: Vec<LayoutSlot> = ranked[..kept]
         .iter()
-        .map(|&i| LayoutSlot {
-            node: Some(i),
-            bytes: tree.nodes[i].bytes,
-            files: tree.nodes[i].files,
+        .map(|&item| LayoutSlot {
+            item: Some(item),
+            bytes: item.bytes(tree, store),
+            files: item.files(tree),
             others_count: 0,
         })
         .collect();
     let mut values: Vec<f64> = ranked[..kept]
         .iter()
-        .map(|&i| tree.nodes[i].value(metric) as f64)
+        .map(|&item| item.value(tree, store, metric) as f64)
         .collect();
     if kept < ranked.len() {
         let tail = &ranked[kept..];
         let bytes: u64 = tail
             .iter()
-            .map(|&i| tree.nodes[i].bytes)
+            .map(|&item| item.bytes(tree, store))
             .fold(0u64, u64::saturating_add);
         let files: u64 = tail
             .iter()
-            .map(|&i| tree.nodes[i].files)
+            .map(|&item| item.files(tree))
             .fold(0u64, u64::saturating_add);
         let value: u64 = tail
             .iter()
-            .map(|&i| tree.nodes[i].value(metric))
+            .map(|&item| item.value(tree, store, metric))
             .fold(0u64, u64::saturating_add);
         if value > 0 {
             // 尾部合并成一个 Others 槽位，不增加新的树节点、不复制聚合树。
             slots.push(LayoutSlot {
-                node: None,
+                item: None,
                 bytes,
                 files,
                 others_count: u32::try_from(tail.len()).unwrap_or(u32::MAX),
@@ -740,13 +852,13 @@ fn layout_children(
         }
     }
     let rects = squarify(&values, area);
-    emit_tiles(tree, parent, &slots, &rects, depth, max_depth, metric, opts, out);
+    emit_tiles(tree, store, parent, &slots, &rects, depth, max_depth, metric, opts, out);
 }
 
-/// 一个参与 squarify 的槽位：真实节点或合并后的 Others。
+/// 一个参与 squarify 的槽位：真实目录/文件子项或合并后的 Others。
 #[derive(Clone, Copy)]
 struct LayoutSlot {
-    node: Option<usize>,
+    item: Option<ChildItem>,
     bytes: u64,
     files: u64,
     others_count: u32,
@@ -756,6 +868,7 @@ struct LayoutSlot {
 #[allow(clippy::too_many_arguments)]
 fn emit_tiles(
     tree: &AggregatedTree,
+    store: &IndexStore,
     parent: usize,
     slots: &[LayoutSlot],
     rects: &[Rect],
@@ -775,7 +888,7 @@ fn emit_tiles(
         let Some(layout_slot) = slots.get(slot) else {
             continue;
         };
-        let Some(idx) = layout_slot.node else {
+        let Some(child) = layout_slot.item else {
             out.push(Tile {
                 id: format!("{}::others", parent_path),
                 name: format!("其余 {} 项", layout_slot.others_count),
@@ -794,37 +907,39 @@ fn emit_tiles(
             });
             continue;
         };
-        let node = &tree.nodes[idx];
-        let subdividable = node.is_dir && depth + 1 < max_depth;
+        let is_dir = child.is_dir();
+        let subdividable = is_dir && depth + 1 < max_depth;
         let header = if subdividable {
             header_band(rect, opts, depth)
         } else {
             None
         };
+        let path = child.path_string(tree, store);
+        let name = child.name_str(tree, store).to_string();
         out.push(Tile {
-            id: node.path.clone(),
-            name: node.name.clone(),
-            path: node.path.clone(),
+            id: path.clone(),
+            name,
+            path,
             parent_path: parent_path.clone(),
-            is_dir: node.is_dir,
+            is_dir,
             is_others: false,
             others_count: 0,
-            kind: node.dominant_kind(),
-            bytes: node.bytes,
-            files: node.files,
+            kind: child.kind(tree, store),
+            bytes: layout_slot.bytes,
+            files: layout_slot.files,
             depth,
             subdivided: header.is_some(),
             rect,
             header,
         });
-        if let Some(header) = header {
+        if let (Some(header), ChildItem::Dir(dir_idx)) = (header, child) {
             let body = Rect::new(
                 rect.x,
                 header.bottom(),
                 rect.w,
                 rect.bottom() - header.bottom(),
             );
-            layout_children(tree, idx, body, depth + 1, max_depth, metric, opts, out);
+            layout_children(tree, store, dir_idx as usize, body, depth + 1, max_depth, metric, opts, out);
         }
     }
 }
@@ -914,18 +1029,18 @@ mod tests {
     use super::*;
     use crate::model::IndexBuilder;
 
-    fn store_from(entries: &[(&str, u32, u64)]) -> IndexStore {
+    fn store_from(entries: &[(&str, u32, u64)]) -> Arc<IndexStore> {
         let mut b = IndexBuilder::with_capacity(entries.len());
         for (path, kind, size) in entries {
             b.push_path(path, *kind, *size, 0);
         }
-        b.finish()
+        Arc::new(b.finish())
     }
 
-    fn cache(store: &IndexStore, roots: &[&str]) -> TreemapCache {
+    fn cache(store: &Arc<IndexStore>, roots: &[&str]) -> TreemapCache {
         let owned: Vec<String> = roots.iter().map(|s| s.to_string()).collect();
         let key = CacheKey::synthetic(1, &owned, 0, true);
-        TreemapCache::build(store, &owned, key)
+        TreemapCache::build(Arc::clone(store), &owned, key)
     }
 
     fn assert_finite(tiles: &[Tile], width: f32, height: f32) {
@@ -974,9 +1089,10 @@ mod tests {
         opts.padding = 0.0;
         opts.padding_outer = 0.0;
         let mut tiles = Vec::new();
-        let parent_idx = c.tree.by_path["/a"];
+        let parent_idx = c.tree.by_path["/a"] as usize;
         layout_children(
             &c.tree,
+            &c.store,
             parent_idx,
             Rect::new(0.0, 0.0, 400.0, 400.0),
             0,
@@ -1004,7 +1120,7 @@ mod tests {
 
         // 校准已结束：全 0 字节只返回空 tiles，绝不伪造 calibrating=true。
         let done = TreemapCache::build(
-            &store,
+            Arc::clone(&store),
             &roots,
             CacheKey::synthetic(1, &roots, 0, true),
         );
@@ -1016,7 +1132,7 @@ mod tests {
 
         // 校准确实在跑：透传 true，且 Files 度量仍可正常出图。
         let active = TreemapCache::build(
-            &store,
+            Arc::clone(&store),
             &roots,
             CacheKey::synthetic(1, &roots, 0, false),
         );
@@ -1053,18 +1169,18 @@ mod tests {
             ("/outside/x.txt", KIND_DOCUMENT, 400),
         ]);
         let c = cache(&store, &["/a", "/b"]);
-        assert_eq!(c.tree.nodes[0].children.len(), 2);
+        assert_eq!(c.tree.nodes[0].child_dirs.len(), 2);
         assert_eq!(c.tree.nodes[0].bytes, 600);
         assert_eq!(c.tree.nodes[0].files, 3);
-        let a = c.tree.by_path["/a"];
+        let a = c.tree.by_path["/a"] as usize;
         assert_eq!(c.tree.nodes[a].bytes, 300, "目录自身 size 不得计入");
-        assert_eq!(c.tree.nodes[a].children.len(), 2);
+        assert_eq!(c.tree.nodes[a].child_dirs.len(), 1);
         assert!(c.tree.by_path.get("/outside").is_none());
 
         // 嵌套根只保留浅根，避免重复挂树。
         let nested = cache(&store, &["/a/sub", "/a"]);
-        assert_eq!(nested.tree.nodes[0].children.len(), 1);
-        assert_eq!(nested.tree.nodes[nested.tree.by_path["/a"]].parent, 0);
+        assert_eq!(nested.tree.nodes[0].child_dirs.len(), 1);
+        assert_eq!(nested.tree.nodes[nested.tree.by_path["/a"] as usize].parent, 0);
     }
 
     #[test]
@@ -1078,9 +1194,31 @@ mod tests {
         assert_ne!(base, CacheKey::synthetic(7, &["/b".to_string()], 0, false));
 
         let store = store_from(&[("/a/f.txt", KIND_DOCUMENT, 10)]);
-        let c = TreemapCache::build(&store, &roots, base);
+        let c = TreemapCache::build(Arc::clone(&store), &roots, base);
         assert!(c.is_fresh(base));
         assert!(!c.is_fresh(CacheKey::synthetic(7, &roots, 256, false)));
+    }
+
+    #[test]
+    fn treemap_tree_memory_stays_tiny_for_200k_files() {
+        // 模拟 200,000 文件分布在 4,000 个目录下（等价 120 万文件 / 2.4 万目录的 1/6 规模）
+        let mut b = IndexBuilder::with_capacity(200_000);
+        for d in 0..4_000u32 {
+            let dir = format!("/storage/Users/currentUser/Documents/proj_{}/sub_{}", d / 50, d % 50);
+            for f in 0..50u32 {
+                let p = format!("{dir}/file_{f}.dat");
+                b.push_path(&p, KIND_DOCUMENT, 1024, 0);
+            }
+        }
+        let store = Arc::new(b.finish());
+        let c = cache(&store, &["/storage/Users/currentUser/Documents"]);
+        let bytes = c.tree.approx_heap_bytes();
+        assert_eq!(c.tree.nodes[0].files, 200_000);
+        assert!(
+            bytes < 4 * 1024 * 1024,
+            "200k-file Treemap AggregatedTree should use < 4 MB (got {} bytes)",
+            bytes
+        );
     }
 
     #[test]
