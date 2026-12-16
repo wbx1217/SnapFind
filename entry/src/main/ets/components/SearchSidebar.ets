@@ -73,7 +73,16 @@ export struct SearchSidebar {
                     .fontColor(scanRootColors(rootPath))
                   Text(scanRootLabel(rootPath))
                     .fontSize(AppText.caption)
-                    .fontColor(AppColor.textSecondary)
+                    .fontWeight(
+                      (this.treemapMode ? this.treemapRoot === rootPath : this.vm.activeRootPath === rootPath)
+                        ? FontWeight.Medium
+                        : FontWeight.Regular
+                    )
+                    .fontColor(
+                      (this.treemapMode ? this.treemapRoot === rootPath : this.vm.activeRootPath === rootPath)
+                        ? AppColor.textEmphasize
+                        : AppColor.textSecondary
+                    )
                     .maxLines(1)
                     .textOverflow({ overflow: TextOverflow.Ellipsis })
                     .layoutWeight(1)
@@ -84,10 +93,16 @@ export struct SearchSidebar {
                 .borderRadius(8)
                 .accessibilityText(rootPath)
                 .backgroundColor(
-                  (this.treemapMode && this.treemapRoot === rootPath)
+                  (this.treemapMode ? this.treemapRoot === rootPath : this.vm.activeRootPath === rootPath)
                     ? AppColor.select
                     : (this.hoveredRootPath === rootPath ? AppColor.hover : Color.Transparent)
                 )
+                .border({
+                  width: (this.treemapMode ? this.treemapRoot === rootPath : this.vm.activeRootPath === rootPath)
+                    ? 0.6
+                    : 0,
+                  color: AppColor.selectBorder,
+                })
                 .onHover((isHover: boolean) => {
                   if (isHover) {
                     this.hoveredRootPath = rootPath;
@@ -100,7 +115,7 @@ export struct SearchSidebar {
                   if (this.treemapMode) {
                     this.onTreemapRoot(rootPath);
                   } else {
-                    this.onEditScope();
+                    this.vm.toggleRootFilter(rootPath);
                   }
                 })
               }, (rootPath: string): string => rootPath)

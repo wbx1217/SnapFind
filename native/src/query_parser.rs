@@ -44,6 +44,8 @@ pub struct ParsedQuery {
     pub name_tokens: Vec<String>,
     /// 若包含 `dir/name` 语法，存储父路径过滤词（小写）。
     pub dir_tokens: Vec<String>,
+    /// 若包含 `in:"/abs/dir"` 语法，限定结果必须位于该目录下（精确前缀匹配，无尾部斜杠）。
+    pub dir_prefix: Option<String>,
     /// `ext:` / `*.` 提取出的后缀白名单（小写、无点）。
     pub exts: Vec<String>,
     /// `type:` 提取出的类型位掩码（`0` 表示未指定）。
@@ -145,6 +147,22 @@ pub fn parse_query(input: &str, now_sec: i64, utc_offset_sec: i64) -> ParsedQuer
                         push_name_segment(&mut out, val);
                     }
                     continue;
+                }
+                "in" => {
+                    let unquoted = val
+                        .strip_prefix('"')
+                        .and_then(|s| s.strip_suffix('"'))
+                        .unwrap_or(val)
+                        .trim();
+                    let norm = if unquoted.len() > 1 {
+                        unquoted.trim_end_matches(['/', '\\'])
+                    } else {
+                        unquoted
+                    };
+                    if !norm.is_empty() {
+                        out.dir_prefix = Some(norm.to_string());
+                        continue;
+                    }
                 }
                 _ => {
                     // 未知 `foo:` 一律保留为普通文件名词

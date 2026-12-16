@@ -600,20 +600,27 @@ pub fn search_with_options(
         };
     }
 
-    let dir_matches_vec: Option<Vec<bool>> = if parsed.dir_tokens.is_empty() {
-        None
-    } else {
-        let dir_finders: Vec<memmem::Finder<'_>> = parsed
-            .dir_tokens
-            .iter()
-            .map(|d| memmem::Finder::new(d.as_bytes()))
-            .collect();
-        Some(
-            (0..store.dir_count())
-                .map(|d| dir_tokens_match(store.dir_path(d as u32), &dir_finders))
-                .collect(),
-        )
-    };
+    let dir_matches_vec: Option<Vec<bool>> =
+        if parsed.dir_tokens.is_empty() && parsed.dir_prefix.is_none() {
+            None
+        } else {
+            let dir_finders: Vec<memmem::Finder<'_>> = parsed
+                .dir_tokens
+                .iter()
+                .map(|d| memmem::Finder::new(d.as_bytes()))
+                .collect();
+            let prefix = parsed.dir_prefix.as_deref();
+            Some(
+                (0..store.dir_count())
+                    .map(|d| {
+                        let dp = store.dir_path(d as u32);
+                        let prefix_ok = prefix.map_or(true, |p| dir_under_prefix(dp, p));
+                        prefix_ok
+                            && (dir_finders.is_empty() || dir_tokens_match(dp, &dir_finders))
+                    })
+                    .collect(),
+            )
+        };
     let dir_matches = dir_matches_vec.as_deref();
 
     let active_overlay = opts.overlay.filter(|ov| !ov.is_empty());
@@ -1084,6 +1091,20 @@ fn merge_overlay_hits(
     scored_hits.truncate(limit);
 }
 
+#[inline]
+fn dir_under_prefix(dir_path: &str, prefix: &str) -> bool {
+    if dir_path == prefix {
+        return true;
+    }
+    if prefix == "/" {
+        return dir_path.starts_with('/');
+    }
+    match dir_path.strip_prefix(prefix) {
+        Some(rest) => rest.starts_with('/') || rest.starts_with('\\'),
+        None => false,
+    }
+}
+
 fn pass_overlay_filters(
     e: &OverlayEntry,
     parsed: &ParsedQuery,
@@ -1099,9 +1120,14 @@ fn pass_overlay_filters(
         Some(ItemKindFilter::File) if (e.kind & KIND_FOLDER) != 0 => return false,
         _ => {}
     }
-    if !dir_finders.is_empty() {
+    if !dir_finders.is_empty() || parsed.dir_prefix.is_some() {
         let (dir_p, _) = crate::model::split_parent_name(&e.path);
-        if !dir_tokens_match(dir_p, dir_finders) {
+        if let Some(p) = parsed.dir_prefix.as_deref() {
+            if !dir_under_prefix(dir_p, p) {
+                return false;
+            }
+        }
+        if !dir_finders.is_empty() && !dir_tokens_match(dir_p, dir_finders) {
             return false;
         }
     }
@@ -1901,5 +1927,26 @@ mod tests {
 
         let res_dm = search(&store, 0, "dm:9999999999999999d", KIND_ALL, 10, SortSpec::new(SortField::Name, true), &[]);
         assert_eq!(res_dm.total_matched, 0);
+    }
+
+    #[test]
+    fn in_dir_prefix_scopes_results_strictly_under_selected_root() {
+        let store = build_store(&[
+            ("/storage/Users/currentUser/Desktop/a.txt", KIND_DOCUMENT, 10, 100),
+            ("/storage/Users/currentUser/Desktop/sub/b.txt", KIND_DOCUMENT, 10, 100),
+            ("/storage/Users/currentUser/Desktop2/c.txt", KIND_DOCUMENT, 10, 100),
+            ("/storage/Users/currentUser/Documents/d.txt", KIND_DOCUMENT, 10, 100),
+        ]);
+        let res = search(
+            &store,
+            0,
+            "in:\"/storage/Users/currentUser/Desktop\"",
+            KIND_ALL,
+            10,
+            SortSpec::new(SortField::Name, true),
+            &[],
+        );
+        assert_eq!(names(&res), vec!["a.txt", "b.txt"]);
+        assert_eq!(res.total_matched, 2);
     }
 }

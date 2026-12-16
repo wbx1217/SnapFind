@@ -163,6 +163,11 @@ export class TreemapViewModel {
   /** 智能分类变化只改高亮条件，不触发 NAPI。 */
   onCategoryChanged(mask: number): void {
     if (mask === this.categoryMask) {
+      if (mask === KIND_ALL) {
+        return;
+      }
+      this.categoryMask = KIND_ALL;
+      this.markPaintDirty();
       return;
     }
     this.categoryMask = mask;

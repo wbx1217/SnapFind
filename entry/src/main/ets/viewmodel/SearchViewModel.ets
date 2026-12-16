@@ -119,6 +119,8 @@ export class SearchViewModel {
 
   /** 当前生效的索引目录列表（供左侧边栏展示）。 */
   @Trace scanRoots: string[] = [];
+  /** 左侧「索引目录」单选过滤路径；空串表示搜索全部已索引目录。 */
+  @Trace activeRootPath: string = '';
 
   /**
    * 列表首屏入场动效批次令牌：
@@ -366,7 +368,18 @@ export class SearchViewModel {
   }
 
   fullComposedQuery(): string {
-    return composeFullQuery(this.queryTokens, this.query);
+    const base: string = composeFullQuery(this.queryTokens, this.query);
+    if (this.activeRootPath.length === 0) {
+      return base;
+    }
+    const prefix: string = `in:"${this.activeRootPath}"`;
+    return base.length > 0 ? `${prefix} ${base}` : prefix;
+  }
+
+  /** 左侧「索引目录」点击：筛选当前目录文件；再次点击同一目录则取消筛选、回到全部目录。 */
+  toggleRootFilter(rootPath: string): void {
+    this.activeRootPath = this.activeRootPath === rootPath ? '' : rootPath;
+    this.doSearch(true);
   }
 
   toggleSimilarSection(): void {
@@ -440,13 +453,25 @@ export class SearchViewModel {
 
   /**
    * 切换左侧智能分类：
-   * - 切换到新分类时一律清空上一个分类的已选后缀（含切回「全部文件」），避免残留不可见的幽灵过滤；
-   * - 重复点击当前分类且已有后缀过滤时，复位清空后缀；若本就无后缀过滤则跳过无谓重查与动效重播。
+   * - 再次点击当前已选中的非「全部」分类 → 取消选中，直接回到「全部文件」；
+   * - 切换到新分类时一律清空上一个分类的已选后缀，避免残留不可见的幽灵过滤；
+   * - 重复点击「全部文件」且已有后缀过滤时，复位清空后缀；无后缀过滤则跳过无谓重查。
    */
   onFilterChanged(mask: number): void {
     const sameCategory: boolean = this.activeMask === mask;
-    if (sameCategory && this.extFilter.length === 0) {
-      return;
+    if (sameCategory) {
+      if (mask !== KIND_ALL) {
+        this.activeMask = KIND_ALL;
+        this.extFilter = [];
+        if (this.queryTokens.some((t) => t.facet === 'type' || t.facet === 'ext')) {
+          this.queryTokens = this.queryTokens.filter((t) => t.facet !== 'type' && t.facet !== 'ext');
+        }
+        this.doSearch(true);
+        return;
+      }
+      if (this.extFilter.length === 0) {
+        return;
+      }
     }
     this.activeMask = mask;
     if (this.extFilter.length > 0) {
@@ -805,6 +830,9 @@ export class SearchViewModel {
     this.authorizedPath = this.rootManager.getAuthorizedPath();
     this.selectedCount = this.rootManager.getSelectedCount();
     this.scanRoots = sortScanRoots(this.rootManager.getScanRoots(), this.authorizedPath);
+    if (this.activeRootPath.length > 0 && !this.scanRoots.includes(this.activeRootPath)) {
+      this.activeRootPath = '';
+    }
     if (!this.authorized || this.selectedCount === 0) {
       this.clearResults();
     }
