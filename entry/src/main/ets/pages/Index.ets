@@ -1,5 +1,5 @@
 import { common } from '@kit.AbilityKit';
-import { AlertDialog } from '@kit.ArkUI';
+import { AdvancedDialogV2Button, AlertDialogV2 } from '@kit.ArkUI';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { KeyCode } from '@kit.InputKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
@@ -88,7 +88,8 @@ struct Index {
   @Local showQuickActions: boolean = false;
   @Local quickActionIndex: number = 0;
   private deleteDialogOpen: boolean = false;
-  private deleteDialogController: CustomDialogController | null = null;
+  private deleteDialogId: number = -1;
+  private pendingDeleteTarget: ResultItem | null = null;
   private deletingPaths: Set<string> = new Set<string>();
   private searchCursorStart: number = 0;
   private searchCursorEnd: number = 0;
@@ -694,11 +695,42 @@ struct Index {
     this.showToast(msg);
   }
 
+  @Builder
+  private buildDeleteDialog(): void {
+    AlertDialogV2({
+      primaryTitle: '移至回收站',
+      content: `确定将「${this.pendingDeleteTarget?.hit.name ?? ''}」移至回收站吗？`,
+      primaryButton: new AdvancedDialogV2Button({
+        content: '取消',
+        action: () => {
+          this.closeDeleteDialog();
+        },
+      }),
+      secondaryButton: new AdvancedDialogV2Button({
+        content: '确认',
+        role: ButtonRole.ERROR,
+        action: () => {
+          const target: ResultItem | null = this.pendingDeleteTarget;
+          this.closeDeleteDialog();
+          if (!this.disposed && target !== null) {
+            this.executeDeleteToTrash(target);
+          }
+        },
+      }),
+    })
+  }
+
   private closeDeleteDialog(): void {
     this.deleteDialogOpen = false;
-    if (this.deleteDialogController !== null) {
-      this.deleteDialogController.close();
-      this.deleteDialogController = null;
+    this.pendingDeleteTarget = null;
+    const dialogId: number = this.deleteDialogId;
+    this.deleteDialogId = -1;
+    if (dialogId >= 0) {
+      try {
+        this.getUIContext().getPromptAction().closeCustomDialog(dialogId);
+      } catch (_err) {
+        // ignore if already closed
+      }
     }
   }
 
@@ -709,42 +741,34 @@ struct Index {
     this.showQuickActions = false;
     this.focusWorkspace();
     this.deleteDialogOpen = true;
-    const controller: CustomDialogController = new CustomDialogController({
-      builder: AlertDialog({
-        primaryTitle: '移至回收站',
-        content: `确定将「${item.hit.name}」移至回收站吗？`,
-        primaryButton: {
-          value: '取消',
-          action: () => {
-            this.closeDeleteDialog();
-          },
-        },
-        secondaryButton: {
-          value: '确认',
-          role: ButtonRole.ERROR,
-          action: () => {
-            this.closeDeleteDialog();
-            if (!this.disposed) {
-              this.executeDeleteToTrash(item);
-            }
-          },
-        },
-      }),
+    this.pendingDeleteTarget = item;
+    this.getUIContext().getPromptAction().openCustomDialog({
+      builder: () => {
+        this.buildDeleteDialog();
+      },
       isModal: true,
       autoCancel: true,
       backgroundBlurStyle: BlurStyle.COMPONENT_ULTRA_THICK,
-      cancel: () => {
-        this.deleteDialogOpen = false;
-      },
       onDidDisappear: () => {
         this.deleteDialogOpen = false;
-        if (this.deleteDialogController === controller) {
-          this.deleteDialogController = null;
-        }
+        this.pendingDeleteTarget = null;
+        this.deleteDialogId = -1;
       },
+    }).then((dialogId: number) => {
+      if (!this.deleteDialogOpen || this.disposed) {
+        try {
+          this.getUIContext().getPromptAction().closeCustomDialog(dialogId);
+        } catch (_err) {
+          // ignore
+        }
+        return;
+      }
+      this.deleteDialogId = dialogId;
+    }).catch((_err: BusinessError) => {
+      this.deleteDialogOpen = false;
+      this.pendingDeleteTarget = null;
+      this.deleteDialogId = -1;
     });
-    this.deleteDialogController = controller;
-    controller.open();
   }
 
   private async reauthorizeForWrite(): Promise<void> {
