@@ -710,12 +710,14 @@ struct Index {
         content: `确定将「${item.hit.name}」移至回收站吗？`,
         primaryButton: {
           value: '取消',
+          buttonStyle: ButtonStyleMode.TEXTUAL,
           action: () => {
             this.deleteDialogOpen = false;
           },
         },
         secondaryButton: {
           value: '确认',
+          buttonStyle: ButtonStyleMode.TEXTUAL,
           role: ButtonRole.ERROR,
           action: () => {
             this.deleteDialogOpen = false;
