@@ -716,11 +716,11 @@ struct Index {
     Row({ space: 10 }) {
       SymbolGlyph(icon)
         .fontSize(15)
-        .fontColor([this.quickActionIndex === idx ? AppColor.brand : AppColor.iconSecondary])
+        .fontColor([this.quickActionIndex === idx ? AppColor.iconPrimary : AppColor.iconSecondary])
       Text(label)
         .fontSize(AppText.body)
         .fontWeight(this.quickActionIndex === idx ? FontWeight.Medium : FontWeight.Regular)
-        .fontColor(this.quickActionIndex === idx ? AppColor.textEmphasize : AppColor.textPrimary)
+        .fontColor(this.quickActionIndex === idx ? AppColor.textPrimary : AppColor.textSecondary)
         .layoutWeight(1)
       if (shortcut.length > 0) {
         Text(shortcut)
@@ -732,7 +732,7 @@ struct Index {
     .height(36)
     .padding({ left: 12, right: 12 })
     .borderRadius(8)
-    .backgroundColor(this.quickActionIndex === idx ? AppColor.select : Color.Transparent)
+    .backgroundColor(this.quickActionIndex === idx ? AppColor.rowSelected : Color.Transparent)
     .hoverEffect(HoverEffect.Highlight)
     .onHover((isHover: boolean) => {
       if (isHover) {
@@ -780,10 +780,12 @@ struct Index {
         }
         .width(320)
         .padding({ left: 8, right: 8, top: 8, bottom: 8 })
-        .borderRadius(AppRadius.card)
-        .backgroundColor(AppColor.surface)
-        .border({ width: 0.8, color: AppColor.cardBorder })
-        .shadow({ radius: 24, color: '#26000000', offsetX: 0, offsetY: 8 })
+        .borderRadius(14)
+        .backgroundBlurStyle(BlurStyle.COMPONENT_ULTRA_THICK, {
+          policy: BlurStyleActivePolicy.ALWAYS_ACTIVE,
+        })
+        .border({ width: 0.6, color: AppColor.glassBorder })
+        .shadow({ radius: 28, color: '#22000000', offsetX: 0, offsetY: 10 })
       }
       .width('100%')
       .height('100%')
@@ -1157,16 +1159,11 @@ struct Index {
             }
             .width(32)
             .height(32)
-            .borderRadius(10)
+            .borderRadius(9)
             .accessibilityText('切换侧边栏')
-            .backgroundColor(AppColor.surface)
-            .border({ width: 0.6, color: AppColor.cardBorder })
+            .backgroundColor(Color.Transparent)
             .hoverEffect(HoverEffect.Highlight)
-            .stateStyles({
-              pressed: {
-                .backgroundColor(AppColor.fill)
-              },
-            })
+            .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
             .onClick(() => {
               this.userToggledPanes = true;
               this.getUIContext().animateTo({ duration: 240, curve: Curve.Friction }, () => {
@@ -1217,10 +1214,10 @@ struct Index {
                 Row({ space: 4 }) {
                   SymbolGlyph($r('sys.symbol.folder'))
                     .fontSize(11)
-                    .fontColor([AppColor.brand])
+                    .fontColor([AppColor.folderPrimary])
                   Text(`目录: ${scanRootLabel(this.vm.activeRootPath)}`)
                     .fontSize(11)
-                    .fontColor(AppColor.brand)
+                    .fontColor(AppColor.textPrimary)
                     .fontWeight(FontWeight.Medium)
                     .maxLines(1)
                     .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -1228,7 +1225,7 @@ struct Index {
                   Stack() {
                     SymbolGlyph($r('sys.symbol.xmark'))
                       .fontSize(10)
-                      .fontColor([AppColor.brand])
+                      .fontColor([AppColor.iconSecondary])
                   }
                   .width(18)
                   .height(18)
@@ -1242,8 +1239,8 @@ struct Index {
                 .height(24)
                 .padding({ left: 8, right: 3 })
                 .borderRadius(12)
-                .backgroundColor(AppColor.select)
-                .border({ width: 0.5, color: AppColor.selectBorder })
+                .backgroundColor(AppColor.rowSelected)
+                .border({ width: 0.5, color: AppColor.glassBorder })
                 .flexShrink(0)
               }
 
@@ -1252,7 +1249,7 @@ struct Index {
                   Row({ space: 2 }) {
                     Text(`${this.vm.queryTokens.length} 个条件`)
                       .fontSize(11)
-                      .fontColor(AppColor.brand)
+                      .fontColor(AppColor.textPrimary)
                       .fontWeight(FontWeight.Medium)
                       .padding({ left: 8, right: 2, top: 4, bottom: 4 })
                       .onHover((isHover: boolean) => {
@@ -1277,7 +1274,7 @@ struct Index {
                     Stack() {
                       SymbolGlyph($r('sys.symbol.xmark'))
                         .fontSize(10)
-                        .fontColor([AppColor.brand])
+                        .fontColor([AppColor.iconSecondary])
                     }
                     .width(20)
                     .height(20)
@@ -1292,7 +1289,8 @@ struct Index {
                   .height(24)
                   .padding({ right: 3 })
                   .borderRadius(12)
-                  .backgroundColor(AppColor.select)
+                  .backgroundColor(AppColor.rowSelected)
+                  .border({ width: 0.5, color: AppColor.glassBorder })
                   .flexShrink(0)
                 } else {
                   Row({ space: 4 }) {
@@ -1300,16 +1298,19 @@ struct Index {
                       Row({ space: 4 }) {
                         Text(tok.label)
                           .fontSize(11)
-                          .fontColor(AppColor.brand)
+                          .fontColor(AppColor.textPrimary)
+                          .fontWeight(FontWeight.Medium)
                           .maxLines(1)
                         SymbolGlyph($r('sys.symbol.xmark'))
                           .fontSize(10)
-                          .fontColor([AppColor.brand])
+                          .fontColor([AppColor.iconSecondary])
                       }
                       .height(24)
                       .padding({ left: 8, right: 6 })
                       .borderRadius(12)
-                      .backgroundColor(AppColor.select)
+                      .backgroundColor(AppColor.rowSelected)
+                      .border({ width: 0.5, color: AppColor.glassBorder })
+                      .hoverEffect(HoverEffect.Highlight)
                       .onClick(() => {
                         this.vm.removeQueryToken(tok.id);
                       })
@@ -1417,10 +1418,11 @@ struct Index {
               }
               .height(32)
               .padding({ left: 10, right: 10 })
-              .borderRadius(10)
+              .borderRadius(9)
               .accessibilityText('切换空间分布详情栏')
-              .backgroundColor(AppColor.surface)
-              .border({ width: 0.6, color: AppColor.cardBorder })
+              .backgroundColor(Color.Transparent)
+              .hoverEffect(HoverEffect.Highlight)
+              .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
               .onClick(() => {
                 this.treemapVm.toggleInspector();
               })
@@ -1453,22 +1455,17 @@ struct Index {
               if (this.windowWidth >= BP_COMPACT) {
                 Text('预览')
                   .fontSize(AppText.caption)
-                  .fontWeight(FontWeight.Medium)
-                  .fontColor(AppColor.textSecondary)
+                  .fontWeight(this.vm.showPreview ? FontWeight.Medium : FontWeight.Regular)
+                  .fontColor(this.vm.showPreview ? AppColor.textPrimary : AppColor.textSecondary)
               }
             }
             .height(32)
             .padding({ left: 10, right: 10 })
-            .borderRadius(10)
+            .borderRadius(9)
             .accessibilityText('切换预览面板')
-            .backgroundColor(AppColor.surface)
-            .border({ width: 0.6, color: AppColor.cardBorder })
+            .backgroundColor(this.vm.showPreview ? AppColor.rowSelected : Color.Transparent)
             .hoverEffect(HoverEffect.Highlight)
-            .stateStyles({
-              pressed: {
-                .backgroundColor(AppColor.fill)
-              },
-            })
+            .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
             .onClick(() => {
               this.userToggledPanes = true;
               this.getUIContext().animateTo({ duration: 240, curve: Curve.Friction }, () => {
@@ -1484,21 +1481,16 @@ struct Index {
                 .fontColor(['#D97706', '#F59E0B'])
               Text('范围')
                 .fontSize(AppText.caption)
-                .fontWeight(FontWeight.Medium)
-                .fontColor(AppColor.textSecondary)
+                .fontWeight(this.showScopeSheet ? FontWeight.Medium : FontWeight.Regular)
+                .fontColor(this.showScopeSheet ? AppColor.textPrimary : AppColor.textSecondary)
             }
             .height(32)
             .padding({ left: 10, right: 10 })
-            .borderRadius(10)
+            .borderRadius(9)
             .accessibilityText('管理索引范围')
-            .backgroundColor(AppColor.surface)
-            .border({ width: 0.6, color: AppColor.cardBorder })
+            .backgroundColor(this.showScopeSheet ? AppColor.rowSelected : Color.Transparent)
             .hoverEffect(HoverEffect.Highlight)
-            .stateStyles({
-              pressed: {
-                .backgroundColor(AppColor.fill)
-              },
-            })
+            .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
             .onClick(() => {
               this.openDirectory();
             })
@@ -1507,17 +1499,13 @@ struct Index {
             Stack() {
               SymbolGlyph($r('sys.symbol.questionmark_circle'))
                 .fontSize(15)
-                .fontColor([this.showHelpSheet ? AppColor.brand : AppColor.iconSecondary])
+                .fontColor([this.showHelpSheet ? AppColor.iconPrimary : AppColor.iconSecondary])
             }
             .width(32)
             .height(32)
-            .borderRadius(10)
+            .borderRadius(9)
             .accessibilityText('使用指南与搜索技巧')
-            .backgroundColor(this.showHelpSheet ? AppColor.select : AppColor.surface)
-            .border({
-              width: 0.6,
-              color: this.showHelpSheet ? AppColor.selectBorder : AppColor.cardBorder,
-            })
+            .backgroundColor(this.showHelpSheet ? AppColor.rowSelected : Color.Transparent)
             .hoverEffect(HoverEffect.Highlight)
             .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
             .onClick(() => {

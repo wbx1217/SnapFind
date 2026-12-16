@@ -380,20 +380,22 @@ export struct SearchFilterBar {
                 .fontSize(AppText.caption)
                 .fontColor(AppColor.textTertiary)
             } else {
-              // 「全部」复位胶囊（外层 Row 承接背景与边框，避免直接给 Text 加 border 引起基线偏移）
+              // 「全部」复位胶囊（鸿蒙通透中性玻璃选中态，告别蓝底蓝框）
               Row() {
                 Text('全部')
                   .fontSize(AppText.caption)
                   .fontWeight(this.vm.extFilter.length === 0 ? FontWeight.Medium : FontWeight.Regular)
-                  .fontColor(this.vm.extFilter.length === 0 ? AppColor.textEmphasize : AppColor.textSecondary)
+                  .fontColor(this.vm.extFilter.length === 0 ? AppColor.textPrimary : AppColor.textSecondary)
               }
               .padding({ left: 10, right: 10, top: 5, bottom: 5 })
               .borderRadius(AppRadius.pill)
-              .backgroundColor(this.vm.extFilter.length === 0 ? AppColor.select : AppColor.surface)
+              .backgroundColor(this.vm.extFilter.length === 0 ? AppColor.rowSelected : AppColor.subtleSurface)
               .border({
-                width: 0.6,
-                color: this.vm.extFilter.length === 0 ? AppColor.selectBorder : AppColor.cardBorder,
+                width: this.vm.extFilter.length === 0 ? 0.6 : 0,
+                color: AppColor.glassBorder,
               })
+              .hoverEffect(HoverEffect.Highlight)
+              .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
               .onClick(() => {
                 this.onInteract();
                 this.vm.clearExts();
@@ -405,13 +407,13 @@ export struct SearchFilterBar {
                   Text(`.${ext}`)
                     .fontSize(AppText.caption)
                     .fontWeight(this.vm.extFilter.includes(ext) ? FontWeight.Medium : FontWeight.Regular)
-                    .fontColor(this.vm.extFilter.includes(ext) ? AppColor.textEmphasize : AppColor.textSecondary)
+                    .fontColor(this.vm.extFilter.includes(ext) ? AppColor.textPrimary : AppColor.textSecondary)
 
                   if (this.isRemovableCustom(ext)) {
                     Stack() {
                       SymbolGlyph($r('sys.symbol.xmark'))
                         .fontSize(10)
-                        .fontColor([this.vm.extFilter.includes(ext) ? AppColor.textEmphasize : AppColor.textTertiary])
+                        .fontColor([this.vm.extFilter.includes(ext) ? AppColor.iconPrimary : AppColor.textTertiary])
                     }
                     .padding({ left: 4, right: 2, top: 2, bottom: 2 })
                     .onClick(() => {
@@ -422,11 +424,13 @@ export struct SearchFilterBar {
                 }
                 .padding({ left: 10, right: this.isRemovableCustom(ext) ? 8 : 10, top: 5, bottom: 5 })
                 .borderRadius(AppRadius.pill)
-                .backgroundColor(this.vm.extFilter.includes(ext) ? AppColor.select : AppColor.surface)
+                .backgroundColor(this.vm.extFilter.includes(ext) ? AppColor.rowSelected : AppColor.subtleSurface)
                 .border({
-                  width: 0.6,
-                  color: this.vm.extFilter.includes(ext) ? AppColor.selectBorder : AppColor.cardBorder,
+                  width: this.vm.extFilter.includes(ext) ? 0.6 : 0,
+                  color: AppColor.glassBorder,
                 })
+                .hoverEffect(HoverEffect.Highlight)
+                .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
                 .onClick(() => {
                   this.onInteract();
                   this.vm.toggleExt(ext);
@@ -464,10 +468,10 @@ export struct SearchFilterBar {
                   })
               }
               .height(26)
-              .padding({ left: 8, right: 8 })
+              .padding({ left: 9, right: 9 })
               .borderRadius(13)
-              .backgroundColor(AppColor.surface)
-              .border({ width: 0.8, color: AppColor.divider, style: BorderStyle.Dashed })
+              .backgroundColor(AppColor.subtleSurface)
+              .border({ width: 0.5, color: AppColor.cardBorder })
               .onClick(() => {
                 try {
                   this.getUIContext().getFocusController().requestFocus(CUSTOM_EXT_INPUT_ID);
@@ -496,28 +500,28 @@ export struct SearchFilterBar {
         .color(AppColor.divider)
         .flexShrink(0)
 
-      // 条件筛选区（大小 / 时间）：宽窗显示「图标 + 文字」，窄窗优雅收起为纯图标
-      Row({ space: 6 }) {
+      // 条件筛选区（大小 / 时间）：默认无框融入画布，悬停微亮，激活走中性磨砂玻璃 + 主色加粗字
+      Row({ space: 4 }) {
         Row({ space: 5 }) {
           SymbolGlyph($r('sys.symbol.externaldrive'))
             .fontSize(14)
             .renderingStrategy(SymbolRenderingStrategy.MULTIPLE_COLOR)
-            .fontColor(this.vm.activeSizeRaw().length > 0 ? [AppColor.brand, '#60A5FA'] : ['#D97706', '#F59E0B'])
+            .fontColor(['#D97706', '#F59E0B'])
           if (this.showButtonLabels()) {
             Text(this.sizeChipText())
               .fontSize(AppText.caption)
               .fontWeight(this.vm.activeSizeRaw().length > 0 ? FontWeight.Medium : FontWeight.Regular)
-              .fontColor(this.vm.activeSizeRaw().length > 0 ? AppColor.textEmphasize : AppColor.textSecondary)
+              .fontColor(this.vm.activeSizeRaw().length > 0 ? AppColor.textPrimary : AppColor.textSecondary)
               .maxLines(1)
           }
         }
         .height(30)
         .padding({ left: this.showButtonLabels() ? 9 : 8, right: this.showButtonLabels() ? 10 : 8 })
-        .borderRadius(9)
-        .backgroundColor(this.vm.activeSizeRaw().length > 0 ? AppColor.select : AppColor.surface)
+        .borderRadius(8)
+        .backgroundColor(this.vm.activeSizeRaw().length > 0 ? AppColor.rowSelected : Color.Transparent)
         .border({
-          width: this.vm.activeSizeRaw().length > 0 ? 0.8 : 0.6,
-          color: this.vm.activeSizeRaw().length > 0 ? AppColor.selectBorder : AppColor.cardBorder,
+          width: this.vm.activeSizeRaw().length > 0 ? 0.6 : 0,
+          color: AppColor.glassBorder,
         })
         .hoverEffect(HoverEffect.Highlight)
         .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
@@ -544,22 +548,22 @@ export struct SearchFilterBar {
           SymbolGlyph($r('sys.symbol.clock'))
             .fontSize(14)
             .renderingStrategy(SymbolRenderingStrategy.MULTIPLE_COLOR)
-            .fontColor(this.vm.activeDmRaw().length > 0 ? [AppColor.brand, '#60A5FA'] : ['#059669', '#34D399'])
+            .fontColor(['#059669', '#34D399'])
           if (this.showButtonLabels()) {
             Text(this.dmChipText())
               .fontSize(AppText.caption)
               .fontWeight(this.vm.activeDmRaw().length > 0 ? FontWeight.Medium : FontWeight.Regular)
-              .fontColor(this.vm.activeDmRaw().length > 0 ? AppColor.textEmphasize : AppColor.textSecondary)
+              .fontColor(this.vm.activeDmRaw().length > 0 ? AppColor.textPrimary : AppColor.textSecondary)
               .maxLines(1)
           }
         }
         .height(30)
         .padding({ left: this.showButtonLabels() ? 9 : 8, right: this.showButtonLabels() ? 10 : 8 })
-        .borderRadius(9)
-        .backgroundColor(this.vm.activeDmRaw().length > 0 ? AppColor.select : AppColor.surface)
+        .borderRadius(8)
+        .backgroundColor(this.vm.activeDmRaw().length > 0 ? AppColor.rowSelected : Color.Transparent)
         .border({
-          width: this.vm.activeDmRaw().length > 0 ? 0.8 : 0.6,
-          color: this.vm.activeDmRaw().length > 0 ? AppColor.selectBorder : AppColor.cardBorder,
+          width: this.vm.activeDmRaw().length > 0 ? 0.6 : 0,
+          color: AppColor.glassBorder,
         })
         .hoverEffect(HoverEffect.Highlight)
         .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
@@ -586,13 +590,13 @@ export struct SearchFilterBar {
 
       Divider()
         .vertical(true)
-        .height(16)
+        .height(14)
         .strokeWidth(0.5)
         .color(AppColor.divider)
         .flexShrink(0)
 
-      // 视图控制区（排序 + 显示）：宽窗带简洁文字，与筛选区以竖线隔开
-      Row({ space: 6 }) {
+      // 视图控制区（排序 + 显示）：默认无框融入画布，悬停浮现柔和中性底
+      Row({ space: 4 }) {
         Row({ space: 4 }) {
           SymbolGlyph(this.sortFieldSymbol())
             .fontSize(14)
@@ -612,9 +616,8 @@ export struct SearchFilterBar {
         }
         .height(30)
         .padding({ left: 9, right: 8 })
-        .borderRadius(9)
-        .backgroundColor(AppColor.surface)
-        .border({ width: 0.6, color: AppColor.cardBorder })
+        .borderRadius(8)
+        .backgroundColor(Color.Transparent)
         .hoverEffect(HoverEffect.Highlight)
         .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
         .bindMenu(this.sortMenu)
@@ -634,9 +637,8 @@ export struct SearchFilterBar {
         }
         .height(30)
         .padding({ left: this.showButtonLabels() ? 9 : 8, right: this.showButtonLabels() ? 10 : 8 })
-        .borderRadius(9)
-        .backgroundColor(AppColor.surface)
-        .border({ width: 0.6, color: AppColor.cardBorder })
+        .borderRadius(8)
+        .backgroundColor(Color.Transparent)
         .hoverEffect(HoverEffect.Highlight)
         .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
         .bindMenu(this.countMenu)

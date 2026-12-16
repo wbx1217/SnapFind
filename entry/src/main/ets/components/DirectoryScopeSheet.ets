@@ -302,11 +302,13 @@ export struct DirectoryScopeSheet {
     }
     .width(this.sheetWidth)
     .height('100%')
-    .backgroundColor(AppColor.surface)
+    .backgroundBlurStyle(BlurStyle.COMPONENT_ULTRA_THICK, {
+      policy: BlurStyleActivePolicy.ALWAYS_ACTIVE,
+    })
     .borderRadius(16)
-    .border({ width: 0.6, color: AppColor.cardBorder })
+    .border({ width: 0.6, color: AppColor.glassBorder })
     .shadow({
-      radius: 24,
+      radius: 28,
       color: AppColor.sheetShadow,
       offsetX: -4,
       offsetY: 4,

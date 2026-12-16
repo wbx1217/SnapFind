@@ -182,10 +182,11 @@ export struct HelpGuideSheet {
                   Text(item.sample.trim())
                     .fontSize(AppText.caption)
                     .fontWeight(FontWeight.Medium)
-                    .fontColor(AppColor.textEmphasize)
+                    .fontColor(AppColor.textPrimary)
                     .padding({ left: 8, right: 8, top: 4, bottom: 4 })
                     .borderRadius(7)
-                    .backgroundColor(AppColor.select)
+                    .backgroundColor(AppColor.rowSelected)
+                    .border({ width: 0.5, color: AppColor.glassBorder })
                     .flexShrink(0)
 
                   Column({ space: 1 }) {
@@ -257,9 +258,11 @@ export struct HelpGuideSheet {
     }
     .width(this.sheetWidth)
     .height('100%')
-    .borderRadius(AppRadius.card)
-    .backgroundColor(AppColor.pageAlt)
-    .border({ width: 0.8, color: AppColor.cardBorder })
+    .borderRadius(16)
+    .backgroundBlurStyle(BlurStyle.COMPONENT_ULTRA_THICK, {
+      policy: BlurStyleActivePolicy.ALWAYS_ACTIVE,
+    })
+    .border({ width: 0.6, color: AppColor.glassBorder })
     .shadow({ radius: 28, color: AppColor.sheetShadow, offsetX: -4, offsetY: 0 })
     .clip(true)
   }

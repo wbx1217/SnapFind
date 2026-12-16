@@ -189,8 +189,7 @@ export struct PreviewPane {
                 .width(74)
                 .height(74)
                 .borderRadius(20)
-                .backgroundColor(Color.Transparent)
-                .border({ width: 0.8, color: AppColor.cardBorder })
+                .backgroundColor(AppColor.subtleSurface)
 
                 Text(this.item.hit.name)
                   .fontSize(AppText.body)
@@ -203,10 +202,10 @@ export struct PreviewPane {
                 Text(this.extLabelOf(this.item))
                   .fontSize(11)
                   .fontWeight(FontWeight.Medium)
-                  .fontColor(AppColor.textEmphasize)
+                  .fontColor(AppColor.textSecondary)
                   .padding({ left: 10, right: 10, top: 3, bottom: 3 })
                   .borderRadius(10)
-                  .backgroundColor(AppColor.select)
+                  .backgroundColor(AppColor.rowSelected)
               }
               .width('100%')
               .alignItems(HorizontalAlign.Center)
@@ -298,21 +297,22 @@ export struct PreviewPane {
                 }
               })
 
-              // 次主操作「预览」（复用全应用清透品牌微光 + 品牌细边，与主按钮同源且自然次一级）
+              // 次主操作「预览」（鸿蒙通透中性玻璃材质 + 主色加粗字，与主按钮拉开清晰主次层级）
               Row() {
                 Text('预览')
                   .fontSize(AppText.body)
                   .fontWeight(FontWeight.Medium)
-                  .fontColor(AppColor.textEmphasize)
+                  .fontColor(AppColor.textPrimary)
                   .maxLines(1)
               }
               .layoutWeight(2)
               .height(36)
               .borderRadius(10)
               .justifyContent(FlexAlign.Center)
-              .backgroundColor(AppColor.select)
-              .border({ width: 0.6, color: AppColor.selectBorder })
+              .backgroundColor(AppColor.rowSelected)
+              .border({ width: 0.6, color: AppColor.glassBorder })
               .hoverEffect(HoverEffect.Highlight)
+              .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
               .stateStyles({
                 pressed: {
                   .opacity(0.82)

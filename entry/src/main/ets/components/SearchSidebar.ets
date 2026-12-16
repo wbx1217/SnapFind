@@ -80,7 +80,7 @@ export struct SearchSidebar {
                     )
                     .fontColor(
                       (this.treemapMode ? this.treemapRoot === rootPath : this.vm.activeRootPath === rootPath)
-                        ? AppColor.textEmphasize
+                        ? AppColor.textPrimary
                         : AppColor.textSecondary
                     )
                     .maxLines(1)
@@ -94,15 +94,11 @@ export struct SearchSidebar {
                 .accessibilityText(rootPath)
                 .backgroundColor(
                   (this.treemapMode ? this.treemapRoot === rootPath : this.vm.activeRootPath === rootPath)
-                    ? AppColor.select
-                    : (this.hoveredRootPath === rootPath ? AppColor.hover : Color.Transparent)
+                    ? AppColor.rowSelected
+                    : (this.hoveredRootPath === rootPath ? AppColor.rowHover : Color.Transparent)
                 )
-                .border({
-                  width: (this.treemapMode ? this.treemapRoot === rootPath : this.vm.activeRootPath === rootPath)
-                    ? 0.6
-                    : 0,
-                  color: AppColor.selectBorder,
-                })
+                .animation({ duration: 150, curve: Curve.EaseOut })
+                .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.98 })
                 .onHover((isHover: boolean) => {
                   if (isHover) {
                     this.hoveredRootPath = rootPath;
@@ -202,22 +198,20 @@ export struct SearchSidebar {
       Text(cat.label)
         .fontSize(AppText.body)
         .fontWeight(this.isCategoryActive(cat.mask) ? FontWeight.Medium : FontWeight.Regular)
-        .fontColor(this.isCategoryActive(cat.mask) ? AppColor.textEmphasize : AppColor.textPrimary)
+        .fontColor(this.isCategoryActive(cat.mask) ? AppColor.textPrimary : AppColor.textSecondary)
         .layoutWeight(1)
     }
     .width('100%')
-    .height(36)
+    .height(34)
     .padding({ left: AppSpace.sm, right: AppSpace.sm })
-    .borderRadius(10)
+    .borderRadius(8)
     .backgroundColor(
       this.isCategoryActive(cat.mask)
-        ? AppColor.select
-        : (this.hoveredMask === cat.mask ? AppColor.hover : Color.Transparent)
+        ? AppColor.rowSelected
+        : (this.hoveredMask === cat.mask ? AppColor.rowHover : Color.Transparent)
     )
-    .border({
-      width: this.isCategoryActive(cat.mask) ? 0.6 : 0,
-      color: AppColor.selectBorder,
-    })
+    .animation({ duration: 150, curve: Curve.EaseOut })
+    .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.98 })
     .onHover((isHover: boolean) => {
       this.hoveredMask = isHover ? cat.mask : -1;
     })
