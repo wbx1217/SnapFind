@@ -19,8 +19,13 @@ export struct SearchFilterBar {
   @Event onCustomFocusChange: (focused: boolean) => void = (_focused: boolean): void => {};
   @Event onInteract: () => void = (): void => {};
   @Local customInput: string = '';
+  @Local barWidth: number = 680;
   @Local hoverSizeTip: boolean = false;
   @Local hoverDmTip: boolean = false;
+
+  private showButtonLabels(): boolean {
+    return this.barWidth >= 600;
+  }
 
   @Monitor('vm.activeMask')
   onCategoryChanged(): void {
@@ -114,11 +119,11 @@ export struct SearchFilterBar {
     }
     switch (raw) {
       case 'empty': return '空文件';
-      case '<1mb': return '< 1 MB';
-      case '1mb..10mb': return '1 ~ 10 MB';
-      case '10mb..100mb': return '10 ~ 100 MB';
-      case '100mb..1gb': return '100 MB ~ 1 GB';
-      case '>1gb': return '> 1 GB';
+      case '<1mb': return '极小';
+      case '1mb..10mb': return '中等';
+      case '10mb..100mb': return '较大';
+      case '100mb..1gb': return '大型';
+      case '>1gb': return '超大';
       default: return raw.toUpperCase();
     }
   }
@@ -141,13 +146,18 @@ export struct SearchFilterBar {
     }
   }
 
+  private menuTextColor(active: boolean): ResourceColor {
+    return active ? AppColor.textEmphasize : AppColor.textPrimary;
+  }
+
   @Builder
   private sortMenu() {
     Menu() {
       MenuItem({
-        content: '智能相关度',
+        content: '最相关',
         symbolEndIcon: this.checkIcon(this.vm.sortOrder.field === SORT_RELEVANCE),
       })
+        .contentFontColor(this.menuTextColor(this.vm.sortOrder.field === SORT_RELEVANCE))
         .onClick(() => {
           this.onInteract();
           this.vm.onSortChanged(SORT_RELEVANCE);
@@ -159,6 +169,7 @@ export struct SearchFilterBar {
           : undefined,
         symbolEndIcon: this.checkIcon(this.vm.sortOrder.field === SORT_MTIME),
       })
+        .contentFontColor(this.menuTextColor(this.vm.sortOrder.field === SORT_MTIME))
         .onClick(() => {
           this.onInteract();
           this.vm.onSortChanged(SORT_MTIME);
@@ -170,6 +181,7 @@ export struct SearchFilterBar {
           : undefined,
         symbolEndIcon: this.checkIcon(this.vm.sortOrder.field === SORT_NAME),
       })
+        .contentFontColor(this.menuTextColor(this.vm.sortOrder.field === SORT_NAME))
         .onClick(() => {
           this.onInteract();
           this.vm.onSortChanged(SORT_NAME);
@@ -181,6 +193,7 @@ export struct SearchFilterBar {
           : undefined,
         symbolEndIcon: this.checkIcon(this.vm.sortOrder.field === SORT_SIZE),
       })
+        .contentFontColor(this.menuTextColor(this.vm.sortOrder.field === SORT_SIZE))
         .onClick(() => {
           this.onInteract();
           this.vm.onSortChanged(SORT_SIZE);
@@ -190,11 +203,13 @@ export struct SearchFilterBar {
           content: '常用度加权',
           symbolEndIcon: this.checkIcon(this.vm.frecencyEnabled),
         })
+          .contentFontColor(this.menuTextColor(this.vm.frecencyEnabled))
           .onClick(() => {
             this.onInteract();
             this.vm.toggleFrecencyEnabled();
           })
         MenuItem({ content: '清空使用记录' })
+          .contentFontColor(AppColor.textSecondary)
           .onClick(() => {
             this.onInteract();
             this.vm.clearFrecencyHistory();
@@ -210,54 +225,67 @@ export struct SearchFilterBar {
         content: '不限',
         symbolEndIcon: this.checkIcon(this.vm.activeSizeRaw().length === 0),
       })
+        .contentFontColor(this.menuTextColor(this.vm.activeSizeRaw().length === 0))
         .onClick(() => {
           this.onInteract();
           this.vm.setSizeToken(null);
         })
       MenuItem({
         content: '空文件',
+        labelInfo: '0 B',
         symbolEndIcon: this.checkIcon(this.vm.activeSizeRaw() === 'empty'),
       })
+        .contentFontColor(this.menuTextColor(this.vm.activeSizeRaw() === 'empty'))
         .onClick(() => {
           this.onInteract();
           this.vm.setSizeToken('empty');
         })
       MenuItem({
-        content: '< 1 MB',
+        content: '极小',
+        labelInfo: '1 MB 内',
         symbolEndIcon: this.checkIcon(this.vm.activeSizeRaw() === '<1mb'),
       })
+        .contentFontColor(this.menuTextColor(this.vm.activeSizeRaw() === '<1mb'))
         .onClick(() => {
           this.onInteract();
           this.vm.setSizeToken('<1mb');
         })
       MenuItem({
-        content: '1 ~ 10 MB',
+        content: '中等',
+        labelInfo: '1–10 MB',
         symbolEndIcon: this.checkIcon(this.vm.activeSizeRaw() === '1mb..10mb'),
       })
+        .contentFontColor(this.menuTextColor(this.vm.activeSizeRaw() === '1mb..10mb'))
         .onClick(() => {
           this.onInteract();
           this.vm.setSizeToken('1mb..10mb');
         })
       MenuItem({
-        content: '10 ~ 100 MB',
+        content: '较大',
+        labelInfo: '10–100 MB',
         symbolEndIcon: this.checkIcon(this.vm.activeSizeRaw() === '10mb..100mb'),
       })
+        .contentFontColor(this.menuTextColor(this.vm.activeSizeRaw() === '10mb..100mb'))
         .onClick(() => {
           this.onInteract();
           this.vm.setSizeToken('10mb..100mb');
         })
       MenuItem({
-        content: '100 MB ~ 1 GB',
+        content: '大型',
+        labelInfo: '100 MB–1 GB',
         symbolEndIcon: this.checkIcon(this.vm.activeSizeRaw() === '100mb..1gb'),
       })
+        .contentFontColor(this.menuTextColor(this.vm.activeSizeRaw() === '100mb..1gb'))
         .onClick(() => {
           this.onInteract();
           this.vm.setSizeToken('100mb..1gb');
         })
       MenuItem({
-        content: '> 1 GB',
+        content: '超大',
+        labelInfo: '1 GB 以上',
         symbolEndIcon: this.checkIcon(this.vm.activeSizeRaw() === '>1gb'),
       })
+        .contentFontColor(this.menuTextColor(this.vm.activeSizeRaw() === '>1gb'))
         .onClick(() => {
           this.onInteract();
           this.vm.setSizeToken('>1gb');
@@ -272,6 +300,7 @@ export struct SearchFilterBar {
         content: '不限',
         symbolEndIcon: this.checkIcon(this.vm.activeDmRaw().length === 0),
       })
+        .contentFontColor(this.menuTextColor(this.vm.activeDmRaw().length === 0))
         .onClick(() => {
           this.onInteract();
           this.vm.setDmToken(null);
@@ -280,6 +309,7 @@ export struct SearchFilterBar {
         content: '今天',
         symbolEndIcon: this.checkIcon(this.vm.activeDmRaw() === 'today' || this.vm.activeDmRaw() === '今天'),
       })
+        .contentFontColor(this.menuTextColor(this.vm.activeDmRaw() === 'today' || this.vm.activeDmRaw() === '今天'))
         .onClick(() => {
           this.onInteract();
           this.vm.setDmToken('today');
@@ -288,6 +318,7 @@ export struct SearchFilterBar {
         content: '近 7 天',
         symbolEndIcon: this.checkIcon(this.vm.activeDmRaw() === '7d'),
       })
+        .contentFontColor(this.menuTextColor(this.vm.activeDmRaw() === '7d'))
         .onClick(() => {
           this.onInteract();
           this.vm.setDmToken('7d');
@@ -296,6 +327,7 @@ export struct SearchFilterBar {
         content: '近 30 天',
         symbolEndIcon: this.checkIcon(this.vm.activeDmRaw() === '30d'),
       })
+        .contentFontColor(this.menuTextColor(this.vm.activeDmRaw() === '30d'))
         .onClick(() => {
           this.onInteract();
           this.vm.setDmToken('30d');
@@ -304,6 +336,7 @@ export struct SearchFilterBar {
         content: '今年',
         symbolEndIcon: this.checkIcon(this.vm.activeDmRaw() === 'thisyear' || this.vm.activeDmRaw() === '今年'),
       })
+        .contentFontColor(this.menuTextColor(this.vm.activeDmRaw() === 'thisyear' || this.vm.activeDmRaw() === '今年'))
         .onClick(() => {
           this.onInteract();
           this.vm.setDmToken('thisyear');
@@ -314,12 +347,13 @@ export struct SearchFilterBar {
   @Builder
   private countMenu() {
     Menu() {
-      MenuItemGroup({ header: '显示数量' }) {
+      MenuItemGroup({ header: '每页显示' }) {
         ForEach(DISPLAY_COUNT_OPTIONS, (n: number) => {
           MenuItem({
-            content: `${n}`,
+            content: `${n} 条`,
             symbolEndIcon: this.checkIcon(this.vm.displayCount === n),
           })
+            .contentFontColor(this.menuTextColor(this.vm.displayCount === n))
             .onClick(() => {
               this.onInteract();
               this.vm.onDisplayCountChanged(n);
@@ -462,26 +496,33 @@ export struct SearchFilterBar {
         .color(AppColor.divider)
         .flexShrink(0)
 
-      // 条件筛选区（大小 / 时间）：纯语义彩色图标按钮，与右侧排序/数量风格统一并以竖线隔开
+      // 条件筛选区（大小 / 时间）：宽窗显示「图标 + 文字」，窄窗优雅收起为纯图标
       Row({ space: 6 }) {
-        Stack() {
+        Row({ space: 5 }) {
           SymbolGlyph($r('sys.symbol.externaldrive'))
-            .fontSize(15)
+            .fontSize(14)
             .renderingStrategy(SymbolRenderingStrategy.MULTIPLE_COLOR)
-            .fontColor(['#D97706', '#F59E0B'])
+            .fontColor(this.vm.activeSizeRaw().length > 0 ? [AppColor.brand, '#60A5FA'] : ['#D97706', '#F59E0B'])
+          if (this.showButtonLabels()) {
+            Text(this.sizeChipText())
+              .fontSize(AppText.caption)
+              .fontWeight(this.vm.activeSizeRaw().length > 0 ? FontWeight.Medium : FontWeight.Regular)
+              .fontColor(this.vm.activeSizeRaw().length > 0 ? AppColor.textEmphasize : AppColor.textSecondary)
+              .maxLines(1)
+          }
         }
-        .width(30)
         .height(30)
+        .padding({ left: this.showButtonLabels() ? 9 : 8, right: this.showButtonLabels() ? 10 : 8 })
         .borderRadius(9)
         .backgroundColor(this.vm.activeSizeRaw().length > 0 ? AppColor.select : AppColor.surface)
         .border({
-          width: this.vm.activeSizeRaw().length > 0 ? 0.8 : 0.5,
+          width: this.vm.activeSizeRaw().length > 0 ? 0.8 : 0.6,
           color: this.vm.activeSizeRaw().length > 0 ? AppColor.selectBorder : AppColor.cardBorder,
         })
         .hoverEffect(HoverEffect.Highlight)
-        .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.92 })
+        .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
         .onHover((isHover: boolean) => {
-          this.hoverSizeTip = isHover;
+          this.hoverSizeTip = isHover && !this.showButtonLabels();
         })
         .bindPopup(this.hoverSizeTip, {
           message: this.vm.activeSizeRaw().length > 0 ? `大小: ${this.sizeChipText()}` : '按大小筛选',
@@ -499,24 +540,31 @@ export struct SearchFilterBar {
         .bindMenu(this.sizeFilterMenu)
         .accessibilityText('按大小筛选')
 
-        Stack() {
+        Row({ space: 5 }) {
           SymbolGlyph($r('sys.symbol.clock'))
-            .fontSize(15)
+            .fontSize(14)
             .renderingStrategy(SymbolRenderingStrategy.MULTIPLE_COLOR)
-            .fontColor(['#059669', '#34D399'])
+            .fontColor(this.vm.activeDmRaw().length > 0 ? [AppColor.brand, '#60A5FA'] : ['#059669', '#34D399'])
+          if (this.showButtonLabels()) {
+            Text(this.dmChipText())
+              .fontSize(AppText.caption)
+              .fontWeight(this.vm.activeDmRaw().length > 0 ? FontWeight.Medium : FontWeight.Regular)
+              .fontColor(this.vm.activeDmRaw().length > 0 ? AppColor.textEmphasize : AppColor.textSecondary)
+              .maxLines(1)
+          }
         }
-        .width(30)
         .height(30)
+        .padding({ left: this.showButtonLabels() ? 9 : 8, right: this.showButtonLabels() ? 10 : 8 })
         .borderRadius(9)
         .backgroundColor(this.vm.activeDmRaw().length > 0 ? AppColor.select : AppColor.surface)
         .border({
-          width: this.vm.activeDmRaw().length > 0 ? 0.8 : 0.5,
+          width: this.vm.activeDmRaw().length > 0 ? 0.8 : 0.6,
           color: this.vm.activeDmRaw().length > 0 ? AppColor.selectBorder : AppColor.cardBorder,
         })
         .hoverEffect(HoverEffect.Highlight)
-        .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.92 })
+        .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
         .onHover((isHover: boolean) => {
-          this.hoverDmTip = isHover;
+          this.hoverDmTip = isHover && !this.showButtonLabels();
         })
         .bindPopup(this.hoverDmTip, {
           message: this.vm.activeDmRaw().length > 0 ? `时间: ${this.dmChipText()}` : '按修改时间筛选',
@@ -543,17 +591,22 @@ export struct SearchFilterBar {
         .color(AppColor.divider)
         .flexShrink(0)
 
-      // 视图控制区（排序 + 显示数量）：与筛选区以竖线隔开
+      // 视图控制区（排序 + 显示）：宽窗带简洁文字，与筛选区以竖线隔开
       Row({ space: 6 }) {
-        // 排序按钮：语义主图标（星星/时钟/文字/容量）+ 升降序箭头（上/下）
-        Row({ space: 3 }) {
+        Row({ space: 4 }) {
           SymbolGlyph(this.sortFieldSymbol())
-            .fontSize(15)
+            .fontSize(14)
             .renderingStrategy(SymbolRenderingStrategy.MULTIPLE_COLOR)
             .fontColor(this.sortFieldColors())
             .symbolEffect(new ReplaceSymbolEffect(EffectScope.WHOLE), this.vm.sortOrder.field)
+          if (this.showButtonLabels()) {
+            Text('排序')
+              .fontSize(AppText.caption)
+              .fontColor(AppColor.textSecondary)
+              .maxLines(1)
+          }
           SymbolGlyph(this.sortDirectionSymbol())
-            .fontSize(12)
+            .fontSize(11)
             .fontColor([AppColor.iconSecondary])
             .symbolEffect(new ReplaceSymbolEffect(EffectScope.WHOLE), this.vm.sortOrder.asc ? 1 : 0)
         }
@@ -561,24 +614,33 @@ export struct SearchFilterBar {
         .padding({ left: 9, right: 8 })
         .borderRadius(9)
         .backgroundColor(AppColor.surface)
-        .border({ width: 0.5, color: AppColor.cardBorder })
+        .border({ width: 0.6, color: AppColor.cardBorder })
         .hoverEffect(HoverEffect.Highlight)
+        .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
         .bindMenu(this.sortMenu)
+        .accessibilityText('排序方式')
 
-        // 显示数量按钮：语义列表图标，点击弹出中文数量选择菜单
-        Stack() {
+        Row({ space: 5 }) {
           SymbolGlyph($r('sys.symbol.list_bullet'))
-            .fontSize(15)
+            .fontSize(14)
             .renderingStrategy(SymbolRenderingStrategy.MULTIPLE_COLOR)
             .fontColor(['#0284C7', '#38BDF8'])
+          if (this.showButtonLabels()) {
+            Text('显示')
+              .fontSize(AppText.caption)
+              .fontColor(AppColor.textSecondary)
+              .maxLines(1)
+          }
         }
-        .width(30)
         .height(30)
+        .padding({ left: this.showButtonLabels() ? 9 : 8, right: this.showButtonLabels() ? 10 : 8 })
         .borderRadius(9)
         .backgroundColor(AppColor.surface)
-        .border({ width: 0.5, color: AppColor.cardBorder })
+        .border({ width: 0.6, color: AppColor.cardBorder })
         .hoverEffect(HoverEffect.Highlight)
+        .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
         .bindMenu(this.countMenu)
+        .accessibilityText('每页显示数量')
       }
       .flexShrink(0)
     }
@@ -586,5 +648,11 @@ export struct SearchFilterBar {
     .height(38)
     .padding({ left: 4, right: 4 })
     .alignItems(VerticalAlign.Center)
+    .onAreaChange((_oldArea: Area, newArea: Area) => {
+      const w: number = Number(newArea.width);
+      if (w > 0 && Math.abs(w - this.barWidth) >= 2) {
+        this.barWidth = w;
+      }
+    })
   }
 }

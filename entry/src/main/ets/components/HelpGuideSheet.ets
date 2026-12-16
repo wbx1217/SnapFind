@@ -1,0 +1,266 @@
+import { AppColor, AppRadius, AppSpace, AppText } from '../common/theme/AppTheme';
+
+interface FeatureGuideItem {
+  title: string;
+  desc: string;
+  icon: Resource;
+  colors: ResourceColor[];
+}
+
+interface SyntaxGuideItem {
+  sample: string;
+  title: string;
+  desc: string;
+}
+
+interface ShortcutGuideItem {
+  keys: string;
+  label: string;
+}
+
+const FEATURE_ITEMS: FeatureGuideItem[] = [
+  {
+    title: '拼音直搜',
+    desc: '不切输入法也能搜中文，支持全拼、首字母与常见多音字，命中汉字自动高亮。',
+    icon: $r('sys.symbol.textformat'),
+    colors: ['#0A59F7', '#38BDF8'],
+  },
+  {
+    title: '拼写容错',
+    desc: '少打字或轻微拼错时，列表底部会安静提供相似结果兜底，无精确命中时自动展开。',
+    icon: $r('sys.symbol.magnifyingglass'),
+    colors: ['#7C3AED', '#A78BFA'],
+  },
+  {
+    title: '常用优先',
+    desc: '经常打开或预览的文件会自动越搜越靠前，可在筛选栏「排序」中随时开关或清空记录。',
+    icon: $r('sys.symbol.star'),
+    colors: ['#D97706', '#F59E0B'],
+  },
+  {
+    title: '空间分布',
+    desc: '顶部切换到「空间分布」，用面积透视各目录磁盘占用，支持滚轮缩放与逐层下钻。',
+    icon: $r('sys.symbol.externaldrive'),
+    colors: ['#059669', '#34D399'],
+  },
+];
+
+const SYNTAX_ITEMS: SyntaxGuideItem[] = [
+  { sample: 'ext:pdf ', title: '按后缀', desc: '限定扩展名，也支持 *.png 写法' },
+  { sample: 'size:>100mb ', title: '按大小', desc: '支持 empty、1mb..10mb、>1gb' },
+  { sample: 'dm:7d ', title: '按时间', desc: '支持 今天、7d、30d、今年' },
+  { sample: '文档/报告', title: '按路径', desc: '用斜杠限定父目录关键词' },
+  { sample: "'report", title: '精确字面', desc: '前置单引号，关闭相似结果兜底' },
+];
+
+const SHORTCUT_ITEMS: ShortcutGuideItem[] = [
+  { keys: 'Ctrl + F', label: '聚焦搜索框' },
+  { keys: '↑ / ↓', label: '上下选择文件' },
+  { keys: 'Enter', label: '打开选中项' },
+  { keys: 'Space', label: '快速预览文件' },
+  { keys: 'Ctrl + K', label: '打开快捷动作' },
+  { keys: 'Ctrl + Shift + C', label: '复制完整路径' },
+  { keys: 'Esc', label: '逐级清空条件' },
+  { keys: 'Backspace', label: '空框移除胶囊' },
+];
+
+/**
+ * 苹果简洁风「使用指南与功能介绍」右侧浮层抽屉：
+ * 面向普通用户清晰展示核心搜索能力，同时为进阶用户提供可一键试用的语法速查与桌面快捷键。
+ */
+@ComponentV2
+export struct HelpGuideSheet {
+  @Param sheetWidth: number = 460;
+  @Event onClose: () => void = (): void => {};
+  @Event onTrySyntax: (sample: string) => void = (_sample: string): void => {};
+
+  @Builder
+  private sectionTitle(text: string) {
+    Text(text)
+      .fontSize(AppText.caption)
+      .fontWeight(FontWeight.Medium)
+      .fontColor(AppColor.textSecondary)
+      .margin({ bottom: 8 })
+  }
+
+  build() {
+    Column() {
+      // 顶栏：标题 + 关闭按钮
+      Row() {
+        Column({ space: 2 }) {
+          Text('使用指南')
+            .fontSize(AppText.title)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(AppColor.textPrimary)
+          Text('搜索模式、进阶语法与桌面快捷键一览')
+            .fontSize(AppText.caption)
+            .fontColor(AppColor.textSecondary)
+        }
+        .alignItems(HorizontalAlign.Start)
+        .layoutWeight(1)
+
+        Stack() {
+          SymbolGlyph($r('sys.symbol.xmark'))
+            .fontSize(14)
+            .fontColor([AppColor.iconSecondary])
+        }
+        .width(30)
+        .height(30)
+        .borderRadius(15)
+        .backgroundColor(AppColor.subtleSurface)
+        .hoverEffect(HoverEffect.Highlight)
+        .accessibilityText('关闭使用指南')
+        .onClick(() => {
+          this.onClose();
+        })
+      }
+      .width('100%')
+      .padding({ left: AppSpace.lg, right: AppSpace.lg, top: AppSpace.lg, bottom: AppSpace.md })
+
+      Divider().color(AppColor.divider).strokeWidth(0.5)
+
+      Scroll() {
+        Column({ space: AppSpace.lg }) {
+          // 1. 核心能力
+          Column() {
+            this.sectionTitle('核心能力')
+            Column({ space: 8 }) {
+              ForEach(FEATURE_ITEMS, (item: FeatureGuideItem) => {
+                Row({ space: 12 }) {
+                  Stack() {
+                    SymbolGlyph(item.icon)
+                      .fontSize(16)
+                      .renderingStrategy(SymbolRenderingStrategy.MULTIPLE_COLOR)
+                      .fontColor(item.colors)
+                  }
+                  .width(34)
+                  .height(34)
+                  .borderRadius(9)
+                  .backgroundColor(AppColor.subtleSurface)
+                  .flexShrink(0)
+
+                  Column({ space: 3 }) {
+                    Text(item.title)
+                      .fontSize(AppText.body)
+                      .fontWeight(FontWeight.Medium)
+                      .fontColor(AppColor.textPrimary)
+                    Text(item.desc)
+                      .fontSize(AppText.caption)
+                      .fontColor(AppColor.textSecondary)
+                      .lineHeight(18)
+                  }
+                  .alignItems(HorizontalAlign.Start)
+                  .layoutWeight(1)
+                }
+                .width('100%')
+                .padding(12)
+                .borderRadius(AppRadius.card)
+                .backgroundColor(AppColor.surface)
+                .border({ width: 0.6, color: AppColor.cardBorder })
+                .alignItems(VerticalAlign.Top)
+              }, (item: FeatureGuideItem): string => item.title)
+            }
+          }
+          .width('100%')
+          .alignItems(HorizontalAlign.Start)
+
+          // 2. 进阶语法（点击示例可直接填入搜索框试用）
+          Column() {
+            Row() {
+              this.sectionTitle('进阶搜索语法')
+              Blank()
+              Text('点击示例即可试用')
+                .fontSize(AppText.micro)
+                .fontColor(AppColor.textTertiary)
+                .margin({ bottom: 8 })
+            }
+            .width('100%')
+
+            Column({ space: 6 }) {
+              ForEach(SYNTAX_ITEMS, (item: SyntaxGuideItem) => {
+                Row({ space: 10 }) {
+                  Text(item.sample.trim())
+                    .fontSize(AppText.caption)
+                    .fontWeight(FontWeight.Medium)
+                    .fontColor(AppColor.textEmphasize)
+                    .padding({ left: 8, right: 8, top: 4, bottom: 4 })
+                    .borderRadius(7)
+                    .backgroundColor(AppColor.select)
+                    .flexShrink(0)
+
+                  Column({ space: 1 }) {
+                    Text(item.title)
+                      .fontSize(AppText.caption)
+                      .fontWeight(FontWeight.Medium)
+                      .fontColor(AppColor.textPrimary)
+                    Text(item.desc)
+                      .fontSize(AppText.micro)
+                      .fontColor(AppColor.textSecondary)
+                  }
+                  .alignItems(HorizontalAlign.Start)
+                  .layoutWeight(1)
+
+                  SymbolGlyph($r('sys.symbol.chevron_right'))
+                    .fontSize(12)
+                    .fontColor([AppColor.iconSecondary])
+                }
+                .width('100%')
+                .padding({ left: 10, right: 12, top: 8, bottom: 8 })
+                .borderRadius(10)
+                .backgroundColor(AppColor.surface)
+                .border({ width: 0.6, color: AppColor.cardBorder })
+                .hoverEffect(HoverEffect.Highlight)
+                .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.98 })
+                .onClick(() => {
+                  this.onTrySyntax(item.sample);
+                })
+              }, (item: SyntaxGuideItem): string => item.title)
+            }
+          }
+          .width('100%')
+          .alignItems(HorizontalAlign.Start)
+
+          // 3. 桌面快捷键
+          Column() {
+            this.sectionTitle('桌面快捷键')
+            Column({ space: 6 }) {
+              ForEach(SHORTCUT_ITEMS, (item: ShortcutGuideItem) => {
+                Row() {
+                  Text(item.label)
+                    .fontSize(AppText.caption)
+                    .fontColor(AppColor.textPrimary)
+                    .layoutWeight(1)
+                  Text(item.keys)
+                    .fontSize(AppText.micro)
+                    .fontWeight(FontWeight.Medium)
+                    .fontColor(AppColor.textSecondary)
+                    .padding({ left: 8, right: 8, top: 3, bottom: 3 })
+                    .borderRadius(6)
+                    .backgroundColor(AppColor.subtleSurface)
+                    .border({ width: 0.5, color: AppColor.cardBorder })
+                }
+                .width('100%')
+                .padding({ left: 12, right: 12, top: 7, bottom: 7 })
+                .borderRadius(9)
+                .backgroundColor(AppColor.surface)
+                .border({ width: 0.5, color: AppColor.cardBorder })
+              }, (item: ShortcutGuideItem): string => item.keys)
+            }
+          }
+          .width('100%')
+          .alignItems(HorizontalAlign.Start)
+        }
+        .padding({ left: AppSpace.lg, right: AppSpace.lg, top: AppSpace.md, bottom: AppSpace.xl })
+      }
+      .layoutWeight(1)
+      .scrollBar(BarState.Auto)
+    }
+    .width(this.sheetWidth)
+    .height('100%')
+    .borderRadius(AppRadius.card)
+    .backgroundColor(AppColor.pageAlt)
+    .border({ width: 0.8, color: AppColor.cardBorder })
+    .shadow({ radius: 28, color: AppColor.sheetShadow, offsetX: -4, offsetY: 0 })
+    .clip(true)
+  }
+}

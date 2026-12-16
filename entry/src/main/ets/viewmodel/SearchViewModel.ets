@@ -462,25 +462,17 @@ export class SearchViewModel {
 
   /**
    * 切换左侧智能分类：
-   * - 再次点击当前已选中的非「全部」分类 → 取消选中，直接回到「全部文件」；
-   * - 切换到新分类时一律清空上一个分类的已选后缀，避免残留不可见的幽灵过滤；
-   * - 重复点击「全部文件」且已有后缀过滤时，复位清空后缀；无后缀过滤则跳过无谓重查。
+   * - 再次点击当前已选中分类时保持在当前分类（若已有后缀过滤则复位清空后缀，否则无操作）；
+   * - 切换到新分类时一律清空上一个分类的已选后缀，避免残留不可见的幽灵过滤。
    */
   onFilterChanged(mask: number): void {
-    const sameCategory: boolean = this.activeMask === mask;
-    if (sameCategory) {
-      if (mask !== KIND_ALL) {
-        this.activeMask = KIND_ALL;
-        this.extFilter = [];
-        if (this.queryTokens.some((t) => t.facet === 'type' || t.facet === 'ext')) {
-          this.queryTokens = this.queryTokens.filter((t) => t.facet !== 'type' && t.facet !== 'ext');
-        }
-        this.doSearch(true);
-        return;
-      }
+    if (this.activeMask === mask) {
       if (this.extFilter.length === 0) {
         return;
       }
+      this.extFilter = [];
+      this.doSearch(true);
+      return;
     }
     this.activeMask = mask;
     if (this.extFilter.length > 0) {

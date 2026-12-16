@@ -12,6 +12,7 @@ import { scanRootLabel } from '../common/util/FileKindIcon';
 import { QueryToken, shouldCollapseTokens, shouldPopTokenOnBackspace } from '../domain/QueryTokens';
 import { Breadcrumb, buildBreadcrumbs, parentPathOf } from '../domain/TreemapViewport';
 import { DirectoryScopeSheet } from '../components/DirectoryScopeSheet';
+import { HelpGuideSheet } from '../components/HelpGuideSheet';
 import { IndexStatusPill } from '../components/IndexStatusPill';
 import { PreviewPane } from '../components/PreviewPane';
 import { ResultList } from '../components/ResultList';
@@ -69,6 +70,7 @@ struct Index {
   @Local viewMode: number = 0;
   @Local windowWidth: number = 1080;
   @Local showScopeSheet: boolean = false;
+  @Local showHelpSheet: boolean = false;
   @Local scopeInitialSetup: boolean = false;
   @Local scopeCloseToken: number = 0;
   private listScroller: Scroller = new Scroller();
@@ -323,7 +325,7 @@ struct Index {
    * （如 Ctrl+C/V/A/X/Z、Shift+↑/↓、Ctrl+Space、Logo+↑/↓ 等），避免与系统或编辑快捷键冲突。
    */
   private handleSearchPreImeKey(event: KeyEvent): boolean {
-    if (event.type !== KeyType.Down || this.showScopeSheet || this.showQuickActions) {
+    if (event.type !== KeyType.Down || this.showScopeSheet || this.showHelpSheet || this.showQuickActions) {
       return false;
     }
 
@@ -481,6 +483,15 @@ struct Index {
         event.stopPropagation();
       } else if (noModifier && (event.keyCode === KeyCode.KEYCODE_ENTER || event.keyCode === KeyCode.KEYCODE_NUMPAD_ENTER)) {
         this.runQuickAction(this.quickActionIndex);
+        event.stopPropagation();
+      }
+      return;
+    }
+
+    // 右侧使用指南抽屉打开时，仅无修饰键 Esc 关闭。
+    if (this.showHelpSheet) {
+      if (noModifier && event.keyCode === KeyCode.KEYCODE_ESCAPE) {
+        this.closeHelpSheet();
         event.stopPropagation();
       }
       return;
@@ -815,44 +826,86 @@ struct Index {
     }
   }
 
-  /** 顶栏左侧的视图切换胶囊：宽窗用全称，窄窗缩写，总宽仍由 topbarLeftWidth 决定。 */
+  private openHelpSheet(): void {
+    this.focusWorkspace();
+    this.getUIContext().animateTo({ duration: 240, curve: Curve.Friction }, () => {
+      this.showHelpSheet = true;
+    });
+  }
+
+  private closeHelpSheet(): void {
+    this.getUIContext().animateTo({ duration: 220, curve: Curve.Friction }, () => {
+      this.showHelpSheet = false;
+    });
+  }
+
+  private trySyntaxFromGuide(sample: string): void {
+    this.closeHelpSheet();
+    if (this.viewMode !== 0) {
+      this.switchViewMode(0);
+    }
+    this.vm.onQueryChanged(sample);
+    this.focusSearch();
+  }
+
+  private modeSegWidth(): number {
+    return this.windowWidth >= BP_WIDE ? 64 : 44;
+  }
+
+  /** 顶栏左侧 macOS 风格滑动分段开关：通透浅底 + 悬浮白色胶囊滑块平滑左右移动。 */
   @Builder
   private modeSwitch() {
-    Row() {
-      Row() {
-        Text(this.windowWidth >= BP_WIDE ? '搜索列表' : '列表')
-          .fontSize(AppText.micro)
-          .fontWeight(this.viewMode === 0 ? FontWeight.Medium : FontWeight.Regular)
-          .fontColor(this.viewMode === 0 ? AppColor.textEmphasize : AppColor.textSecondary)
-          .maxLines(1)
-      }
-      .height(28)
-      .padding({ left: 9, right: 9 })
-      .borderRadius(AppRadius.pill)
-      .backgroundColor(this.viewMode === 0 ? AppColor.select : Color.Transparent)
-      .onClick(() => {
-        this.switchViewMode(0);
-      })
+    Stack({ alignContent: Alignment.Start }) {
+      // 底层滑动胶囊滑块
+      Row()
+        .width(this.modeSegWidth())
+        .height(28)
+        .borderRadius(AppRadius.pill)
+        .backgroundColor(AppColor.surface)
+        .border({ width: 0.5, color: AppColor.cardBorder })
+        .shadow({ radius: 6, color: '#14000000', offsetX: 0, offsetY: 1 })
+        .translate({ x: this.viewMode === 1 ? this.modeSegWidth() : 0 })
+        .animation({ duration: 240, curve: Curve.Friction })
 
+      // 前景两个等宽点击项
       Row() {
-        Text(this.windowWidth >= BP_WIDE ? '空间分布' : '空间')
-          .fontSize(AppText.micro)
-          .fontWeight(this.viewMode === 1 ? FontWeight.Medium : FontWeight.Regular)
-          .fontColor(this.viewMode === 1 ? AppColor.textEmphasize : AppColor.textSecondary)
-          .maxLines(1)
+        Row() {
+          Text(this.windowWidth >= BP_WIDE ? '搜索列表' : '列表')
+            .fontSize(AppText.micro)
+            .fontWeight(this.viewMode === 0 ? FontWeight.Medium : FontWeight.Regular)
+            .fontColor(this.viewMode === 0 ? AppColor.textPrimary : AppColor.textSecondary)
+            .maxLines(1)
+            .animation({ duration: 180, curve: Curve.EaseOut })
+        }
+        .width(this.modeSegWidth())
+        .height(28)
+        .justifyContent(FlexAlign.Center)
+        .borderRadius(AppRadius.pill)
+        .onClick(() => {
+          this.switchViewMode(0);
+        })
+
+        Row() {
+          Text(this.windowWidth >= BP_WIDE ? '空间分布' : '空间')
+            .fontSize(AppText.micro)
+            .fontWeight(this.viewMode === 1 ? FontWeight.Medium : FontWeight.Regular)
+            .fontColor(this.viewMode === 1 ? AppColor.textPrimary : AppColor.textSecondary)
+            .maxLines(1)
+            .animation({ duration: 180, curve: Curve.EaseOut })
+        }
+        .width(this.modeSegWidth())
+        .height(28)
+        .justifyContent(FlexAlign.Center)
+        .borderRadius(AppRadius.pill)
+        .onClick(() => {
+          this.switchViewMode(1);
+        })
       }
-      .height(28)
-      .padding({ left: 9, right: 9 })
-      .borderRadius(AppRadius.pill)
-      .backgroundColor(this.viewMode === 1 ? AppColor.select : Color.Transparent)
-      .onClick(() => {
-        this.switchViewMode(1);
-      })
     }
     .height(32)
     .padding(2)
     .borderRadius(AppRadius.pill)
-    .backgroundColor(AppColor.fill)
+    .backgroundColor(AppColor.subtleSurface)
     .border({ width: 0.6, color: AppColor.cardBorder })
   }
 
@@ -873,9 +926,9 @@ struct Index {
             this.openDirectory();
           },
           onTreemapCategory: (mask: number) => {
-            const next: number = mask === KIND_ALL ? KIND_ALL
-              : (this.treemapVm.categoryMask === mask ? KIND_ALL : mask);
-            this.treemapVm.onCategoryChanged(next);
+            if (this.treemapVm.categoryMask !== mask) {
+              this.treemapVm.onCategoryChanged(mask);
+            }
             this.focusWorkspace();
           },
           onTreemapRoot: (path: string) => {
@@ -1269,8 +1322,8 @@ struct Index {
               TextInput({
                 text: this.vm.query,
                 placeholder: this.viewMode === 1
-                  ? '在空间分布中过滤高亮...'
-                  : '搜索文件名或输入 ext:pdf size:>10mb dm:7d…',
+                  ? '在空间分布中筛选…'
+                  : '搜索文件名、拼音或目录…',
                 controller: this.searchController,
               })
                 .id(MAIN_SEARCH_ID)
@@ -1449,6 +1502,31 @@ struct Index {
             .onClick(() => {
               this.openDirectory();
             })
+
+            // 使用指南与进阶语法入口
+            Stack() {
+              SymbolGlyph($r('sys.symbol.questionmark_circle'))
+                .fontSize(15)
+                .fontColor([this.showHelpSheet ? AppColor.brand : AppColor.iconSecondary])
+            }
+            .width(32)
+            .height(32)
+            .borderRadius(10)
+            .accessibilityText('使用指南与搜索技巧')
+            .backgroundColor(this.showHelpSheet ? AppColor.select : AppColor.surface)
+            .border({
+              width: 0.6,
+              color: this.showHelpSheet ? AppColor.selectBorder : AppColor.cardBorder,
+            })
+            .hoverEffect(HoverEffect.Highlight)
+            .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
+            .onClick(() => {
+              if (this.showHelpSheet) {
+                this.closeHelpSheet();
+              } else {
+                this.openHelpSheet();
+              }
+            })
           }
           .justifyContent(FlexAlign.End)
         }
@@ -1549,6 +1627,40 @@ struct Index {
               },
               onSaved: () => {
                 this.handleDirectorySaved();
+              },
+            })
+          }
+          .height('100%')
+          .padding({ top: AppSpace.md, bottom: AppSpace.md, right: AppSpace.md })
+          .transition(
+            TransitionEffect.move(TransitionEdge.END)
+              .combine(TransitionEffect.OPACITY)
+              .animation({ duration: 260, curve: Curve.Friction })
+          )
+        }
+
+        // 右侧滑出式「使用指南」抽屉
+        if (this.showHelpSheet) {
+          Column()
+            .width('100%')
+            .height('100%')
+            .backgroundColor(AppColor.scrim)
+            .transition(
+              TransitionEffect.OPACITY
+                .animation({ duration: 220, curve: Curve.EaseOut })
+            )
+            .onClick(() => {
+              this.closeHelpSheet();
+            })
+
+          Column() {
+            HelpGuideSheet({
+              sheetWidth: Math.min(480, Math.max(380, Math.round(this.windowWidth * 0.42))),
+              onClose: () => {
+                this.closeHelpSheet();
+              },
+              onTrySyntax: (sample: string) => {
+                this.trySyntaxFromGuide(sample);
               },
             })
           }

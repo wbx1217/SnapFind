@@ -1,4 +1,4 @@
-import { AppColor, AppText } from '../common/theme/AppTheme';
+import { AppColor, AppRadius, AppText } from '../common/theme/AppTheme';
 
 /** 最短完整视觉刷新周期（ms）：即便真实扫描仅耗时 1ms，也保证完整从容地转满一圈，避免闪烁。 */
 const SPIN_CYCLE_MS: number = 1000;
@@ -30,6 +30,9 @@ export struct IndexStatusPill {
   @Local busyLabel: string = '扫描中';
   /** 扫描完成瞬态（1000ms）：左侧「扫描完成」与右侧打勾严格同步出现和消失。 */
   @Local doneFlash: boolean = false;
+  /** 静息态「共 N 项」实测宽度：扫描期间锁定该宽度使「扫描中/校验中/扫描完成」居中不缩窄。 */
+  private measuredIdleWidth: number = 0;
+  @Local lockedWidth: number = 0;
 
   private busyStartedAt: number = 0;
   private spinTimer: number = -1;
@@ -84,6 +87,9 @@ export struct IndexStatusPill {
       this.holdTimer = -1;
     }
     if (!this.visualHold) {
+      if (this.measuredIdleWidth > 0) {
+        this.lockedWidth = Math.max(54, this.measuredIdleWidth);
+      }
       this.busyStartedAt = Date.now();
       this.visualHold = true;
     }
@@ -122,9 +128,10 @@ export struct IndexStatusPill {
     this.clearDoneTimer();
     this.doneTimer = setTimeout((): void => {
       this.doneTimer = -1;
-      // 1000ms 完成态结束后，用柔和阻尼动画把胶囊长度平滑恢复为「共 N 项」的合适宽度。
-      this.getUIContext().animateTo({ duration: 280, curve: Curve.Friction }, () => {
+      // 1000ms 完成态结束后解锁宽度：若文件数未变则纹丝不动，若增减变化则阻尼平滑缩放至新宽度。
+      this.getUIContext().animateTo({ duration: 300, curve: Curve.Friction }, () => {
         this.doneFlash = false;
+        this.lockedWidth = 0;
       });
     }, DONE_FLASH_MS) as number;
   }
@@ -139,6 +146,9 @@ export struct IndexStatusPill {
         this.holdTimer = -1;
       }
       if (!this.visualHold) {
+        if (this.measuredIdleWidth > 0) {
+          this.lockedWidth = Math.max(54, this.measuredIdleWidth);
+        }
         this.busyStartedAt = Date.now();
         this.visualHold = true;
       }
@@ -192,44 +202,54 @@ export struct IndexStatusPill {
   }
 
   build() {
-    // 一体化单胶囊容器：左侧状态文案 + 右侧内嵌旋转/打勾动态图标按钮
+    // 一体化单胶囊容器：左侧状态文案（忙碌期间锁定静息宽度并居中，不缩不抖）+ 右侧内嵌旋转/打勾按钮
     Row({ space: 6 }) {
-      if (this.isVisualBusy()) {
-        Text(this.busyLabel)
-          .constraintSize({ minWidth: 50 })
-          .textAlign(TextAlign.Center)
-          .fontSize(AppText.caption)
-          .fontWeight(FontWeight.Medium)
-          .fontColor(AppColor.textEmphasize)
-          .transition(
-            TransitionEffect.OPACITY
-              .animation({ duration: 200, curve: Curve.EaseOut })
-          )
-      } else if (this.doneFlash) {
-        Text('扫描完成')
-          .constraintSize({ minWidth: 50 })
-          .textAlign(TextAlign.Center)
-          .fontSize(AppText.caption)
-          .fontWeight(FontWeight.Medium)
-          .fontColor(AppColor.success)
-          .transition(
-            TransitionEffect.OPACITY
-              .combine(TransitionEffect.translate({ y: 3 }))
-              .animation({ duration: 240, curve: Curve.EaseOut })
-          )
-      } else {
-        Text(this.countLabel())
-          .constraintSize({ minWidth: 50 })
-          .textAlign(TextAlign.Center)
-          .fontSize(AppText.caption)
-          .fontWeight(FontWeight.Medium)
-          .fontColor(AppColor.textSecondary)
-          .maxLines(1)
-          .transition(
-            TransitionEffect.OPACITY
-              .animation({ duration: 220, curve: Curve.Smooth })
-          )
+      Stack({ alignContent: Alignment.Center }) {
+        if (this.isVisualBusy()) {
+          Text(this.busyLabel)
+            .textAlign(TextAlign.Center)
+            .fontSize(AppText.caption)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(AppColor.textEmphasize)
+            .maxLines(1)
+            .transition(
+              TransitionEffect.OPACITY
+                .animation({ duration: 200, curve: Curve.EaseOut })
+            )
+        } else if (this.doneFlash) {
+          Text('扫描完成')
+            .textAlign(TextAlign.Center)
+            .fontSize(AppText.caption)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(AppColor.success)
+            .maxLines(1)
+            .transition(
+              TransitionEffect.OPACITY
+                .combine(TransitionEffect.translate({ y: 3 }))
+                .animation({ duration: 240, curve: Curve.EaseOut })
+            )
+        } else {
+          Text(this.countLabel())
+            .textAlign(TextAlign.Center)
+            .fontSize(AppText.caption)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(AppColor.textSecondary)
+            .maxLines(1)
+            .transition(
+              TransitionEffect.OPACITY
+                .animation({ duration: 220, curve: Curve.Smooth })
+            )
+        }
       }
+      .constraintSize({ minWidth: this.lockedWidth > 0 ? this.lockedWidth : 54 })
+      .onAreaChange((_oldArea: Area, newArea: Area) => {
+        if (!this.isVisualBusy() && !this.doneFlash) {
+          const w: number = Number(newArea.width);
+          if (w > 0) {
+            this.measuredIdleWidth = w;
+          }
+        }
+      })
 
       Divider()
         .vertical(true)
@@ -281,8 +301,8 @@ export struct IndexStatusPill {
       })
     }
     .height(32)
-    .padding({ left: 10, right: 4 })
-    .borderRadius(10)
+    .padding({ left: 12, right: 5 })
+    .borderRadius(AppRadius.pill)
     .backgroundColor(AppColor.surface)
     .border({ width: 0.6, color: AppColor.cardBorder })
     .opacity(this.authorized ? 1.0 : 0.45)
