@@ -249,7 +249,7 @@ export struct SearchFilterBar {
           this.vm.setSizeToken('<1gb');
         })
       MenuItem({
-        content: '更多',
+        content: '1 GB以上',
         symbolEndIcon: this.checkIcon(this.vm.activeSizeRaw() === '>1gb'),
       })
         .contentFontColor(this.menuTextColor(this.vm.activeSizeRaw() === '>1gb'))

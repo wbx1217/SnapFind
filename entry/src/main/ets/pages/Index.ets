@@ -286,6 +286,10 @@ struct Index {
     return Math.max(this.sidebarWidth(), minNeeded);
   }
 
+  private isDetailPaneVisible(): boolean {
+    return this.viewMode === 1 ? this.treemapVm.inspectorVisible : this.vm.showPreview;
+  }
+
   /** 列表 / 空间分布切换：离开空间模式立即停掉重算，回来时以当前尺寸重画。 */
   private switchViewMode(mode: number): void {
     if (this.viewMode === mode) {
@@ -1536,31 +1540,8 @@ struct Index {
           .justifyContent(FlexAlign.Start)
           .alignItems(VerticalAlign.Center)
 
-          // 右侧：一体化索引状态/重扫翻页胶囊（在预览左边）+ 预览 + 目录管理
+          // 右侧：一体化索引状态/重扫翻页胶囊 + 详情开关（列表与空间分布共用）+ 目录管理
           Row({ space: AppSpace.sm }) {
-            if (this.viewMode === 1) {
-              Row({ space: 5 }) {
-                SymbolGlyph($r('sys.symbol.chevron_left'))
-                  .fontSize(14)
-                  .fontColor([AppColor.iconSecondary])
-                if (this.windowWidth >= BP_COMPACT) {
-                  Text('详情')
-                    .fontSize(AppText.caption)
-                    .fontColor(AppColor.textSecondary)
-                }
-              }
-              .height(32)
-              .padding({ left: 10, right: 10 })
-              .borderRadius(9)
-              .accessibilityText('切换空间分布详情栏')
-              .backgroundColor(Color.Transparent)
-              .hoverEffect(HoverEffect.Highlight)
-              .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
-              .onClick(() => {
-                this.treemapVm.toggleInspector();
-              })
-            }
-
             IndexStatusPill({
               authorized: this.vm.authorized,
               selectedCount: this.vm.selectedCount,
@@ -1579,7 +1560,7 @@ struct Index {
               },
             })
 
-            // 右侧详情栏开关
+            // 右侧详情栏开关（列表模式控制 PreviewPane，空间分布模式控制 TreemapInspector）
             Row({ space: 5 }) {
               SymbolGlyph($r('sys.symbol.info_circle'))
                 .fontSize(15)
@@ -1587,27 +1568,33 @@ struct Index {
                 .fontColor(['#6366F1', '#A5B4FC'])
                 .symbolEffect(
                   new ScaleSymbolEffect(EffectScope.WHOLE, EffectDirection.UP),
-                  this.vm.showPreview
+                  this.isDetailPaneVisible()
                 )
               if (this.windowWidth >= BP_COMPACT) {
                 Text('详情')
                   .fontSize(AppText.caption)
-                  .fontWeight(this.vm.showPreview ? FontWeight.Medium : FontWeight.Regular)
-                  .fontColor(this.vm.showPreview ? AppColor.textPrimary : AppColor.textSecondary)
+                  .fontWeight(this.isDetailPaneVisible() ? FontWeight.Medium : FontWeight.Regular)
+                  .fontColor(this.isDetailPaneVisible() ? AppColor.textPrimary : AppColor.textSecondary)
               }
             }
             .height(32)
             .padding({ left: 10, right: 10 })
             .borderRadius(9)
             .accessibilityText('切换详情面板')
-            .backgroundColor(this.vm.showPreview ? AppColor.rowSelected : Color.Transparent)
+            .backgroundColor(this.isDetailPaneVisible() ? AppColor.rowSelected : Color.Transparent)
             .hoverEffect(HoverEffect.Highlight)
             .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
             .onClick(() => {
-              this.userToggledPanes = true;
-              this.getUIContext().animateTo({ duration: 240, curve: Curve.Friction }, () => {
-                this.vm.togglePreview();
-              });
+              if (this.viewMode === 1) {
+                this.getUIContext().animateTo({ duration: 240, curve: Curve.Friction }, () => {
+                  this.treemapVm.toggleInspector();
+                });
+              } else {
+                this.userToggledPanes = true;
+                this.getUIContext().animateTo({ duration: 240, curve: Curve.Friction }, () => {
+                  this.vm.togglePreview();
+                });
+              }
             })
 
             // 索引范围半模态入口
