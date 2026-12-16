@@ -413,10 +413,10 @@ export struct PreviewPane {
               Column({ space: 3 }) {
                 SymbolGlyph($r('sys.symbol.trash'))
                   .fontSize(16)
-                  .fontColor([AppColor.alert])
+                  .fontColor([AppColor.danger])
                 Text('删除')
                   .fontSize(10.5)
-                  .fontColor(AppColor.alert)
+                  .fontColor(AppColor.danger)
               }
               .layoutWeight(1)
               .height(48)

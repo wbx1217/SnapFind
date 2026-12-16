@@ -1,4 +1,5 @@
 import { common } from '@kit.AbilityKit';
+import { promptAction } from '@kit.ArkUI';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { KeyCode } from '@kit.InputKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
@@ -86,7 +87,7 @@ struct Index {
   @Local searchBarWidth: number = 460;
   @Local showQuickActions: boolean = false;
   @Local quickActionIndex: number = 0;
-  @Local pendingDeleteItem: ResultItem | null = null;
+  private deleteDialogOpen: boolean = false;
   private deletingPaths: Set<string> = new Set<string>();
   private searchCursorStart: number = 0;
   private searchCursorEnd: number = 0;
@@ -332,13 +333,7 @@ struct Index {
    * （如 Ctrl+C/V/A/X/Z、Shift+↑/↓、Ctrl+Space、Logo+↑/↓ 等），避免与系统或编辑快捷键冲突。
    */
   private handleSearchPreImeKey(event: KeyEvent): boolean {
-    if (event.type !== KeyType.Down) {
-      return false;
-    }
-    if (this.pendingDeleteItem !== null) {
-      return true;
-    }
-    if (this.showScopeSheet || this.showHelpSheet || this.showQuickActions) {
+    if (event.type !== KeyType.Down || this.showScopeSheet || this.showHelpSheet || this.showQuickActions || this.deleteDialogOpen) {
       return false;
     }
 
@@ -480,14 +475,8 @@ struct Index {
 
     const noModifier: boolean = !ctrlPressed && !shiftPressed;
 
-    // 删除确认弹窗为严格模态：拦截一切按键，仅允许 Esc 取消或 Enter 确认。
-    if (this.pendingDeleteItem !== null) {
-      if (noModifier && event.keyCode === KeyCode.KEYCODE_ESCAPE) {
-        this.dismissDeletePopup();
-      } else if (noModifier && (event.keyCode === KeyCode.KEYCODE_ENTER || event.keyCode === KeyCode.KEYCODE_NUMPAD_ENTER)) {
-        this.confirmPendingDelete();
-      }
-      event.stopPropagation();
+    // 系统模态删除弹窗打开时，按键全部交由系统弹窗自身处理。
+    if (this.deleteDialogOpen) {
       return;
     }
 
@@ -704,19 +693,28 @@ struct Index {
   }
 
   private requestDeleteItem(item: ResultItem): void {
-    if (this.deletingPaths.has(item.path)) {
+    if (this.deleteDialogOpen || this.deletingPaths.has(item.path)) {
       return;
     }
     this.showQuickActions = false;
     this.focusWorkspace();
-    this.getUIContext().animateTo({ duration: 180, curve: Curve.Friction }, () => {
-      this.pendingDeleteItem = item;
-    });
-  }
-
-  private dismissDeletePopup(): void {
-    this.getUIContext().animateTo({ duration: 150, curve: Curve.EaseOut }, () => {
-      this.pendingDeleteItem = null;
+    this.deleteDialogOpen = true;
+    this.getUIContext().getPromptAction().showDialog({
+      title: '移至回收站',
+      message: `确定将「${item.hit.name}」移至回收站吗？`,
+      isModal: true,
+      backgroundBlurStyle: BlurStyle.COMPONENT_ULTRA_THICK,
+      buttons: [
+        { text: '取消', color: AppColor.textSecondary },
+        { text: '确认', color: AppColor.danger },
+      ],
+    }).then((result: promptAction.ShowDialogSuccessResponse) => {
+      this.deleteDialogOpen = false;
+      if (!this.disposed && result.index === 1) {
+        this.executeDeleteToTrash(item);
+      }
+    }).catch((_err: BusinessError) => {
+      this.deleteDialogOpen = false;
     });
   }
 
@@ -735,16 +733,11 @@ struct Index {
     }
   }
 
-  private async confirmPendingDelete(): Promise<void> {
-    const target: ResultItem | null = this.pendingDeleteItem;
-    if (target === null || this.deletingPaths.has(target.path)) {
+  private async executeDeleteToTrash(target: ResultItem): Promise<void> {
+    if (this.deletingPaths.has(target.path)) {
       return;
     }
-    // 立即以柔和缩放淡出动效关闭弹窗（不展示「处理中」），后台异步执行回收站移入与增量索引清理。
     this.deletingPaths.add(target.path);
-    this.getUIContext().animateTo({ duration: 160, curve: Curve.EaseOut }, () => {
-      this.pendingDeleteItem = null;
-    });
     try {
       const res = await FileActionService.moveToTrash(target.path);
       if (this.disposed) {
@@ -1801,98 +1794,6 @@ struct Index {
         }
 
         this.quickActionsOverlay()
-
-        // 鸿蒙经典毛玻璃模态确认弹窗：严格阻断其他界面交互，确认后立即动效消隐
-        if (this.pendingDeleteItem !== null) {
-          Stack({ alignContent: Alignment.Center }) {
-            Column()
-              .width('100%')
-              .height('100%')
-              .backgroundColor('rgba(15, 23, 42, 0.16)')
-              .transition(
-                TransitionEffect.OPACITY
-                  .animation({ duration: 160, curve: Curve.EaseOut })
-              )
-              .onClick(() => {
-                // 模态阻断底层点击，仅允许通过弹窗按钮或 Esc 操作
-              })
-
-            Column() {
-              Column({ space: 8 }) {
-                Text('移至回收站')
-                  .fontSize(17)
-                  .fontWeight(FontWeight.Bold)
-                  .fontColor(AppColor.textPrimary)
-                  .textAlign(TextAlign.Center)
-                  .width('100%')
-
-                Text(`确定将「${this.pendingDeleteItem.hit.name}」移至回收站吗？`)
-                  .fontSize(AppText.body)
-                  .fontColor(AppColor.textSecondary)
-                  .lineHeight(21)
-                  .textAlign(TextAlign.Center)
-                  .maxLines(3)
-                  .textOverflow({ overflow: TextOverflow.Ellipsis })
-                  .width('100%')
-              }
-              .width('100%')
-              .padding({ left: 24, right: 24, top: 22, bottom: 20 })
-
-              Row({ space: 10 }) {
-                Row() {
-                  Text('取消')
-                    .fontSize(AppText.body)
-                    .fontWeight(FontWeight.Medium)
-                    .fontColor(AppColor.textPrimary)
-                }
-                .layoutWeight(1)
-                .height(38)
-                .borderRadius(AppRadius.pill)
-                .justifyContent(FlexAlign.Center)
-                .backgroundColor(AppColor.rowSelected)
-                .border({ width: 0.5, color: AppColor.glassBorder })
-                .hoverEffect(HoverEffect.Highlight)
-                .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
-                .onClick(() => {
-                  this.dismissDeletePopup();
-                })
-
-                Row() {
-                  Text('确认')
-                    .fontSize(AppText.body)
-                    .fontWeight(FontWeight.Medium)
-                    .fontColor(AppColor.textOnBrand)
-                }
-                .layoutWeight(1)
-                .height(38)
-                .borderRadius(AppRadius.pill)
-                .justifyContent(FlexAlign.Center)
-                .backgroundColor(AppColor.alert)
-                .hoverEffect(HoverEffect.Highlight)
-                .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
-                .onClick(() => {
-                  this.confirmPendingDelete();
-                })
-              }
-              .width('100%')
-              .padding({ left: 16, right: 16, bottom: 16 })
-            }
-            .width(328)
-            .borderRadius(20)
-            .backgroundBlurStyle(BlurStyle.COMPONENT_ULTRA_THICK, {
-              policy: BlurStyleActivePolicy.ALWAYS_ACTIVE,
-            })
-            .border({ width: 0.6, color: AppColor.glassBorder })
-            .shadow({ radius: 32, color: 'rgba(15, 23, 42, 0.18)', offsetX: 0, offsetY: 12 })
-            .transition(
-              TransitionEffect.OPACITY
-                .combine(TransitionEffect.scale({ x: 0.92, y: 0.92 }))
-                .animation({ duration: 180, curve: Curve.Friction })
-            )
-          }
-          .width('100%')
-          .height('100%')
-        }
       }
       .width('100%')
       .height('100%')

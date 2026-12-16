@@ -43,8 +43,10 @@ export class AppColor {
   static readonly folderSecondary: ResourceStr = '#F59E0B';
   /** 警示色：未保存提示 */
   static readonly warning: ResourceStr = $r('sys.color.warning');
-  /** 危险色：放弃修改、移除 */
+  /** 危险色：放弃修改、系统警示 */
   static readonly alert: ResourceStr = $r('sys.color.alert');
+  /** 柔和高级红：删除菜单项、删除确认文字（参考 macOS / HarmonyOS 经典克制红，深浅色双佳） */
+  static readonly danger: ResourceStr = '#E5484D';
   /** 半模态遮罩底色 */
   static readonly scrim: ResourceStr = 'rgba(15, 23, 42, 0.22)';
   /** 抽屉悬浮阴影 */

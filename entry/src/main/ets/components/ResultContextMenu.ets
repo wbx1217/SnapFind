@@ -146,12 +146,12 @@ export struct ResultContextMenu {
     Row({ space: 10 }) {
       SymbolGlyph(symbol)
         .fontSize(15)
-        .fontColor([destructive ? AppColor.alert : (this.hoveredKey === key ? AppColor.iconPrimary : AppColor.iconSecondary)])
+        .fontColor([destructive ? AppColor.danger : (this.hoveredKey === key ? AppColor.iconPrimary : AppColor.iconSecondary)])
 
       Text(label)
         .fontSize(13)
         .fontWeight(FontWeight.Regular)
-        .fontColor(destructive ? AppColor.alert : AppColor.textPrimary)
+        .fontColor(destructive ? AppColor.danger : AppColor.textPrimary)
         .layoutWeight(1)
         .maxLines(1)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
