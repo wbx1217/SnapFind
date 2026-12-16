@@ -8,6 +8,7 @@ import {
 } from '../common/constants/AppConfig';
 import { KIND_ALL, KIND_FOLDER } from '../common/constants/SearchKinds';
 import { AppColor, AppRadius, AppSpace, AppText } from '../common/theme/AppTheme';
+import { scanRootLabel } from '../common/util/FileKindIcon';
 import { QueryToken, shouldCollapseTokens, shouldPopTokenOnBackspace } from '../domain/QueryTokens';
 import { Breadcrumb, buildBreadcrumbs, parentPathOf } from '../domain/TreemapViewport';
 import { DirectoryScopeSheet } from '../components/DirectoryScopeSheet';
@@ -54,6 +55,8 @@ struct Index {
   @Local searchInputFocused: boolean = false;
   @Local showTokenOverflowPopup: boolean = false;
   @Local searchBarWidth: number = 460;
+  @Local showQuickActions: boolean = false;
+  @Local quickActionIndex: number = 0;
   private searchCursorStart: number = 0;
   private searchCursorEnd: number = 0;
   private customExtFocused: boolean = false;
@@ -346,11 +349,21 @@ struct Index {
       }
     }
 
+    if (event.keyCode === KeyCode.KEYCODE_DEL
+      && this.vm.query.length === 0
+      && this.vm.queryTokens.length === 0
+      && this.vm.activeRootPath.length > 0) {
+      this.vm.clearRootFilter();
+      return true;
+    }
+
     if (event.keyCode === KeyCode.KEYCODE_ESCAPE) {
       if (this.vm.query.length > 0) {
         this.vm.onQueryChanged('');
       } else if (this.vm.queryTokens.length > 0) {
         this.vm.clearQueryTokens();
+      } else if (this.vm.activeRootPath.length > 0) {
+        this.vm.clearRootFilter();
       } else {
         this.focusWorkspace();
       }
@@ -430,10 +443,41 @@ struct Index {
 
     const noModifier: boolean = !ctrlPressed && !shiftPressed;
 
+    // 快捷动作面板打开时，接管 Esc / ↑ / ↓ / Enter / Ctrl+K。
+    if (this.showQuickActions) {
+      const target: ResultItem | null = this.vm.selectedItem;
+      const isFolder: boolean = target !== null && (target.hit.kind & KIND_FOLDER) !== 0;
+      const actionCount: number = isFolder ? 4 : 5;
+      if ((noModifier && event.keyCode === KeyCode.KEYCODE_ESCAPE)
+        || (ctrlPressed && !shiftPressed && event.keyCode === KeyCode.KEYCODE_K)) {
+        this.showQuickActions = false;
+        event.stopPropagation();
+      } else if (noModifier && event.keyCode === KeyCode.KEYCODE_DPAD_DOWN) {
+        this.quickActionIndex = (this.quickActionIndex + 1) % actionCount;
+        event.stopPropagation();
+      } else if (noModifier && event.keyCode === KeyCode.KEYCODE_DPAD_UP) {
+        this.quickActionIndex = (this.quickActionIndex + actionCount - 1) % actionCount;
+        event.stopPropagation();
+      } else if (noModifier && (event.keyCode === KeyCode.KEYCODE_ENTER || event.keyCode === KeyCode.KEYCODE_NUMPAD_ENTER)) {
+        this.runQuickAction(this.quickActionIndex);
+        event.stopPropagation();
+      }
+      return;
+    }
+
     // 右侧半模态打开时，仅无修饰键 Esc 触发安全关闭，其余快捷键不穿透到主列表。
     if (this.showScopeSheet) {
       if (noModifier && event.keyCode === KeyCode.KEYCODE_ESCAPE) {
         this.requestCloseScopeSheet();
+        event.stopPropagation();
+      }
+      return;
+    }
+
+    if (ctrlPressed && !shiftPressed && event.keyCode === KeyCode.KEYCODE_K && this.viewMode === 0) {
+      if (this.vm.selectedItem !== null) {
+        this.quickActionIndex = 0;
+        this.showQuickActions = true;
         event.stopPropagation();
       }
       return;
@@ -586,6 +630,132 @@ struct Index {
       });
     } catch (_err) {
       // ignore
+    }
+  }
+
+  private async runQuickAction(index: number): Promise<void> {
+    const target: ResultItem | null = this.vm.selectedItem;
+    this.showQuickActions = false;
+    if (target === null) {
+      return;
+    }
+    const isFolder: boolean = (target.hit.kind & KIND_FOLDER) !== 0;
+    const actionKey: string = isFolder
+      ? (['open', 'locate', 'copyPath', 'copyName'][index] ?? 'open')
+      : (['open', 'preview', 'locate', 'copyPath', 'copyName'][index] ?? 'open');
+    if (actionKey === 'open') {
+      this.openSelectedByKey(target);
+      return;
+    }
+    if (actionKey === 'preview') {
+      this.previewSelectedByKey(target);
+      return;
+    }
+    if (actionKey === 'locate') {
+      const context = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
+      if (context !== undefined) {
+        const ok: boolean = await FileActionService.locateParent(context, target.path, isFolder);
+        if (!ok) {
+          this.showToast('打开所在目录失败');
+        }
+      }
+      return;
+    }
+    if (actionKey === 'copyPath') {
+      this.copySelectedPathByKey(target);
+      return;
+    }
+    if (actionKey === 'copyName') {
+      const ok: boolean = await FileActionService.copyPath(target.hit.name);
+      this.showToast(ok ? '已复制文件名' : '复制文件名失败');
+    }
+  }
+
+  @Builder
+  private quickActionRow(label: string, shortcut: string, icon: Resource, idx: number) {
+    Row({ space: 10 }) {
+      SymbolGlyph(icon)
+        .fontSize(15)
+        .fontColor([this.quickActionIndex === idx ? AppColor.brand : AppColor.iconSecondary])
+      Text(label)
+        .fontSize(AppText.body)
+        .fontWeight(this.quickActionIndex === idx ? FontWeight.Medium : FontWeight.Regular)
+        .fontColor(this.quickActionIndex === idx ? AppColor.textEmphasize : AppColor.textPrimary)
+        .layoutWeight(1)
+      if (shortcut.length > 0) {
+        Text(shortcut)
+          .fontSize(AppText.micro)
+          .fontColor(AppColor.textTertiary)
+      }
+    }
+    .width('100%')
+    .height(36)
+    .padding({ left: 12, right: 12 })
+    .borderRadius(8)
+    .backgroundColor(this.quickActionIndex === idx ? AppColor.select : Color.Transparent)
+    .hoverEffect(HoverEffect.Highlight)
+    .onHover((isHover: boolean) => {
+      if (isHover) {
+        this.quickActionIndex = idx;
+      }
+    })
+    .onClick(() => {
+      this.runQuickAction(idx);
+    })
+  }
+
+  @Builder
+  private quickActionsOverlay() {
+    if (this.showQuickActions && this.vm.selectedItem !== null) {
+      Stack({ alignContent: Alignment.Center }) {
+        Column()
+          .width('100%')
+          .height('100%')
+          .backgroundColor(AppColor.scrim)
+          .onClick(() => {
+            this.showQuickActions = false;
+          })
+
+        Column({ space: 4 }) {
+          Row({ space: 8 }) {
+            Text(this.vm.selectedItem.hit.name)
+              .fontSize(AppText.caption)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(AppColor.textPrimary)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .layoutWeight(1)
+            Text('Ctrl+K')
+              .fontSize(AppText.micro)
+              .fontColor(AppColor.textTertiary)
+          }
+          .width('100%')
+          .padding({ left: 12, right: 12, top: 6, bottom: 8 })
+
+          Divider().color(AppColor.divider).strokeWidth(0.5)
+
+          if ((this.vm.selectedItem.hit.kind & KIND_FOLDER) !== 0) {
+            this.quickActionRow('打开', 'Enter', $r('sys.symbol.folder'), 0)
+            this.quickActionRow('打开所在目录', '', $r('sys.symbol.folder'), 1)
+            this.quickActionRow('复制路径', 'Ctrl+Shift+C', $r('sys.symbol.doc_text'), 2)
+            this.quickActionRow('复制文件名', '', $r('sys.symbol.text_clipboard'), 3)
+          } else {
+            this.quickActionRow('打开', 'Enter', $r('sys.symbol.arrow_up_right'), 0)
+            this.quickActionRow('快速预览', 'Space', $r('sys.symbol.eye'), 1)
+            this.quickActionRow('打开所在目录', '', $r('sys.symbol.folder'), 2)
+            this.quickActionRow('复制路径', 'Ctrl+Shift+C', $r('sys.symbol.doc_text'), 3)
+            this.quickActionRow('复制文件名', '', $r('sys.symbol.text_clipboard'), 4)
+          }
+        }
+        .width(320)
+        .padding({ left: 8, right: 8, top: 8, bottom: 8 })
+        .borderRadius(AppRadius.card)
+        .backgroundColor(AppColor.surface)
+        .border({ width: 0.8, color: AppColor.cardBorder })
+        .shadow({ radius: 24, color: '#26000000', offsetX: 0, offsetY: 8 })
+      }
+      .width('100%')
+      .height('100%')
     }
   }
 
@@ -970,6 +1140,40 @@ struct Index {
                 .fontColor([AppColor.iconSecondary])
                 .flexShrink(0)
 
+              if (this.viewMode === 0 && this.vm.activeRootPath.length > 0) {
+                Row({ space: 4 }) {
+                  SymbolGlyph($r('sys.symbol.folder'))
+                    .fontSize(11)
+                    .fontColor([AppColor.brand])
+                  Text(`目录: ${scanRootLabel(this.vm.activeRootPath)}`)
+                    .fontSize(11)
+                    .fontColor(AppColor.brand)
+                    .fontWeight(FontWeight.Medium)
+                    .maxLines(1)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+                    .constraintSize({ maxWidth: 112 })
+                  Stack() {
+                    SymbolGlyph($r('sys.symbol.xmark'))
+                      .fontSize(10)
+                      .fontColor([AppColor.brand])
+                  }
+                  .width(18)
+                  .height(18)
+                  .borderRadius(9)
+                  .hoverEffect(HoverEffect.Highlight)
+                  .accessibilityText('清除目录范围筛选')
+                  .onClick(() => {
+                    this.vm.clearRootFilter();
+                  })
+                }
+                .height(24)
+                .padding({ left: 8, right: 3 })
+                .borderRadius(12)
+                .backgroundColor(AppColor.select)
+                .border({ width: 0.5, color: AppColor.selectBorder })
+                .flexShrink(0)
+              }
+
               if (this.vm.queryTokens.length > 0) {
                 if (shouldCollapseTokens(this.vm.queryTokens, this.searchBarWidth, 140)) {
                   Row({ space: 2 }) {
@@ -1336,6 +1540,8 @@ struct Index {
               .animation({ duration: 260, curve: Curve.Friction })
           )
         }
+
+        this.quickActionsOverlay()
       }
       .width('100%')
       .height('100%')

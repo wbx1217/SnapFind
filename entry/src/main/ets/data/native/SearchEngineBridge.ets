@@ -13,13 +13,19 @@ export class SearchEngineBridge {
     excludeNames: string[],
     excludePaths: string[],
     cacheDir: string,
-    filesDir: string = ''
+    filesDir: string = '',
+    forceFull: boolean = false
   ): void {
-    engine.initEngine(roots, excludeNames, excludePaths, cacheDir, filesDir);
+    engine.initEngine(roots, excludeNames, excludePaths, cacheDir, filesDir, forceFull);
   }
 
-  static updateRoots(roots: string[], excludeNames: string[], excludePaths: string[]): void {
-    engine.updateScanRoots(roots, excludeNames, excludePaths);
+  static updateRoots(
+    roots: string[],
+    excludeNames: string[],
+    excludePaths: string[],
+    forceFull: boolean = false
+  ): void {
+    engine.updateScanRoots(roots, excludeNames, excludePaths, forceFull);
   }
 
   static recordVisit(path: string, isDir: boolean): void {

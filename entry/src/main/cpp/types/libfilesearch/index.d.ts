@@ -139,10 +139,16 @@ export function initEngine(
   excludeNames: string[],
   excludePaths: string[],
   cacheDir: string,
-  filesDir?: string
+  filesDir?: string,
+  forceFull?: boolean
 ): void;
 export function flushSnapshot(): void;
-export function updateScanRoots(roots: string[], excludeNames: string[], excludePaths: string[]): void;
+export function updateScanRoots(
+  roots: string[],
+  excludeNames: string[],
+  excludePaths: string[],
+  forceFull?: boolean
+): void;
 export function recordVisit(path: string, isDir: boolean): void;
 export function setFrecencyEnabled(enabled: boolean): void;
 export function clearFrecency(): void;
@@ -196,10 +202,16 @@ declare const engine: {
     excludeNames: string[],
     excludePaths: string[],
     cacheDir: string,
-    filesDir?: string
+    filesDir?: string,
+    forceFull?: boolean
   ): void;
   flushSnapshot(): void;
-  updateScanRoots(roots: string[], excludeNames: string[], excludePaths: string[]): void;
+  updateScanRoots(
+    roots: string[],
+    excludeNames: string[],
+    excludePaths: string[],
+    forceFull?: boolean
+  ): void;
   recordVisit(path: string, isDir: boolean): void;
   setFrecencyEnabled(enabled: boolean): void;
   clearFrecency(): void;

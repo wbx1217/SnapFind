@@ -41,13 +41,19 @@ export class SearchRepository {
     excludeNames: string[],
     excludePaths: string[],
     cacheDir: string,
-    filesDir: string = ''
+    filesDir: string = '',
+    forceFull: boolean = false
   ): void {
-    SearchEngineBridge.init(roots, excludeNames, excludePaths, cacheDir, filesDir);
+    SearchEngineBridge.init(roots, excludeNames, excludePaths, cacheDir, filesDir, forceFull);
   }
 
-  static updateRoots(roots: string[], excludeNames: string[], excludePaths: string[]): void {
-    SearchEngineBridge.updateRoots(roots, excludeNames, excludePaths);
+  static updateRoots(
+    roots: string[],
+    excludeNames: string[],
+    excludePaths: string[],
+    forceFull: boolean = false
+  ): void {
+    SearchEngineBridge.updateRoots(roots, excludeNames, excludePaths, forceFull);
   }
 
   static setFrecencyEnabled(enabled: boolean): void {

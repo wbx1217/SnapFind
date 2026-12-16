@@ -382,6 +382,15 @@ export class SearchViewModel {
     this.doSearch(true);
   }
 
+  /** 清除当前目录范围筛选，回到全部已索引目录。 */
+  clearRootFilter(): void {
+    if (this.activeRootPath.length === 0) {
+      return;
+    }
+    this.activeRootPath = '';
+    this.doSearch(true);
+  }
+
   toggleSimilarSection(): void {
     const next: SimilarSectionState = SimilarListModel.nextStateOnToggle(this.similarState);
     if (next === this.similarState) {
@@ -766,7 +775,7 @@ export class SearchViewModel {
         return false;
       }
       if (this.engineStarted) {
-        SearchRepository.updateRoots(next.roots, next.excludeNames, next.excludePaths);
+        SearchRepository.updateRoots(next.roots, next.excludeNames, next.excludePaths, force);
         this.startProgressPolling();
       } else {
         // cacheDir 只在首次 init 时给：快照就知道该写哪儿了。
@@ -776,7 +785,8 @@ export class SearchViewModel {
           next.excludeNames,
           next.excludePaths,
           this.cacheDir,
-          this.filesDir
+          this.filesDir,
+          force
         );
         SearchRepository.setFrecencyEnabled(this.frecencyEnabled);
         this.engineStarted = true;
