@@ -37,17 +37,21 @@ interface QuickActionDef {
 
 const FOLDER_QUICK_ACTIONS: QuickActionDef[] = [
   { key: 'open', label: '打开', shortcut: 'Enter', icon: $r('sys.symbol.folder') },
+  { key: 'copyFile', label: '复制', shortcut: 'Ctrl+C', icon: $r('sys.symbol.doc_text_on_doc_text') },
   { key: 'locate', label: '打开所在目录', shortcut: '', icon: $r('sys.symbol.folder') },
-  { key: 'copyPath', label: '复制路径', shortcut: 'Ctrl+Shift+C', icon: $r('sys.symbol.doc_text') },
+  { key: 'copyPath', label: '复制路径', shortcut: 'Ctrl+Shift+C', icon: $r('sys.symbol.link') },
   { key: 'copyName', label: '复制文件名', shortcut: '', icon: $r('sys.symbol.text_clipboard') },
+  { key: 'delete', label: '删除', shortcut: 'Del', icon: $r('sys.symbol.trash') },
 ];
 
 const FILE_QUICK_ACTIONS: QuickActionDef[] = [
   { key: 'open', label: '打开', shortcut: 'Enter', icon: $r('sys.symbol.arrow_up_right') },
   { key: 'preview', label: '快速预览', shortcut: 'Space', icon: $r('sys.symbol.eye') },
+  { key: 'copyFile', label: '复制', shortcut: 'Ctrl+C', icon: $r('sys.symbol.doc_text_on_doc_text') },
   { key: 'locate', label: '打开所在目录', shortcut: '', icon: $r('sys.symbol.folder') },
-  { key: 'copyPath', label: '复制路径', shortcut: 'Ctrl+Shift+C', icon: $r('sys.symbol.doc_text') },
+  { key: 'copyPath', label: '复制路径', shortcut: 'Ctrl+Shift+C', icon: $r('sys.symbol.link') },
   { key: 'copyName', label: '复制文件名', shortcut: '', icon: $r('sys.symbol.text_clipboard') },
+  { key: 'delete', label: '删除', shortcut: 'Del', icon: $r('sys.symbol.trash') },
 ];
 
 /** 响应式断点（鸿蒙 2in1 宽窗最佳实践）：窄窗自动收起副栏、全屏宽窗适度加宽栏宽与搜索框。 */
@@ -81,6 +85,8 @@ struct Index {
   @Local searchBarWidth: number = 460;
   @Local showQuickActions: boolean = false;
   @Local quickActionIndex: number = 0;
+  @Local pendingDeleteItem: ResultItem | null = null;
+  @Local deletingInProgress: boolean = false;
   private searchCursorStart: number = 0;
   private searchCursorEnd: number = 0;
   private customExtFocused: boolean = false;
@@ -467,6 +473,20 @@ struct Index {
 
     const noModifier: boolean = !ctrlPressed && !shiftPressed;
 
+    // 删除确认浮窗打开时优先响应 Esc / Enter，但不阻挡用户点击其他界面。
+    if (this.pendingDeleteItem !== null && noModifier) {
+      if (event.keyCode === KeyCode.KEYCODE_ESCAPE) {
+        this.dismissDeletePopup();
+        event.stopPropagation();
+        return;
+      }
+      if (event.keyCode === KeyCode.KEYCODE_ENTER || event.keyCode === KeyCode.KEYCODE_NUMPAD_ENTER) {
+        this.confirmPendingDelete();
+        event.stopPropagation();
+        return;
+      }
+    }
+
     // 快捷动作面板打开时，接管 Esc / ↑ / ↓ / Enter / Ctrl+K。
     if (this.showQuickActions) {
       const actions: QuickActionDef[] = this.currentQuickActions();
@@ -520,6 +540,16 @@ struct Index {
       const target: ResultItem | null = this.vm.selectedItem;
       if (target !== null) {
         this.copySelectedPathByKey(target);
+        event.stopPropagation();
+      }
+      return;
+    }
+
+    if (ctrlPressed && !shiftPressed && event.keyCode === KeyCode.KEYCODE_C
+      && !this.searchInputFocused && !this.customExtFocused && this.viewMode === 0) {
+      const target: ResultItem | null = this.vm.selectedItem;
+      if (target !== null) {
+        this.copySelectedFileByKey(target);
         event.stopPropagation();
       }
       return;
@@ -627,6 +657,16 @@ struct Index {
         this.previewSelectedByKey(target);
         event.stopPropagation();
       }
+      return;
+    }
+
+    if (event.keyCode === KeyCode.KEYCODE_FORWARD_DEL
+      && !this.searchInputFocused && !this.customExtFocused && this.viewMode === 0) {
+      const target: ResultItem | null = this.vm.selectedItem;
+      if (target !== null) {
+        this.requestDeleteItem(target);
+        event.stopPropagation();
+      }
     }
   }
 
@@ -651,6 +691,62 @@ struct Index {
       this.listScroller.scrollToIndex(index, true, ScrollAlign.AUTO);
     } catch (_err) {
       // ignore scroll error
+    }
+  }
+
+  private async copySelectedFileByKey(item: ResultItem): Promise<void> {
+    if (item.failed || !FileActionService.fileExists(item.path)) {
+      this.showToast(item.isFolder ? '文件夹不存在，可能已被移动或删除' : '文件不存在，可能已被移动或删除');
+      return;
+    }
+    const ok: boolean = await FileActionService.copyFile(item.path, item.isFolder);
+    this.showToast(ok ? '已复制' : '复制失败');
+  }
+
+  private requestDeleteItem(item: ResultItem): void {
+    this.showQuickActions = false;
+    this.getUIContext().animateTo({ duration: 180, curve: Curve.Friction }, () => {
+      this.pendingDeleteItem = item;
+    });
+  }
+
+  private dismissDeletePopup(): void {
+    if (this.deletingInProgress) {
+      return;
+    }
+    this.getUIContext().animateTo({ duration: 150, curve: Curve.EaseOut }, () => {
+      this.pendingDeleteItem = null;
+    });
+  }
+
+  private async confirmPendingDelete(): Promise<void> {
+    const target: ResultItem | null = this.pendingDeleteItem;
+    if (target === null || this.deletingInProgress) {
+      return;
+    }
+    this.deletingInProgress = true;
+    try {
+      const res = await FileActionService.moveToTrash(target.path);
+      if (this.disposed) {
+        return;
+      }
+      this.pendingDeleteItem = null;
+      if (res === 'ok') {
+        this.vm.removeDeletedItem(target.path, target.isFolder);
+        this.showToast('已移至回收站');
+      } else if (res === 'not_found') {
+        this.vm.removeDeletedItem(target.path, target.isFolder);
+        this.showToast('文件已不存在，已从索引移除');
+      } else if (res === 'no_permission') {
+        this.showToast('需要写入权限，请重新授权个人目录后重试');
+        this.requestAuthorize();
+      } else if (res === 'unsupported') {
+        this.showToast('当前设备暂不支持移至回收站');
+      } else {
+        this.showToast('移至回收站失败');
+      }
+    } finally {
+      this.deletingInProgress = false;
     }
   }
 
@@ -701,6 +797,10 @@ struct Index {
       }
       return;
     }
+    if (actionKey === 'copyFile') {
+      this.copySelectedFileByKey(target);
+      return;
+    }
     if (actionKey === 'copyPath') {
       this.copySelectedPathByKey(target);
       return;
@@ -708,6 +808,10 @@ struct Index {
     if (actionKey === 'copyName') {
       const ok: boolean = await FileActionService.copyPath(target.hit.name);
       this.showToast(ok ? '已复制文件名' : '复制文件名失败');
+      return;
+    }
+    if (actionKey === 'delete') {
+      this.requestDeleteItem(target);
     }
   }
 
@@ -1558,6 +1662,9 @@ struct Index {
                 onRowInteract: () => {
                   this.focusWorkspace();
                 },
+                onRequestDelete: (target: ResultItem) => {
+                  this.requestDeleteItem(target);
+                },
               })
             }
             .layoutWeight(1)
@@ -1573,6 +1680,9 @@ struct Index {
                   paneWidth: this.previewWidth(),
                   onInteract: () => {
                     this.focusWorkspace();
+                  },
+                  onRequestDelete: (target: ResultItem) => {
+                    this.requestDeleteItem(target);
                   },
                 })
               }
@@ -1666,6 +1776,80 @@ struct Index {
         }
 
         this.quickActionsOverlay()
+
+        // 优先悬浮、无遮罩的轻毛玻璃删除确认弹窗：允许用户继续与其他区域交互
+        if (this.pendingDeleteItem !== null) {
+          Stack({ alignContent: Alignment.Center }) {
+            Column({ space: 16 }) {
+              Text(`确认将「${this.pendingDeleteItem.hit.name}」移至回收站？`)
+                .fontSize(AppText.body)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(AppColor.textPrimary)
+                .lineHeight(21)
+                .textAlign(TextAlign.Center)
+                .maxLines(3)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+                .width('100%')
+
+              Row({ space: 10 }) {
+                Row() {
+                  Text('取消')
+                    .fontSize(AppText.caption)
+                    .fontWeight(FontWeight.Medium)
+                    .fontColor(AppColor.textPrimary)
+                }
+                .layoutWeight(1)
+                .height(34)
+                .borderRadius(AppRadius.pill)
+                .justifyContent(FlexAlign.Center)
+                .backgroundColor(AppColor.rowSelected)
+                .border({ width: 0.5, color: AppColor.glassBorder })
+                .hoverEffect(HoverEffect.Highlight)
+                .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+                .onClick(() => {
+                  this.dismissDeletePopup();
+                })
+
+                Row() {
+                  Text(this.deletingInProgress ? '处理中…' : '确认')
+                    .fontSize(AppText.caption)
+                    .fontWeight(FontWeight.Medium)
+                    .fontColor(AppColor.textOnBrand)
+                }
+                .layoutWeight(1)
+                .height(34)
+                .borderRadius(AppRadius.pill)
+                .justifyContent(FlexAlign.Center)
+                .backgroundColor(AppColor.alert)
+                .hoverEffect(HoverEffect.Highlight)
+                .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+                .opacity(this.deletingInProgress ? 0.65 : 1.0)
+                .enabled(!this.deletingInProgress)
+                .onClick(() => {
+                  this.confirmPendingDelete();
+                })
+              }
+              .width('100%')
+            }
+            .width(304)
+            .padding({ left: 20, right: 20, top: 20, bottom: 16 })
+            .borderRadius(16)
+            .backgroundBlurStyle(BlurStyle.COMPONENT_ULTRA_THICK, {
+              policy: BlurStyleActivePolicy.ALWAYS_ACTIVE,
+            })
+            .border({ width: 0.6, color: AppColor.glassBorder })
+            .shadow({ radius: 26, color: 'rgba(15, 23, 42, 0.16)', offsetX: 0, offsetY: 8 })
+            .hitTestBehavior(HitTestMode.Default)
+            .transition(
+              TransitionEffect.OPACITY
+                .combine(TransitionEffect.scale({ x: 0.94, y: 0.94 }))
+                .animation({ duration: 180, curve: Curve.Friction })
+            )
+          }
+          .width('100%')
+          .height('100%')
+          .hitTestBehavior(HitTestMode.Transparent)
+        }
       }
       .width('100%')
       .height('100%')

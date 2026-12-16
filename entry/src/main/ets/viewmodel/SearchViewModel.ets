@@ -555,6 +555,36 @@ export class SearchViewModel {
     this.selectedItem = item;
   }
 
+  /** 文件或目录移入回收站后：立即同步 Rust 索引/空间分布并从当前列表移除，顺延选中下一项。 */
+  removeDeletedItem(path: string, isDir: boolean): void {
+    SearchRepository.removeIndexedPath(path, isDir);
+    const clean: string = path.length > 1 ? path.replace(/\/+$/, '') : path;
+    const prefix: string = `${clean}/`;
+    const matchesDeleted = (p: string): boolean => p === clean || (isDir && p.startsWith(prefix));
+
+    const prevIndex: number = this.hits.findIndex((it: ResultItem): boolean => matchesDeleted(it.path));
+    const nextHits: ResultItem[] = this.hits.filter((it: ResultItem): boolean => !matchesDeleted(it.path));
+    this.lastRawHits = this.lastRawHits.filter((h: SearchHit): boolean => !matchesDeleted(h.path));
+    this.similarHits = this.similarHits.filter((it: ResultItem): boolean => !matchesDeleted(it.path));
+    this.hits = nextHits;
+    this.resultCount = nextHits.length;
+    if (this.totalMatched > 0) {
+      this.totalMatched = Math.max(nextHits.length, this.totalMatched - 1);
+    }
+
+    if (this.selectedPath.length > 0 && matchesDeleted(this.selectedPath)) {
+      if (nextHits.length > 0) {
+        const nextIdx: number = Math.min(Math.max(0, prevIndex), nextHits.length - 1);
+        this.selectedPath = nextHits[nextIdx].path;
+        this.selectedItem = nextHits[nextIdx];
+      } else {
+        this.selectedPath = '';
+        this.selectedItem = null;
+      }
+    }
+    this.doSearch(false);
+  }
+
   /**
    * 键盘上下方向键移动选中行（步长 delta = -1 / +1），返回新选中下标；无结果返回 -1。
    * 供页面同步滚动列表使选中行保持在视口内。

@@ -22,6 +22,7 @@ export struct ResultList {
   @Param scrollResetToken: number = 0;
   @Event onRequestAuth: () => void = (): void => {};
   @Event onRowInteract: () => void = (): void => {};
+  @Event onRequestDelete: (item: ResultItem) => void = (_item: ResultItem): void => {};
 
   @Local hoveredIndex: number = -1;
   @Local contextMenuPath: string = '';
@@ -302,6 +303,9 @@ export struct ResultList {
                         this.contextMenuPath = '';
                       });
                     },
+                    onRequestDelete: (target: ResultItem) => {
+                      this.onRequestDelete(target);
+                    },
                   })
                 }
               })
@@ -380,6 +384,9 @@ export struct ResultList {
                         if (this.contextMenuPath === path) {
                           this.contextMenuPath = '';
                         }
+                      },
+                      onRequestDelete: (target: ResultItem) => {
+                        this.onRequestDelete(target);
                       },
                     })
                   }

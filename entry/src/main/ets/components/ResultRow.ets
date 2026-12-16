@@ -33,6 +33,7 @@ export struct ResultRow {
   @Event onHoverChanged: (hovered: boolean) => void = (): void => {};
   @Event onContextMenuOpen: (path: string) => void = (): void => {};
   @Event onContextMenuClose: (path: string) => void = (): void => {};
+  @Event onRequestDelete: (item: ResultItem) => void = (_item: ResultItem): void => {};
 
   @Local hovered: boolean = false;
   @Local enterScale: number = 1;
@@ -166,6 +167,15 @@ export struct ResultRow {
     }
   }
 
+  private async copyFileNow(target: ResultItem = this.item): Promise<void> {
+    if (target.failed || !FileActionService.fileExists(target.path)) {
+      this.showToast(target.isFolder ? '文件夹不存在，可能已被移动或删除' : '文件不存在，可能已被移动或删除');
+      return;
+    }
+    const ok: boolean = await FileActionService.copyFile(target.path, target.isFolder);
+    this.showToast(ok ? '已复制' : '复制失败');
+  }
+
   private async copyPathNow(target: ResultItem = this.item): Promise<void> {
     const ok: boolean = await FileActionService.copyPath(target.path);
     this.showToast(ok ? '已复制文件路径' : '复制路径失败');
@@ -205,13 +215,45 @@ export struct ResultRow {
       onLocate: () => {
         this.locateNow(target);
       },
+      onCopyFile: () => {
+        this.copyFileNow(target);
+      },
       onCopyPath: () => {
         this.copyPathNow(target);
       },
       onShare: () => {
         this.shareNow(target);
       },
+      onDelete: () => {
+        this.onRequestDelete(target);
+      },
     })
+  }
+
+  /** 拖拽浮窗：通透毛玻璃胶囊（多色文件图标 + 文件名），与全应用设计语言统一。 */
+  @Builder
+  private buildDragPill(target: ResultItem) {
+    Row({ space: 8 }) {
+      SymbolGlyph(kindSymbol(target.hit.kind))
+        .fontSize(18)
+        .renderingStrategy(SymbolRenderingStrategy.MULTIPLE_COLOR)
+        .fontColor(kindSymbolColors(target.hit.kind))
+      Text(target.hit.name)
+        .fontSize(AppText.caption)
+        .fontWeight(FontWeight.Medium)
+        .fontColor(AppColor.textPrimary)
+        .maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
+        .constraintSize({ maxWidth: 220 })
+    }
+    .height(36)
+    .padding({ left: 12, right: 14 })
+    .borderRadius(18)
+    .backgroundBlurStyle(BlurStyle.COMPONENT_ULTRA_THICK, {
+      policy: BlurStyleActivePolicy.ALWAYS_ACTIVE,
+    })
+    .border({ width: 0.6, color: AppColor.glassBorder })
+    .shadow({ radius: 16, color: 'rgba(15, 23, 42, 0.14)', offsetY: 4 })
   }
 
   build() {
@@ -328,6 +370,16 @@ export struct ResultRow {
       } else {
         this.lastClickAt = now;
       }
+    })
+    .draggable(true)
+    .onDragStart((event: DragEvent): CustomBuilder => {
+      const target: ResultItem = this.item;
+      if (!target.failed && FileActionService.fileExists(target.path)) {
+        event.setData(FileActionService.buildFileUnifiedData(target.path, target.isFolder));
+      }
+      return (): void => {
+        this.buildDragPill(target);
+      };
     })
     .bindContextMenu(this.rowContextMenu(), ResponseType.RightClick, {
       borderRadius: 12,

@@ -3,8 +3,10 @@ import { AppColor, AppSpace } from '../common/theme/AppTheme';
 const KEY_OPEN: string = 'open';
 const KEY_PREVIEW: string = 'preview';
 const KEY_LOCATE: string = 'locate';
-const KEY_COPY: string = 'copy';
+const KEY_COPY_FILE: string = 'copy_file';
+const KEY_COPY_PATH: string = 'copy_path';
 const KEY_SHARE: string = 'share';
+const KEY_DELETE: string = 'delete';
 
 /** 菜单项固定尺寸常量，用于零测量精确驱动底层滑动胶囊的纵向位移。 */
 const ITEM_HEIGHT: number = 34;
@@ -23,8 +25,10 @@ export struct ResultContextMenu {
   @Event onOpen: () => void = (): void => {};
   @Event onPreview: () => void = (): void => {};
   @Event onLocate: () => void = (): void => {};
+  @Event onCopyFile: () => void = (): void => {};
   @Event onCopyPath: () => void = (): void => {};
   @Event onShare: () => void = (): void => {};
+  @Event onDelete: () => void = (): void => {};
 
   @Local hoveredKey: string = '';
   @Local pillY: number = 0;
@@ -40,7 +44,13 @@ export struct ResultContextMenu {
       if (key === KEY_OPEN) {
         return 0;
       }
-      return step + afterDivider;
+      if (key === KEY_COPY_FILE) {
+        return step + afterDivider;
+      }
+      if (key === KEY_COPY_PATH) {
+        return step * 2 + afterDivider;
+      }
+      return step * 3 + afterDivider * 2;
     }
     if (key === KEY_OPEN) {
       return 0;
@@ -51,10 +61,16 @@ export struct ResultContextMenu {
     if (key === KEY_LOCATE) {
       return step * 2 + afterDivider;
     }
-    if (key === KEY_COPY) {
+    if (key === KEY_COPY_FILE) {
       return step * 3 + afterDivider;
     }
-    return step * 4 + afterDivider * 2;
+    if (key === KEY_COPY_PATH) {
+      return step * 4 + afterDivider;
+    }
+    if (key === KEY_SHARE) {
+      return step * 5 + afterDivider * 2;
+    }
+    return step * 6 + afterDivider * 2;
   }
 
   private movePillTo(key: string): void {
@@ -120,16 +136,22 @@ export struct ResultContextMenu {
   }
 
   @Builder
-  private menuActionRow(key: string, label: string, symbol: Resource, action: () => void) {
+  private menuActionRow(
+    key: string,
+    label: string,
+    symbol: Resource,
+    action: () => void,
+    destructive: boolean = false
+  ) {
     Row({ space: 10 }) {
       SymbolGlyph(symbol)
         .fontSize(15)
-        .fontColor([this.hoveredKey === key ? AppColor.iconPrimary : AppColor.iconSecondary])
+        .fontColor([destructive ? AppColor.alert : (this.hoveredKey === key ? AppColor.iconPrimary : AppColor.iconSecondary)])
 
       Text(label)
         .fontSize(13)
         .fontWeight(FontWeight.Regular)
-        .fontColor(AppColor.textPrimary)
+        .fontColor(destructive ? AppColor.alert : AppColor.textPrimary)
         .layoutWeight(1)
         .maxLines(1)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -206,17 +228,26 @@ export struct ResultContextMenu {
         }
 
         this.menuActionRow(
-          KEY_COPY,
-          '复制路径',
+          KEY_COPY_FILE,
+          '复制',
           $r('sys.symbol.doc_text_on_doc_text'),
+          () => {
+            this.onCopyFile();
+          }
+        )
+
+        this.menuActionRow(
+          KEY_COPY_PATH,
+          '复制路径',
+          $r('sys.symbol.link'),
           () => {
             this.onCopyPath();
           }
         )
 
-        if (!this.isFolder) {
-          this.menuDivider()
+        this.menuDivider()
 
+        if (!this.isFolder) {
           this.menuActionRow(
             KEY_SHARE,
             '分享',
@@ -226,6 +257,16 @@ export struct ResultContextMenu {
             }
           )
         }
+
+        this.menuActionRow(
+          KEY_DELETE,
+          '删除',
+          $r('sys.symbol.trash'),
+          () => {
+            this.onDelete();
+          },
+          true
+        )
       }
       .width('100%')
     }

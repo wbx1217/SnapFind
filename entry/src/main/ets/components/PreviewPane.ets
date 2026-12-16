@@ -19,32 +19,16 @@ export struct PreviewPane {
   @Param selectedPath: string = '';
   @Param paneWidth: number = 276;
   @Event onInteract: () => void = (): void => {};
+  @Event onRequestDelete: (item: ResultItem) => void = (_item: ResultItem): void => {};
 
   @Local locateBounce: number = 0;
   @Local shareBounce: number = 0;
-  @Local copied: boolean = false;
-  private copyResetTimer: number = -1;
+  @Local copyBounce: number = 0;
   private disposed: boolean = false;
   private sharing: boolean = false;
 
-  @Monitor('selectedPath')
-  onSelectionChanged(): void {
-    // 切换文件时复位「已复制」状态，避免把上一个文件的复制态带过来。
-    if (this.copied) {
-      this.copied = false;
-      if (this.copyResetTimer >= 0) {
-        clearTimeout(this.copyResetTimer);
-        this.copyResetTimer = -1;
-      }
-    }
-  }
-
   aboutToDisappear(): void {
     this.disposed = true;
-    if (this.copyResetTimer >= 0) {
-      clearTimeout(this.copyResetTimer);
-      this.copyResetTimer = -1;
-    }
   }
 
   private hostContext(): common.UIAbilityContext {
@@ -119,28 +103,25 @@ export struct PreviewPane {
     }
   }
 
-  private async handleCopy(item: ResultItem): Promise<void> {
+  private async handleCopyFile(item: ResultItem): Promise<void> {
     this.onInteract();
-    const targetPath: string = item.path;
-    const ok: boolean = await FileActionService.copyPath(targetPath);
-    if (this.disposed) {
+    if (item.failed || !FileActionService.fileExists(item.path)) {
+      this.showToast(item.isFolder ? '文件夹不存在，可能已被移动或删除' : '文件不存在，可能已被移动或删除');
       return;
     }
-    if (!ok) {
-      this.showToast('复制路径失败');
-      return;
+    this.copyBounce++;
+    const ok: boolean = await FileActionService.copyFile(item.path, item.isFolder);
+    if (!this.disposed) {
+      this.showToast(ok ? '已复制' : '复制失败');
     }
-    if (this.selectedPath !== targetPath) {
-      return;
+  }
+
+  private async handleCopyPath(item: ResultItem): Promise<void> {
+    this.onInteract();
+    const ok: boolean = await FileActionService.copyPath(item.path);
+    if (!this.disposed) {
+      this.showToast(ok ? '已复制文件路径' : '复制路径失败');
     }
-    this.copied = true;
-    if (this.copyResetTimer >= 0) {
-      clearTimeout(this.copyResetTimer);
-    }
-    this.copyResetTimer = setTimeout((): void => {
-      this.copied = false;
-      this.copyResetTimer = -1;
-    }, 1400) as number;
   }
 
   private async handleShare(item: ResultItem): Promise<void> {
@@ -289,7 +270,7 @@ export struct PreviewPane {
                 .hoverEffect(HoverEffect.Highlight)
                 .onClick(() => {
                   if (this.item !== null) {
-                    this.handleCopy(this.item);
+                    this.handleCopyPath(this.item);
                   }
                 })
               }
@@ -358,8 +339,31 @@ export struct PreviewPane {
               })
             }
 
-            // 3 列无框轻盈工具键（图标 + 简洁单字/双字标签）
+            // 4 列无框轻盈工具键（复制 / 定位 / 分享 / 删除）
             Row({ space: 6 }) {
+              Column({ space: 3 }) {
+                SymbolGlyph($r('sys.symbol.doc_text_on_doc_text'))
+                  .fontSize(16)
+                  .fontColor([AppColor.iconPrimary])
+                  .symbolEffect(new BounceSymbolEffect(EffectScope.WHOLE, EffectDirection.UP), this.copyBounce)
+                Text('复制')
+                  .fontSize(10.5)
+                  .fontColor(AppColor.textSecondary)
+              }
+              .layoutWeight(1)
+              .height(48)
+              .borderRadius(10)
+              .justifyContent(FlexAlign.Center)
+              .accessibilityText('复制')
+              .backgroundColor(AppColor.subtleSurface)
+              .hoverEffect(HoverEffect.Highlight)
+              .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
+              .onClick(() => {
+                if (this.item !== null) {
+                  this.handleCopyFile(this.item);
+                }
+              })
+
               Column({ space: 3 }) {
                 SymbolGlyph($r('sys.symbol.folder'))
                   .fontSize(16)
@@ -381,29 +385,6 @@ export struct PreviewPane {
               .onClick(() => {
                 if (this.item !== null) {
                   this.handleLocate(this.item);
-                }
-              })
-
-              Column({ space: 3 }) {
-                SymbolGlyph(this.copied ? $r('sys.symbol.checkmark') : $r('sys.symbol.doc_text_on_doc_text'))
-                  .fontSize(16)
-                  .fontColor([this.copied ? AppColor.success : AppColor.iconPrimary])
-                  .symbolEffect(new ReplaceSymbolEffect(EffectScope.WHOLE), this.copied ? 1 : 0)
-                Text(this.copied ? '已复制' : '复制')
-                  .fontSize(10.5)
-                  .fontColor(this.copied ? AppColor.success : AppColor.textSecondary)
-              }
-              .layoutWeight(1)
-              .height(48)
-              .borderRadius(10)
-              .justifyContent(FlexAlign.Center)
-              .accessibilityText('复制文件路径')
-              .backgroundColor(AppColor.subtleSurface)
-              .hoverEffect(HoverEffect.Highlight)
-              .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
-              .onClick(() => {
-                if (this.item !== null) {
-                  this.handleCopy(this.item);
                 }
               })
 
@@ -430,6 +411,29 @@ export struct PreviewPane {
               .onClick(() => {
                 if (this.item !== null) {
                   this.handleShare(this.item);
+                }
+              })
+
+              Column({ space: 3 }) {
+                SymbolGlyph($r('sys.symbol.trash'))
+                  .fontSize(16)
+                  .fontColor([AppColor.alert])
+                Text('删除')
+                  .fontSize(10.5)
+                  .fontColor(AppColor.alert)
+              }
+              .layoutWeight(1)
+              .height(48)
+              .borderRadius(10)
+              .justifyContent(FlexAlign.Center)
+              .accessibilityText('移至回收站')
+              .backgroundColor(AppColor.subtleSurface)
+              .hoverEffect(HoverEffect.Highlight)
+              .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
+              .onClick(() => {
+                if (this.item !== null) {
+                  this.onInteract();
+                  this.onRequestDelete(this.item);
                 }
               })
             }
