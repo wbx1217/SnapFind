@@ -25,6 +25,8 @@ pub struct Overlay {
     seq: u64,
     added: FxHashMap<String, OverlayEntry>,
     removed: FxHashMap<String, u64>,
+    /// 已删除目录的前缀（带尾部 `/`），用于瞬间屏蔽被删文件夹下的全部子孙条目。
+    removed_dirs: Vec<(String, u64)>,
 }
 
 impl Overlay {
@@ -39,7 +41,7 @@ impl Overlay {
 
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.added.is_empty() && self.removed.is_empty()
+        self.added.is_empty() && self.removed.is_empty() && self.removed_dirs.is_empty()
     }
 
     pub fn record_added(
@@ -76,9 +78,37 @@ impl Overlay {
         self.removed.insert(path.to_string(), seq);
     }
 
+    /// 标记整个目录被删除：同时隐藏目录自身及其所有深层子孙路径。
+    pub fn record_removed_dir(&mut self, dir_path: &str) {
+        let clean = if dir_path.len() > 1 {
+            dir_path.trim_end_matches(['/', '\\'])
+        } else {
+            dir_path
+        };
+        if clean.is_empty() {
+            return;
+        }
+        self.seq += 1;
+        let seq = self.seq;
+        let prefix = if clean.ends_with('/') || clean.ends_with('\\') {
+            clean.to_string()
+        } else {
+            format!("{clean}/")
+        };
+        self.added.retain(|k, _| k != clean && !k.starts_with(&prefix));
+        self.removed.insert(clean.to_string(), seq);
+        if let Some(existing) = self.removed_dirs.iter_mut().find(|(p, _)| p == &prefix) {
+            existing.1 = seq;
+        } else {
+            self.removed_dirs.push((prefix, seq));
+        }
+    }
+
     #[inline]
     pub fn is_removed(&self, path: &str) -> bool {
         self.removed.contains_key(path)
+            || (!self.removed_dirs.is_empty()
+                && self.removed_dirs.iter().any(|(prefix, _)| path.starts_with(prefix)))
     }
 
     /// 供查询合并时读取当前所有新增/更新条目（同时可用于覆盖主索引中同路径旧条目）。
@@ -88,15 +118,24 @@ impl Overlay {
 
     #[inline]
     pub fn is_overridden(&self, path: &str) -> bool {
-        self.removed.contains_key(path) || self.added.contains_key(path)
+        self.is_removed(path) || self.added.contains_key(path)
+    }
+
+    /// 供 Treemap 缓存构造时拷贝已删除路径集合（通常为空或极小）。
+    pub fn snapshot_removed(&self) -> (rustc_hash::FxHashSet<String>, Vec<String>) {
+        let exact = self.removed.keys().cloned().collect();
+        let dirs = self.removed_dirs.iter().map(|(p, _)| p.clone()).collect();
+        (exact, dirs)
     }
 
     /// 新一代 `IndexStore` 发布后调用，裁剪掉 `seq <= up_to_seq` 的旧变更，保留扫描期间的新变更。
     pub fn prune_before(&mut self, up_to_seq: u64) {
         self.added.retain(|_, e| e.seq > up_to_seq);
         self.removed.retain(|_, &mut s| s > up_to_seq);
+        self.removed_dirs.retain(|(_, s)| *s > up_to_seq);
         self.added.shrink_to_fit();
         self.removed.shrink_to_fit();
+        self.removed_dirs.shrink_to_fit();
     }
 
     /// 仅对单个目录执行局部 `readdir + metadata` 刷新，把与 `store` 的差异写入 `Overlay`。
@@ -242,5 +281,21 @@ mod tests {
         assert!(ov.added_entries().any(|e| e.name == "new.txt"));
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn overlay_remove_dir_hides_all_descendants_and_prunes() {
+        let mut ov = Overlay::new();
+        ov.record_added("/a/sub/added.txt".to_string(), KIND_DOCUMENT, 10, 100);
+        ov.record_removed_dir("/a/sub");
+        assert!(ov.is_removed("/a/sub"));
+        assert!(ov.is_removed("/a/sub/deep/file.pdf"));
+        assert!(!ov.is_removed("/a/sub2/file.pdf"));
+        assert!(ov.added_entries().next().is_none());
+
+        let seq = ov.seq();
+        ov.prune_before(seq);
+        assert!(ov.is_empty());
+        assert!(!ov.is_removed("/a/sub/deep/file.pdf"));
     }
 }

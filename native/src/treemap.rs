@@ -41,6 +41,7 @@ use crate::file_kind::{
 };
 use crate::index::IndexSnapshot;
 use crate::model::{split_parent_name, IndexStore};
+use crate::overlay::Overlay;
 use rustc_hash::FxHashMap;
 use std::hash::Hasher;
 use std::sync::Arc;
@@ -458,7 +459,7 @@ impl AggregatedTree {
     }
 }
 
-fn build_tree(store: &IndexStore, roots: &[String]) -> AggregatedTree {
+fn build_tree(store: &IndexStore, roots: &[String], overlay: Option<&Overlay>) -> AggregatedTree {
     let mut normalized: Vec<String> = roots.iter().map(|r| normalize_root(r)).collect();
     normalized.retain(|r| !r.is_empty());
     normalized.sort_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)));
@@ -488,10 +489,15 @@ fn build_tree(store: &IndexStore, roots: &[String]) -> AggregatedTree {
         tree.root_indices.push(idx);
     }
 
+    let has_overlay = overlay.is_some_and(|ov| !ov.is_empty());
+
     // 仅遍历目录表（通常仅为总条目数的 1/15~1/20），每个目录合并直属文件后只做一次祖先汇总。
     for dir_id in 0..store.dir_count() {
         let dir_path = store.dir_path(dir_id as u32);
         if !existing.iter().any(|root| is_same_or_under(dir_path, root)) {
+            continue;
+        }
+        if has_overlay && overlay.is_some_and(|ov| ov.is_removed(dir_path)) {
             continue;
         }
         let dir_node_idx = tree.ensure_dir(dir_path);
@@ -508,8 +514,17 @@ fn build_tree(store: &IndexStore, roots: &[String]) -> AggregatedTree {
             if kind == KIND_FOLDER {
                 // 目录条目只用于还原空目录层级；其 st_size 绝不累加。
                 let full = store.full_path(idx);
+                if has_overlay && overlay.is_some_and(|ov| ov.is_removed(&full)) {
+                    continue;
+                }
                 tree.ensure_dir(&full);
                 continue;
+            }
+            if has_overlay {
+                let full = store.full_path(idx);
+                if overlay.is_some_and(|ov| ov.is_removed(&full)) {
+                    continue;
+                }
             }
             let (bytes, _) = store.metas[idx].load();
             dir_bytes = dir_bytes.saturating_add(bytes);
@@ -534,6 +549,9 @@ pub struct TreemapCache {
     tree: AggregatedTree,
     /// 来自同一次快照的真实校准状态；布局只透传，不根据字节数伪造。
     calibrating: bool,
+    /// 当前缓存构筑时被 Overlay 标记删除的路径快照（空时零开销）。
+    removed_exact: rustc_hash::FxHashSet<String>,
+    removed_dirs: Vec<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -619,6 +637,8 @@ fn collect_ranked_children(
     store: &IndexStore,
     parent: usize,
     metric: Metric,
+    removed_exact: &rustc_hash::FxHashSet<String>,
+    removed_dirs: &[String],
 ) -> Vec<ChildItem> {
     let dir_node = &tree.nodes[parent];
     let mut ranked: Vec<ChildItem> = Vec::with_capacity(dir_node.child_dirs.len());
@@ -628,11 +648,20 @@ fn collect_ranked_children(
             ranked.push(item);
         }
     }
+    let has_removed = !removed_exact.is_empty() || !removed_dirs.is_empty();
     if dir_node.store_dir_id != u32::MAX {
         for &doc_id in store.docs_in_dir(dir_node.store_dir_id) {
             let idx = doc_id as usize;
             if u32::from(store.entries[idx].kind) == KIND_FOLDER {
                 continue;
+            }
+            if has_removed {
+                let full = store.full_path(idx);
+                if removed_exact.contains(&full)
+                    || removed_dirs.iter().any(|p| full.starts_with(p))
+                {
+                    continue;
+                }
             }
             let item = ChildItem::File(doc_id);
             if item.value(tree, store, metric) > 0 {
@@ -649,13 +678,29 @@ fn collect_ranked_children(
 }
 
 impl TreemapCache {
+    #[cfg(test)]
     pub fn build(store: Arc<IndexStore>, roots: &[String], key: CacheKey) -> Self {
-        let tree = build_tree(&store, roots);
+        Self::build_with_overlay(store, roots, key, None)
+    }
+
+    pub fn build_with_overlay(
+        store: Arc<IndexStore>,
+        roots: &[String],
+        key: CacheKey,
+        overlay: Option<&Overlay>,
+    ) -> Self {
+        let tree = build_tree(&store, roots, overlay);
+        let (removed_exact, removed_dirs) = match overlay {
+            Some(ov) if !ov.is_empty() => ov.snapshot_removed(),
+            _ => (rustc_hash::FxHashSet::default(), Vec::new()),
+        };
         Self {
             key,
             store,
             tree,
             calibrating: !key.calibration_done,
+            removed_exact,
+            removed_dirs,
         }
     }
 
@@ -711,7 +756,14 @@ impl TreemapCache {
             })
             .collect();
 
-        let ranked = collect_ranked_children(&self.tree, &self.store, root_idx, metric);
+        let ranked = collect_ranked_children(
+            &self.tree,
+            &self.store,
+            root_idx,
+            metric,
+            &self.removed_exact,
+            &self.removed_dirs,
+        );
         result.top_children = ranked
             .iter()
             .take(8)
@@ -746,6 +798,7 @@ impl TreemapCache {
             max_depth,
             metric,
             &opts,
+            (&self.removed_exact, &self.removed_dirs),
             &mut result.tiles,
         );
         result
@@ -794,12 +847,13 @@ fn layout_children(
     max_depth: u32,
     metric: Metric,
     opts: &LayoutOptions,
+    removed: (&rustc_hash::FxHashSet<String>, &[String]),
     out: &mut Vec<Tile>,
 ) {
     if area.w <= 0.0 || area.h <= 0.0 {
         return;
     }
-    let ranked = collect_ranked_children(tree, store, parent, metric);
+    let ranked = collect_ranked_children(tree, store, parent, metric, removed.0, removed.1);
     if ranked.is_empty() {
         return;
     }
@@ -844,7 +898,7 @@ fn layout_children(
         }
     }
     let rects = squarify(&values, area);
-    emit_tiles(tree, store, parent, &slots, &rects, depth, max_depth, metric, opts, out);
+    emit_tiles(tree, store, parent, &slots, &rects, depth, max_depth, metric, opts, removed, out);
 }
 
 /// 一个参与 squarify 的槽位：真实目录/文件子项或合并后的 Others。
@@ -868,6 +922,7 @@ fn emit_tiles(
     max_depth: u32,
     metric: Metric,
     opts: &LayoutOptions,
+    removed: (&rustc_hash::FxHashSet<String>, &[String]),
     out: &mut Vec<Tile>,
 ) {
     let parent_path = tree.nodes[parent].path.clone();
@@ -931,7 +986,18 @@ fn emit_tiles(
                 rect.w,
                 rect.bottom() - header.bottom(),
             );
-            layout_children(tree, store, dir_idx as usize, body, depth + 1, max_depth, metric, opts, out);
+            layout_children(
+                tree,
+                store,
+                dir_idx as usize,
+                body,
+                depth + 1,
+                max_depth,
+                metric,
+                opts,
+                removed,
+                out,
+            );
         }
     }
 }
@@ -1091,6 +1157,7 @@ mod tests {
             1,
             Metric::Bytes,
             &opts,
+            (&c.removed_exact, &c.removed_dirs),
             &mut tiles,
         );
         let others: Vec<&Tile> = tiles.iter().filter(|t| t.is_others).collect();

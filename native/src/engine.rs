@@ -421,9 +421,34 @@ impl SearchEngine {
         let store = self.index.current_store();
         let changed = self.overlay.write().refresh_dir(dir_path, &store);
         if changed {
+            *self.treemap_cache.lock() = None;
+            *self.narrow_cache.lock() = None;
             self.index.bump_revision();
         }
         changed
+    }
+
+    /// 主动从内存索引与空间分布中移除已删除的文件或整个目录子树，无需等待下次扫描。
+    pub fn remove_indexed_path(&self, path: &str, is_dir: bool) {
+        let clean = if path.len() > 1 {
+            path.trim_end_matches(['/', '\\'])
+        } else {
+            path
+        };
+        if clean.is_empty() {
+            return;
+        }
+        {
+            let mut ov = self.overlay.write();
+            if is_dir {
+                ov.record_removed_dir(clean);
+            } else {
+                ov.record_removed(clean);
+            }
+        }
+        *self.treemap_cache.lock() = None;
+        *self.narrow_cache.lock() = None;
+        self.index.bump_revision();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -537,7 +562,13 @@ impl SearchEngine {
         if stale {
             // 先释放旧缓存再建新缓存，防止大索引重建瞬间双倍峰值内存。
             *guard = None;
-            *guard = Some(TreemapCache::build(Arc::clone(&store), &roots, key));
+            let ov = self.overlay.read();
+            *guard = Some(TreemapCache::build_with_overlay(
+                Arc::clone(&store),
+                &roots,
+                key,
+                Some(&*ov),
+            ));
         }
         guard
             .as_ref()
@@ -734,5 +765,42 @@ mod tests {
             0,
         );
         assert_eq!(after.total_matched, 0, "ENOENT file must be auto-hidden via Overlay");
+    }
+
+    #[test]
+    fn remove_indexed_path_updates_search_and_treemap() {
+        use crate::file_kind::{KIND_ALL, KIND_DOCUMENT, KIND_FOLDER};
+
+        let engine = SearchEngine::new();
+        {
+            let mut cfg = engine.config.write();
+            cfg.roots = vec!["/root".to_string()];
+        }
+        let g = engine.index.begin_generation();
+        let mut b = IndexBuilder::with_capacity(4);
+        b.push_path("/root/keep.txt", KIND_DOCUMENT, 100, 10);
+        b.push_path("/root/sub", KIND_FOLDER, 0, 10);
+        b.push_path("/root/sub/a.pdf", KIND_DOCUMENT, 200, 10);
+        b.push_path("/root/sub/nested/b.pdf", KIND_DOCUMENT, 300, 10);
+        engine.index.commit_namespace(g, b.finish(), true).unwrap();
+        engine.index.finish_calibration(g, true);
+
+        assert_eq!(engine.compute_treemap("", 800.0, 600.0, 3, Metric::Bytes).total_bytes, 600);
+
+        // 删除整个目录 /root/sub：搜索与空间分布必须瞬间全部移除子孙
+        engine.remove_indexed_path("/root/sub", true);
+        let (res, _) = engine.search_with_mode(
+            "pdf",
+            KIND_ALL,
+            10,
+            SortSpec::new(SortField::Relevance, false),
+            &[],
+            SearchMode::Primary,
+            0,
+        );
+        assert_eq!(res.total_matched, 0);
+        let tm = engine.compute_treemap("", 800.0, 600.0, 3, Metric::Bytes);
+        assert_eq!(tm.total_bytes, 100);
+        assert_eq!(tm.total_files, 1);
     }
 }

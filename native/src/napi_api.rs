@@ -403,6 +403,14 @@ pub fn clear_frecency() {
     engine().clone().clear_frecency();
 }
 
+/// 主动通知索引层某文件或目录已被移至回收站/删除，立即从搜索与空间分布中隐藏。
+#[napi(js_name = "removeIndexedPath")]
+pub fn remove_indexed_path(path: String, is_dir: bool) {
+    if is_valid_abs_path(&path) {
+        engine().remove_indexed_path(&path, is_dir);
+    }
+}
+
 #[napi(js_name = "updateScanRoots")]
 pub fn update_scan_roots(
     roots: Vec<String>,
