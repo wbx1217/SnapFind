@@ -16,6 +16,7 @@ Git root is `fileSearch_ohos/` (not the outer workspace folder).
 - **Checking search V2 / treemap specs**: read `docs/SPEC-SEARCH-V2.md` or `docs/SPEC-TREEMAP-VIEW.md`.
 
 ## Hard Invariants
+- **Strict ArkUI V2 only**: Always use V2 decorators (`@ComponentV2`, `@ObservedV2`, `@Local`, `@Param`, `@Once`, `@Event`, `@Trace`, `@Monitor`, `@Computed`, `@Provider`/`@Consumer`, `AppStorageV2`) and V2 advanced components (`AlertDialogV2`, `ConfirmDialogV2`, `LoadingDialogV2`, `PopupV2`, etc. via `promptAction.openCustomDialog`). Never introduce V1 decorators (`@Component`, `@State`, `@Prop`, `@Link`, `@Provide`/`@Consume`, `@Observed`, `@ObjectLink`, `@Watch`, `@CustomDialog`, `CustomDialogController`) or V1 advanced components unless there is an unavoidable platform limitation.
 - Keep `entry/src/main/ets/domain/*.ets` pure TypeScript with zero `@kit.*` or `@ohos.*` imports.
 - Pass all 64-bit byte counts across N-API as decimal `String` (never JS `BigInt` or `u64`).
 - Maintain strict clean-room authorship; never copy code from AGPL/GPL projects.

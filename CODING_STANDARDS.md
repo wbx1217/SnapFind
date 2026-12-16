@@ -15,6 +15,7 @@ Consult this document during code review. Compiler-checked rules (ArkTS strict t
 - **Keep `index.d.ts` in lockstep**: Every `#[napi]` export added to `napi_api.rs` must appear in `entry/src/main/cpp/types/libfilesearch/index.d.ts` with decimal `string` for 64-bit byte counts.
 
 ## 3. ArkUI V2 & Interaction (`entry/src/main/ets/viewmodel/`, `components/`, `pages/`)
+- **Strict V2-only components & decorators**: The entire project is strictly V2. Always use V2 decorators (`@ComponentV2`, `@ObservedV2`, `@Local`, `@Param`, `@Event`, `@Trace`, `@Monitor`, `@Computed`, `AppStorageV2`) and V2 advanced components (`AlertDialogV2` + `AdvancedDialogV2Button`, `ConfirmDialogV2`, `PopupV2`, etc. with `promptAction.openCustomDialog`). Do not mix in V1 decorators (`@Component`, `@State`, `@Prop`, `@Link`, `@Observed`, `@ObjectLink`, `@Watch`, `@CustomDialog`, `CustomDialogController`) or V1 advanced components (`AlertDialog`, `ConfirmDialog`, `Chip`, `SegmentButton`, etc.) unless an unavoidable platform gap forces it (and document why).
 - **ADR-005 single `Repeat` per `List`**: A `List` containing `Repeat(...).virtualScroll()` must not also contain sibling `ListItem` or `ForEach` blocks. Place auxiliary sections (e.g. collapsible Similar Results) outside the primary `Repeat` `List`.
 - **Reactive fields in `@ComponentV2` / `@ObservedV2`**: Any field read in `build()` and mutated in callbacks (`onFocus`, `onBlur`, `onClick`, async `.then`) must be `@Local` (in components) or `@Trace` (in ViewModels).
 - **Cursor-agnostic text & focus handling**:
