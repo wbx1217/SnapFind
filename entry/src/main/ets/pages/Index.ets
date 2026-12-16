@@ -11,9 +11,12 @@ import { KIND_ALL, KIND_FOLDER } from '../common/constants/SearchKinds';
 import { AppColor, AppRadius, AppSpace, AppText } from '../common/theme/AppTheme';
 import { scanRootLabel } from '../common/util/FileKindIcon';
 import { QueryToken, shouldCollapseTokens, shouldPopTokenOnBackspace } from '../domain/QueryTokens';
+import { HandoffPayload } from '../domain/QuickSessionState';
+import { QuickLauncherCoordinator } from '../data/service/QuickLauncherCoordinator';
 import { Breadcrumb, buildBreadcrumbs, parentPathOf } from '../domain/TreemapViewport';
 import { DirectoryScopeSheet } from '../components/DirectoryScopeSheet';
 import { HelpGuideSheet } from '../components/HelpGuideSheet';
+import { LauncherSettingsSheet } from '../components/LauncherSettingsSheet';
 import { IndexStatusPill } from '../components/IndexStatusPill';
 import { PreviewPane } from '../components/PreviewPane';
 import { ResultList } from '../components/ResultList';
@@ -77,6 +80,7 @@ struct Index {
   @Local windowWidth: number = 1080;
   @Local showScopeSheet: boolean = false;
   @Local showHelpSheet: boolean = false;
+  @Local showSettingsSheet: boolean = false;
   @Local scopeInitialSetup: boolean = false;
   @Local scopeCloseToken: number = 0;
   private listScroller: Scroller = new Scroller();
@@ -118,6 +122,23 @@ struct Index {
   aboutToAppear(): void {
     this.disposed = false;
     this.vm.onStatus(this.statusListener);
+    QuickLauncherCoordinator.setMainCallbacks(
+      (payload: HandoffPayload) => {
+        this.viewMode = 0;
+        this.vm.applyHandoff(payload);
+        setTimeout(() => {
+          try {
+            this.getUIContext().getFocusController().requestFocus(MAIN_SEARCH_ID);
+          } catch (_err) {
+            // ignore
+          }
+        }, 40);
+      },
+      () => {
+        this.vm.rescan();
+      },
+      null
+    );
     this.initApp();
   }
 
@@ -127,6 +148,7 @@ struct Index {
 
   aboutToDisappear(): void {
     this.disposed = true;
+    QuickLauncherCoordinator.setMainCallbacks(null, null, null);
     this.closeDeleteDialog();
     this.vm.offStatus(this.statusListener);
     FileActionService.clearActiveKnockShare();
@@ -334,7 +356,7 @@ struct Index {
    * （如 Ctrl+C/V/A/X/Z、Shift+↑/↓、Ctrl+Space、Logo+↑/↓ 等），避免与系统或编辑快捷键冲突。
    */
   private handleSearchPreImeKey(event: KeyEvent): boolean {
-    if (event.type !== KeyType.Down || this.showScopeSheet || this.showHelpSheet || this.showQuickActions || this.deleteDialogOpen) {
+    if (event.type !== KeyType.Down || this.showScopeSheet || this.showHelpSheet || this.showSettingsSheet || this.showQuickActions || this.deleteDialogOpen) {
       return false;
     }
 
@@ -497,6 +519,15 @@ struct Index {
         event.stopPropagation();
       } else if (noModifier && (event.keyCode === KeyCode.KEYCODE_ENTER || event.keyCode === KeyCode.KEYCODE_NUMPAD_ENTER)) {
         this.runQuickAction(this.quickActionIndex);
+        event.stopPropagation();
+      }
+      return;
+    }
+
+    // 右侧偏好设置抽屉打开时，仅无修饰键 Esc 关闭。
+    if (this.showSettingsSheet) {
+      if (noModifier && event.keyCode === KeyCode.KEYCODE_ESCAPE) {
+        this.closeSettingsSheet();
         event.stopPropagation();
       }
       return;
@@ -999,6 +1030,20 @@ struct Index {
     if (!ok) {
       this.showToast('该文件类型暂不支持系统快速预览');
     }
+  }
+
+  private openSettingsSheet(): void {
+    this.focusWorkspace();
+    this.getUIContext().animateTo({ duration: 240, curve: Curve.Friction }, () => {
+      this.showHelpSheet = false;
+      this.showSettingsSheet = true;
+    });
+  }
+
+  private closeSettingsSheet(): void {
+    this.getUIContext().animateTo({ duration: 220, curve: Curve.Friction }, () => {
+      this.showSettingsSheet = false;
+    });
   }
 
   private openHelpSheet(): void {
@@ -1636,6 +1681,26 @@ struct Index {
                 this.openHelpSheet();
               }
             })
+
+            Stack() {
+              SymbolGlyph($r('sys.symbol.gearshape'))
+                .fontSize(15)
+                .fontColor([this.showSettingsSheet ? AppColor.iconPrimary : AppColor.iconSecondary])
+            }
+            .width(32)
+            .height(32)
+            .borderRadius(9)
+            .accessibilityText('偏好设置')
+            .backgroundColor(this.showSettingsSheet ? AppColor.rowSelected : Color.Transparent)
+            .hoverEffect(HoverEffect.Highlight)
+            .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
+            .onClick(() => {
+              if (this.showSettingsSheet) {
+                this.closeSettingsSheet();
+              } else {
+                this.openSettingsSheet();
+              }
+            })
           }
           .justifyContent(FlexAlign.End)
         }
@@ -1757,6 +1822,38 @@ struct Index {
             TransitionEffect.move(TransitionEdge.END)
               .combine(TransitionEffect.OPACITY)
               .animation({ duration: 260, curve: Curve.Friction })
+          )
+        }
+
+        // 右侧滑出式「偏好设置」抽屉
+        if (this.showSettingsSheet) {
+          Column()
+            .width('100%')
+            .height('100%')
+            .backgroundColor(AppColor.scrim)
+            .transition(
+              TransitionEffect.OPACITY
+                .animation({ duration: 200, curve: Curve.EaseOut })
+            )
+            .onClick(() => {
+              this.closeSettingsSheet();
+            })
+
+          Column() {
+            LauncherSettingsSheet({
+              sheetWidth: Math.min(420, Math.max(350, Math.round(this.windowWidth * 0.36))),
+              onClose: () => {
+                this.closeSettingsSheet();
+              }
+            })
+          }
+          .height('100%')
+          .alignSelf(ItemAlign.End)
+          .position({ right: 0, top: 0 })
+          .transition(
+            TransitionEffect.translate({ x: 420 })
+              .combine(TransitionEffect.OPACITY)
+              .animation({ duration: 240, curve: Curve.Friction })
           )
         }
 

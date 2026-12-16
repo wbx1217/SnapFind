@@ -28,6 +28,8 @@ const SEEDS = [
   'domain/QueryTokens.ets',
   'domain/SimilarListModel.ets',
   'domain/SearchSeqGate.ets',
+  'domain/QuickLauncherPolicy.ets',
+  'domain/QuickSessionState.ets',
   'common/util/FormatUtils.ets',
   'common/util/HighlightUtils.ets',
 ];

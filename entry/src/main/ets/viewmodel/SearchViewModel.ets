@@ -18,6 +18,7 @@ import { SoundFeedbackService } from '../data/service/SoundFeedbackService';
 import { RootWatcherService } from '../data/service/RootWatcherService';
 import { ResultItem } from '../data/model/ResultItem';
 import { SearchSeqGate } from '../domain/SearchSeqGate';
+import { HandoffPayload } from '../domain/QuickSessionState';
 import { normalizeExtInput } from '../domain/ExtFilter';
 import { extsMatchMask } from '../domain/ExtTable';
 import { sortScanRoots } from '../common/util/FileKindIcon';
@@ -751,6 +752,14 @@ export class SearchViewModel {
    * 换代会让旧校准线程在下一个批次边界自行退出（`ScanJob::is_stale`），
    * 它的写入与收尾都会被索引层的代际门禁拒绝。
    */
+  /** 接收来自全局快速搜索窗的无损交接：同步关键词、胶囊与类型筛选并立即重查。 */
+  applyHandoff(payload: HandoffPayload): void {
+    this.query = payload.rawQuery;
+    this.queryTokens = payload.tokens.slice();
+    this.activeMask = payload.typeMask;
+    this.doSearch(true);
+  }
+
   rescan(): boolean {
     const now: number = Date.now();
     if (!this.authorized || this.selectedCount === 0 || this.scanning || now - this.lastRescanAt < RESCAN_MIN_INTERVAL_MS) {

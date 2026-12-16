@@ -3,6 +3,7 @@ import { hilog } from '@kit.PerformanceAnalysisKit';
 import { window } from '@kit.ArkUI';
 import { LOG_DOMAIN } from '../common/constants/AppConfig';
 import { SearchRepository } from '../data/repository/SearchRepository';
+import { QuickLauncherCoordinator } from '../data/service/QuickLauncherCoordinator';
 
 const TAG = 'EntryAbility';
 
@@ -11,6 +12,7 @@ export default class EntryAbility extends UIAbility {
   }
 
   onDestroy(): void {
+    QuickLauncherCoordinator.cleanup();
     SearchRepository.flushSnapshot();
   }
 
@@ -24,9 +26,18 @@ export default class EntryAbility extends UIAbility {
 
     // 2in1 窗口顶栏保留系统原生「应用图标 + 闪搜」标识，下方工具栏不再重复展示应用名。
     try {
-      windowStage.getMainWindowSync().setWindowTitle('闪搜');
+      const mainWin = windowStage.getMainWindowSync();
+      mainWin.setWindowTitle('闪搜');
+      QuickLauncherCoordinator.init(this.context, mainWin);
+      mainWin.on('windowWillClose', async (): Promise<boolean> => {
+        if (!QuickLauncherCoordinator.isCloseToTrayEnabled()) {
+          return false;
+        }
+        QuickLauncherCoordinator.hideMainToTray();
+        return true;
+      });
     } catch (err) {
-      hilog.error(LOG_DOMAIN, TAG, 'setWindowTitle failed: %{public}s', JSON.stringify(err));
+      hilog.error(LOG_DOMAIN, TAG, 'mainWindow setup failed: %{public}s', JSON.stringify(err));
     }
 
     try {
