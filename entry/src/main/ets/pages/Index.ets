@@ -1238,12 +1238,10 @@ struct Index {
     .height(36)
   }
 
-  /** 空间分布工作区：侧栏 + （面包屑/Canvas）+ 可折叠详情栏。 */
+  /** 空间分布右侧内容区：（面包屑/Canvas）+ 可折叠详情栏（左侧栏由外层工作区跨模式常驻复用）。 */
   @Builder
   private treemapWorkspace() {
     Row() {
-      this.sidebarPane(true)
-
       Column({ space: AppSpace.sm }) {
         this.treemapToolbar()
         Stack() {
@@ -1289,10 +1287,8 @@ struct Index {
         )
       }
     }
-    .width('100%')
     .layoutWeight(1)
-    .backgroundColor(AppColor.pageAlt)
-    .clip(true)
+    .height('100%')
   }
 
   build() {
@@ -1670,13 +1666,13 @@ struct Index {
         })
         .border({ width: { bottom: 0.5 }, color: { bottom: AppColor.cardBorder } })
 
-        // 主体工作区：列表三栏与空间分布三栏互斥，模式切换不互相污染状态。
-        if (this.viewMode === 1) {
-          this.treemapWorkspace()
-        } else {
-          Row() {
-            this.sidebarPane(false)
+        // 主体工作区：左侧常驻侧边栏跨模式复用同一实例（切换列表/空间分布零闪烁），右侧内容区互斥切换。
+        Row() {
+          this.sidebarPane(this.viewMode === 1)
 
+          if (this.viewMode === 1) {
+            this.treemapWorkspace()
+          } else {
             // 中间：后缀筛选条 + 卡片式结果表
             Column({ space: AppSpace.sm }) {
               SearchFilterBar({
@@ -1731,11 +1727,11 @@ struct Index {
               )
             }
           }
-          .width('100%')
-          .layoutWeight(1)
-          .backgroundColor(AppColor.pageAlt)
-          .clip(true)
         }
+        .width('100%')
+        .layoutWeight(1)
+        .backgroundColor(AppColor.pageAlt)
+        .clip(true)
       }
         .width('100%')
         .height('100%')
