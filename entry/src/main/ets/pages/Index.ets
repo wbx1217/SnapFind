@@ -126,10 +126,7 @@ struct Index {
 
   aboutToDisappear(): void {
     this.disposed = true;
-    if (this.deleteDialogController !== null) {
-      this.deleteDialogController.close();
-      this.deleteDialogController = null;
-    }
+    this.closeDeleteDialog();
     this.vm.offStatus(this.statusListener);
     FileActionService.clearActiveKnockShare();
     this.treemapVm.destroy();
@@ -697,6 +694,14 @@ struct Index {
     this.showToast(msg);
   }
 
+  private closeDeleteDialog(): void {
+    this.deleteDialogOpen = false;
+    if (this.deleteDialogController !== null) {
+      this.deleteDialogController.close();
+      this.deleteDialogController = null;
+    }
+  }
+
   private requestDeleteItem(item: ResultItem): void {
     if (this.deleteDialogOpen || this.deletingPaths.has(item.path)) {
       return;
@@ -710,17 +715,15 @@ struct Index {
         content: `确定将「${item.hit.name}」移至回收站吗？`,
         primaryButton: {
           value: '取消',
-          buttonStyle: ButtonStyleMode.TEXTUAL,
           action: () => {
-            this.deleteDialogOpen = false;
+            this.closeDeleteDialog();
           },
         },
         secondaryButton: {
           value: '确认',
-          buttonStyle: ButtonStyleMode.TEXTUAL,
           role: ButtonRole.ERROR,
           action: () => {
-            this.deleteDialogOpen = false;
+            this.closeDeleteDialog();
             if (!this.disposed) {
               this.executeDeleteToTrash(item);
             }
