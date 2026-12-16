@@ -152,6 +152,7 @@ export function updateScanRoots(
 export function recordVisit(path: string, isDir: boolean): void;
 export function setFrecencyEnabled(enabled: boolean): void;
 export function clearFrecency(): void;
+export function removeIndexedPath(path: string, isDir: boolean): void;
 /**
  * 搜索。
  * @param sortField 0=名称 1=修改时间 2=大小 3=智能相关度
@@ -215,6 +216,7 @@ declare const engine: {
   recordVisit(path: string, isDir: boolean): void;
   setFrecencyEnabled(enabled: boolean): void;
   clearFrecency(): void;
+  removeIndexedPath(path: string, isDir: boolean): void;
   search(
     query: string,
     typeMask: number,

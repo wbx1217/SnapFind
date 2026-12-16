@@ -72,6 +72,16 @@ export class SearchRepository {
     }
   }
 
+  /** 主动从内存索引与空间分布中移除已移入回收站的文件或目录。 */
+  static removeIndexedPath(path: string, isDir: boolean): void {
+    try {
+      SearchEngineBridge.removeIndexedPath(path, isDir);
+    } catch (err) {
+      const e = err as BusinessError;
+      hilog.warn(LOG_DOMAIN, LOG_TAG, `removeIndexedPath failed: ${e.code}`);
+    }
+  }
+
   /** 应用退到后台时把索引落盘。失败不影响任何功能。 */
   static flushSnapshot(): void {
     try {

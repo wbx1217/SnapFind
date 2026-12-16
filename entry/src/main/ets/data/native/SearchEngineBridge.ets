@@ -40,6 +40,10 @@ export class SearchEngineBridge {
     engine.clearFrecency();
   }
 
+  static removeIndexedPath(path: string, isDir: boolean): void {
+    engine.removeIndexedPath(path, isDir);
+  }
+
   /** 应用退到后台时调用：把索引落盘，保证下次冷启动秒开。 */
   static flushSnapshot(): void {
     engine.flushSnapshot();

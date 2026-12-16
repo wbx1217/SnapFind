@@ -21,7 +21,15 @@ export class RootAuthService {
     this.context = context;
   }
 
-  private static policyOf(uri: string): fileShare.PolicyInfo {
+  private static rwPolicyOf(uri: string): fileShare.PolicyInfo {
+    const policy: fileShare.PolicyInfo = {
+      uri: uri,
+      operationMode: fileShare.OperationMode.READ_MODE | fileShare.OperationMode.WRITE_MODE,
+    };
+    return policy;
+  }
+
+  private static roPolicyOf(uri: string): fileShare.PolicyInfo {
     const policy: fileShare.PolicyInfo = {
       uri: uri,
       operationMode: fileShare.OperationMode.READ_MODE,
@@ -51,7 +59,11 @@ export class RootAuthService {
         return null;
       }
       const uri: string = uris[0];
-      await fileShare.persistPermission([RootAuthService.policyOf(uri)]);
+      try {
+        await fileShare.persistPermission([RootAuthService.rwPolicyOf(uri)]);
+      } catch (_rwErr) {
+        await fileShare.persistPermission([RootAuthService.roPolicyOf(uri)]);
+      }
       const rawPath: string = new fileUri.FileUri(uri).path;
       const path: string = rawPath.length > 1 ? rawPath.replace(/\/+$/, '') : rawPath;
       const root: AuthorizedRoot = {
@@ -68,24 +80,33 @@ export class RootAuthService {
     }
   }
 
-  /** 冷启动激活已持久化的授权；失败返回 false，上层可按需重新发起授权。 */
+  /** 冷启动激活已持久化的授权：优先尝试读写双权限，兼容老用户的只读授权。 */
   async activate(uri: string): Promise<boolean> {
     try {
-      await fileShare.activatePermission([RootAuthService.policyOf(uri)]);
+      await fileShare.activatePermission([RootAuthService.rwPolicyOf(uri)]);
       return true;
-    } catch (err) {
-      const e = err as BusinessError;
-      hilog.error(LOG_DOMAIN, LOG_TAG, `activate permission failed: ${e.code}`);
-      return false;
+    } catch (_rwErr) {
+      try {
+        await fileShare.activatePermission([RootAuthService.roPolicyOf(uri)]);
+        return true;
+      } catch (err) {
+        const e = err as BusinessError;
+        hilog.error(LOG_DOMAIN, LOG_TAG, `activate permission failed: ${e.code}`);
+        return false;
+      }
     }
   }
 
   async release(uri: string): Promise<void> {
     try {
-      await fileShare.deactivatePermission([RootAuthService.policyOf(uri)]);
-    } catch (err) {
-      const e = err as BusinessError;
-      hilog.error(LOG_DOMAIN, LOG_TAG, `deactivate permission failed: ${e.code}`);
+      await fileShare.deactivatePermission([RootAuthService.rwPolicyOf(uri)]);
+    } catch (_rwErr) {
+      try {
+        await fileShare.deactivatePermission([RootAuthService.roPolicyOf(uri)]);
+      } catch (err) {
+        const e = err as BusinessError;
+        hilog.error(LOG_DOMAIN, LOG_TAG, `deactivate permission failed: ${e.code}`);
+      }
     }
   }
 

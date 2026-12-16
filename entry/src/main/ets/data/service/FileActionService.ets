@@ -1,13 +1,16 @@
 import { common, OpenLinkOptions, Want, wantConstant } from '@kit.AbilityKit';
-import { uniformTypeDescriptor } from '@kit.ArkData';
+import { unifiedDataChannel, uniformTypeDescriptor } from '@kit.ArkData';
 import { window } from '@kit.ArkUI';
 import { BusinessError, pasteboard } from '@kit.BasicServicesKit';
 import { fileIo, fileUri } from '@kit.CoreFileKit';
+import { fileManagerService } from '@kit.FileManagerServiceKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { filePreview } from '@kit.PreviewKit';
 import { harmonyShare, systemShare } from '@kit.ShareKit';
 import { LOG_DOMAIN, LOG_TAG } from '../../common/constants/AppConfig';
 import { SearchEngineBridge } from '../native/SearchEngineBridge';
+
+export type TrashResult = 'ok' | 'not_found' | 'no_permission' | 'unsupported' | 'failed';
 
 /**
  * 文件级系统交互能力：打开、PreviewKit 快速预览、打开所在目录、复制路径、ShareKit 系统分享。
@@ -221,6 +224,67 @@ export class FileActionService {
       const e = err as BusinessError;
       hilog.error(LOG_DOMAIN, LOG_TAG, `copyPath failed: code=${e.code} msg=${e.message}`);
       return false;
+    }
+  }
+
+  /** 构造可供系统剪贴板与跨应用拖拽共用的 UDMF 文件/目录数据。 */
+  static buildFileUnifiedData(path: string, isFolder: boolean): unifiedDataChannel.UnifiedData {
+    const cleanPath: string = FileActionService.normalizePath(path);
+    const uri: string = fileUri.getUriFromPath(cleanPath);
+    const slash: number = cleanPath.lastIndexOf('/');
+    const leaf: string = slash >= 0 ? cleanPath.slice(slash + 1) : cleanPath;
+    const record: unifiedDataChannel.File = isFolder
+      ? new unifiedDataChannel.Folder()
+      : new unifiedDataChannel.File();
+    record.uri = uri;
+    record.details = {
+      'name': leaf,
+    };
+    return new unifiedDataChannel.UnifiedData(record);
+  }
+
+  /** 复制真实文件或目录到系统剪贴板，支持在桌面/文件管理器/第三方应用中 Ctrl+V 直接粘贴。 */
+  static async copyFile(path: string, isFolder: boolean): Promise<boolean> {
+    if (!FileActionService.fileExists(path)) {
+      return false;
+    }
+    try {
+      const data: unifiedDataChannel.UnifiedData = FileActionService.buildFileUnifiedData(path, isFolder);
+      await pasteboard.getSystemPasteboard().setUnifiedData(data);
+      FileActionService.safeRecordVisit(FileActionService.normalizePath(path), isFolder);
+      hilog.info(LOG_DOMAIN, LOG_TAG, `copyFile ok: isFolder=${isFolder}`);
+      return true;
+    } catch (err) {
+      const e = err as BusinessError;
+      hilog.error(LOG_DOMAIN, LOG_TAG, `copyFile failed: code=${e.code} msg=${e.message}`);
+      return false;
+    }
+  }
+
+  /** 调用鸿蒙 FileManagerServiceKit 将文件或目录移至系统回收站（非彻底删除）。 */
+  static async moveToTrash(path: string): Promise<TrashResult> {
+    const cleanPath: string = FileActionService.normalizePath(path);
+    if (!canIUse('SystemCapability.FileManagement.FileManagerService.Core')) {
+      return 'unsupported';
+    }
+    if (!FileActionService.fileExists(cleanPath)) {
+      return 'not_found';
+    }
+    try {
+      const uri: string = fileUri.getUriFromPath(cleanPath);
+      await fileManagerService.deleteToTrash(uri);
+      hilog.info(LOG_DOMAIN, LOG_TAG, 'moveToTrash ok');
+      return 'ok';
+    } catch (err) {
+      const e = err as BusinessError;
+      hilog.error(LOG_DOMAIN, LOG_TAG, `moveToTrash failed: code=${e.code} msg=${e.message}`);
+      if (e.code === 1014000001 || e.code === 13900012 || e.code === 201) {
+        return 'no_permission';
+      }
+      if (e.code === 1014000002 || e.code === 13900002) {
+        return 'not_found';
+      }
+      return 'failed';
     }
   }
 
