@@ -26,6 +26,8 @@ export struct IndexStatusPill {
   @Local spinAngle: number = 0;
   /** 展示层最短忙碌保底态，确保极快扫描也能呈现完整一圈旋转。 */
   @Local visualHold: boolean = false;
+  /** 忙碌阶段文案快照：避免 calibrating 刚结束、visualHold 仍在补完最后一圈时回跳成「扫描中」。 */
+  @Local busyLabel: string = '扫描中';
   /** 扫描完成瞬态（1000ms）：左侧「扫描完成」与右侧打勾严格同步出现和消失。 */
   @Local doneFlash: boolean = false;
 
@@ -76,6 +78,7 @@ export struct IndexStatusPill {
   private beginVisualCycle(): void {
     this.clearDoneTimer();
     this.doneFlash = false;
+    this.busyLabel = '扫描中';
     if (this.holdTimer >= 0) {
       clearTimeout(this.holdTimer);
       this.holdTimer = -1;
@@ -128,6 +131,7 @@ export struct IndexStatusPill {
 
   private syncBusyAnimations(): void {
     if (this.isRealBusy()) {
+      this.busyLabel = this.calibrating ? '校验中' : '扫描中';
       this.clearDoneTimer();
       this.doneFlash = false;
       if (this.holdTimer >= 0) {
@@ -190,19 +194,8 @@ export struct IndexStatusPill {
   build() {
     // 一体化单胶囊容器：左侧状态文案 + 右侧内嵌旋转/打勾动态图标按钮
     Row({ space: 6 }) {
-      if (this.calibrating) {
-        Text('校验中')
-          .constraintSize({ minWidth: 50 })
-          .textAlign(TextAlign.Center)
-          .fontSize(AppText.caption)
-          .fontWeight(FontWeight.Medium)
-          .fontColor(AppColor.textEmphasize)
-          .transition(
-            TransitionEffect.OPACITY
-              .animation({ duration: 200, curve: Curve.EaseOut })
-          )
-      } else if (this.isVisualBusy()) {
-        Text('扫描中')
+      if (this.isVisualBusy()) {
+        Text(this.busyLabel)
           .constraintSize({ minWidth: 50 })
           .textAlign(TextAlign.Center)
           .fontSize(AppText.caption)
