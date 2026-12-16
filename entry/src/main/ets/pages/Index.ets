@@ -1281,9 +1281,6 @@ struct Index {
             onInteract: () => {
               this.focusWorkspace();
             },
-            onToggle: () => {
-              this.treemapVm.toggleInspector();
-            },
           })
         }
         .height('100%')

@@ -25,7 +25,6 @@ interface MixSegment {
 export struct TreemapInspector {
   @Require @Param vm: TreemapViewModel;
   @Event onInteract: () => void = (): void => {};
-  @Event onToggle: () => void = (): void => {};
 
   private lastTopClickAt: number = 0;
   private lastTopClickPath: string = '';
@@ -372,22 +371,6 @@ export struct TreemapInspector {
 
   build() {
     Column({ space: AppSpace.md }) {
-      Row() {
-        Text('详情')
-          .fontSize(AppText.section)
-          .fontWeight(FontWeight.Medium)
-          .fontColor(AppColor.textPrimary)
-          .layoutWeight(1)
-        SymbolGlyph($r('sys.symbol.chevron_right'))
-          .fontSize(15)
-          .fontColor([AppColor.iconSecondary])
-          .onClick(() => {
-            this.onToggle();
-          })
-      }
-      .width('100%')
-      .height(28)
-
       if (this.vm.calibrating) {
         Column({ space: 4 }) {
           Text('正在后台统计文件大小，分布将自动更新')
