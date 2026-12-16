@@ -214,12 +214,15 @@ impl FileIndex {
 
     /// 累加本代已完成校准的条目数：持共享读锁检查代数，避免旧代 worker
     /// 在 `begin_generation()` 重置 `meta_done` 后误污染新一代进度。
+    /// 仅当本批有真实新变化元数据（`mutated=true`）时推进 `persist_version`，保证零变动增量启动零写盘。
     #[inline]
-    pub fn advance_calibration(&self, gen: u64, done: usize) {
+    pub fn advance_calibration(&self, gen: u64, done: usize, mutated: bool) {
         let guard = self.data.read();
         if guard.generation == gen {
             self.meta_done.fetch_add(done, Ordering::Relaxed);
-            self.bump_persist_version();
+            if mutated {
+                self.bump_persist_version();
+            }
         }
     }
 
@@ -322,7 +325,7 @@ mod tests {
         assert_eq!(mid.count, 3);
         assert_eq!(mid.revision, 1);
 
-        index.advance_calibration(g1, 2);
+        index.advance_calibration(g1, 2, true);
         assert_eq!(index.snapshot().meta_done, 2);
         assert!(index.finish_calibration(g1, true));
         let done = index.snapshot();

@@ -64,6 +64,8 @@ pub struct ScanJob {
     on_namespace_done: Option<Box<dyn Fn() + Send + Sync>>,
     /// 全部元数据校准完成后的回调（补落一次带真实 size/mtime 的快照）。
     on_calibration_done: Option<Box<dyn Fn() + Send + Sync>>,
+    #[cfg(test)]
+    now_override: Option<i64>,
 }
 
 #[derive(Default)]
@@ -90,6 +92,7 @@ pub struct NamespaceStat {
 pub struct MetaStat {
     pub verified: usize,
     pub failed: usize,
+    pub changed: usize,
     pub elapsed_ms: u128,
     pub dir_sort_ms: u128,
 }
@@ -111,11 +114,19 @@ impl ScanJob {
             mode: ScanMode::Incremental,
             on_namespace_done: None,
             on_calibration_done: None,
+            #[cfg(test)]
+            now_override: None,
         }
     }
 
     pub fn with_mode(mut self, mode: ScanMode) -> Self {
         self.mode = mode;
+        self
+    }
+
+    #[cfg(test)]
+    pub fn with_now_override(mut self, now_sec: i64) -> Self {
+        self.now_override = Some(now_sec);
         self
     }
 
@@ -165,11 +176,10 @@ impl ScanJob {
             ns.elapsed_ms
         );
 
-        // 仅在有命名空间变化或冷启动首次建库时落盘；零变动增量扫描跳过无用写盘。
-        if ns.upsert.has_changes() || prev_was_empty {
-            if let Some(cb) = on_ns_done {
-                cb();
-            }
+        // 始终回调 `on_namespace_done` 以裁剪扫描前的旧 Overlay；
+        // 快照落盘本身由 `engine::save_snapshot` 按 `persist_version` 自动跳过零变动写盘。
+        if let Some(cb) = on_ns_done {
+            cb();
         }
 
         // 阶段 2：按目录聚合 + 热目录路径优先 + 跳过文件夹与已剪枝继承条目 + `statx`/`fstatat`。
@@ -177,20 +187,21 @@ impl ScanJob {
             return;
         };
         crate::log_info!(
-            "meta gen={} verified={} failed={} (dir_sort={}ms) in {}ms",
+            "meta gen={} verified={} changed={} failed={} (dir_sort={}ms) in {}ms",
             self.gen,
             meta.verified,
+            meta.changed,
             meta.failed,
             meta.dir_sort_ms,
             meta.elapsed_ms
         );
 
-        let meta_mutated = meta.verified > 0 || meta.failed > 0;
+        let meta_mutated = meta.changed > 0;
         if self.index.finish_calibration(self.gen, meta_mutated) {
             guard.finished = true;
             crate::log_info!("scan gen={} done => {} entries", self.gen, self.index.len());
-            // 仅当有真实新校验的元数据或结构变化时补落快照；零变动增量启动 0 字节写盘。
-            if ns.total > 0 && (meta.verified > 0 || ns.upsert.has_changes() || prev_was_empty) {
+            // 仅当有真实变化的元数据或命名空间变动时补落快照；零变动增量启动 0 字节写盘。
+            if ns.total > 0 && (meta.changed > 0 || ns.upsert.has_changes() || prev_was_empty) {
                 if let Some(cb) = on_cal_done {
                     cb();
                 }
@@ -237,9 +248,17 @@ impl ScanJob {
             && prev_store.saved_at_sec > 0;
 
         if use_incremental {
-            let now_sec = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_secs() as i64);
+            let now_sec = {
+                #[cfg(test)]
+                let ov = self.now_override;
+                #[cfg(not(test))]
+                let ov: Option<i64> = None;
+                ov.unwrap_or_else(|| {
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_secs() as i64)
+                })
+            };
             let mut queue: VecDeque<(String, usize)> = VecDeque::new();
             for root in &normalized_roots {
                 if self.is_stale() {
@@ -353,16 +372,22 @@ impl ScanJob {
                         {
                             continue;
                         }
+                        let (draft_mtime, prev_kind) = match prev_did
+                            .and_then(|pid| prev_store.lookup_meta_by_dir_id(pid, name_str))
+                        {
+                            Some((ok, _, m)) => (m, Some(ok)),
+                            None => (0, None),
+                        };
                         if builder.push_in_dir_inherited(
                             new_dir_id,
                             name_str,
                             KIND_FOLDER,
                             0,
-                            0,
+                            draft_mtime,
                             self.gen,
                         ) {
-                            match prev_did.and_then(|pid| prev_store.lookup_meta_by_dir_id(pid, name_str)) {
-                                Some((ok, _, _)) if u32::from(ok) == KIND_FOLDER => stat.unchanged += 1,
+                            match prev_kind {
+                                Some(ok) if u32::from(ok) == KIND_FOLDER => stat.unchanged += 1,
                                 Some(_) => stat.updated += 1,
                                 None => stat.added += 1,
                             }
@@ -377,14 +402,28 @@ impl ScanJob {
                         lower_scratch.push_str(name_str);
                         lower_scratch.make_ascii_lowercase();
                         let kind = classify_lower(&lower_scratch);
-                        let (draft_size, draft_mtime, existed_kind) = match prev_did {
-                            Some(pid) => match prev_store.lookup_meta_by_dir_id(pid, name_str) {
-                                Some((ok, s, m)) => (s, m, Some(ok)),
-                                None => (0, 0, None),
-                            },
-                            None => (0, 0, None),
+                        let (draft_size, draft_mtime, prev_verified, existed_kind) = match prev_did
+                            .and_then(|pid| prev_store.find_in_dir(pid, name_str))
+                        {
+                            Some(idx) => {
+                                let (s, m) = prev_store.metas[idx].load();
+                                (
+                                    s,
+                                    m,
+                                    prev_store.metas[idx].is_ever_verified(),
+                                    Some(prev_store.entries[idx].kind),
+                                )
+                            }
+                            None => (0, 0, false, None),
                         };
-                        if !builder.push_in_dir(new_dir_id, name_str, kind, draft_size, draft_mtime) {
+                        if !builder.push_in_dir_restored(
+                            new_dir_id,
+                            name_str,
+                            kind,
+                            draft_size,
+                            draft_mtime,
+                            prev_verified,
+                        ) {
                             continue;
                         }
                         match existed_kind {
@@ -548,6 +587,7 @@ impl ScanJob {
             return Some(MetaStat {
                 verified: 0,
                 failed: 0,
+                changed: 0,
                 elapsed_ms: 0,
                 dir_sort_ms: 0,
             });
@@ -579,6 +619,13 @@ impl ScanJob {
                 }
             }
             if !needs_stat {
+                // 纯子目录的中间父目录在全量扫描中也会落入此分支；补采一次 `(mtime, ctime)`
+                // 供下次增量启动做目录级剪枝，否则 `dir_meta == (0, 0)` 会导致整棵子树无法剪枝。
+                if store.dir_meta(d as u32) == (0, 0) {
+                    if let Some((dm, dc)) = read_dir_mtime_ctime(store.dir_path(d as u32)) {
+                        store.set_dir_meta(d as u32, dm, dc);
+                    }
+                }
                 pre_done += docs.len();
                 continue;
             }
@@ -588,7 +635,7 @@ impl ScanJob {
             dir_order.push((prio, depth, d as u32));
         }
         if pre_done > 0 {
-            self.index.advance_calibration(gen, pre_done);
+            self.index.advance_calibration(gen, pre_done, false);
         }
         dir_order.sort_unstable();
         let dir_sort_ms = sort_started.elapsed().as_millis();
@@ -608,6 +655,7 @@ impl ScanJob {
             return Some(MetaStat {
                 verified: 0,
                 failed: 0,
+                changed: 0,
                 elapsed_ms: started.elapsed().as_millis(),
                 dir_sort_ms,
             });
@@ -617,6 +665,7 @@ impl ScanJob {
         let next_idx = AtomicUsize::new(0);
         let verified = AtomicUsize::new(0);
         let failed = AtomicUsize::new(0);
+        let changed = AtomicUsize::new(0);
         let done_acc = AtomicUsize::new(0);
         let hot_notified = AtomicBool::new(false);
         let gen = self.gen;
@@ -632,11 +681,12 @@ impl ScanJob {
                         break;
                     }
                     let (dir_id, start, end) = tasks[pos];
-                    let (ok, bad, total_chunk) = stat_dir_chunk(store, dir_id, start, end, gen);
+                    let (ok, bad, chg, total_chunk) = stat_dir_chunk(store, dir_id, start, end, gen);
                     verified.fetch_add(ok, Ordering::Relaxed);
                     failed.fetch_add(bad, Ordering::Relaxed);
+                    changed.fetch_add(chg, Ordering::Relaxed);
                     if total_chunk > 0 {
-                        self.index.advance_calibration(gen, total_chunk);
+                        self.index.advance_calibration(gen, total_chunk, chg > 0);
                         let acc = done_acc.fetch_add(total_chunk, Ordering::Relaxed) + total_chunk;
                         if acc >= HOT_REFRESH_THRESHOLD
                             && !hot_notified.swap(true, Ordering::AcqRel)
@@ -654,6 +704,7 @@ impl ScanJob {
         Some(MetaStat {
             verified: verified.into_inner(),
             failed: failed.into_inner(),
+            changed: changed.into_inner(),
             elapsed_ms: started.elapsed().as_millis(),
             dir_sort_ms,
         })
@@ -714,14 +765,14 @@ fn stat_dir_chunk(
     start: usize,
     end: usize,
     gen: u64,
-) -> (usize, usize, usize) {
+) -> (usize, usize, usize, usize) {
     use std::ffi::CString;
     use std::os::unix::fs::OpenOptionsExt;
     use std::os::unix::io::AsRawFd;
 
     let docs = &store.docs_in_dir(dir_id)[start..end];
     if docs.is_empty() {
-        return (0, 0, 0);
+        return (0, 0, 0, 0);
     }
     let dir_path = store.dir_path(dir_id);
     // 带 O_DIRECTORY | O_NONBLOCK | O_NOFOLLOW 打开目录：
@@ -745,6 +796,7 @@ fn stat_dir_chunk(
     let mut stack_buf = [0u8; 512];
     let mut ok = 0usize;
     let mut bad = 0usize;
+    let mut changed = 0usize;
 
     for &doc_id in docs {
         let idx = doc_id as usize;
@@ -767,14 +819,19 @@ fn stat_dir_chunk(
         };
 
         if let Some((size, mtime)) = stat_res {
+            let was_verified = cell.is_ever_verified();
+            let prev = cell.load();
             cell.store(size, mtime, gen);
             ok += 1;
+            if !was_verified || prev != (size, mtime) {
+                changed += 1;
+            }
         } else {
             cell.mark_failed(gen);
             bad += 1;
         }
     }
-    (ok, bad, docs.len())
+    (ok, bad, changed, docs.len())
 }
 
 #[cfg(unix)]
@@ -804,7 +861,9 @@ fn stat_at_fast(fd: libc::c_int, c_name: *const libc::c_char) -> Option<(u64, i6
                 return Some((stx.stx_size, stx.stx_mtime.tv_sec));
             }
             let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
-            if err == libc::ENOSYS || err == libc::EPERM || err == libc::EACCES {
+            // 仅当内核不支持 statx (ENOSYS) 或 seccomp 策略拒绝 (EPERM) 时退回 fstatat；
+            // 普通单文件无权限 (EACCES) 或不存在 (ENOENT) 直接返回 None，绝不永久关闭 statx。
+            if err == libc::ENOSYS || err == libc::EPERM {
                 STATX_SUPPORTED.store(false, Ordering::Relaxed);
             } else {
                 return None;
@@ -827,7 +886,7 @@ fn stat_dir_chunk(
     start: usize,
     end: usize,
     gen: u64,
-) -> (usize, usize, usize) {
+) -> (usize, usize, usize, usize) {
     if start == 0 && store.dir_meta(dir_id) == (0, 0) {
         if let Some((dm, dc)) = read_dir_mtime_ctime(store.dir_path(dir_id)) {
             store.set_dir_meta(dir_id, dm, dc);
@@ -837,9 +896,10 @@ fn stat_dir_chunk(
     stat_docs_fallback(store, docs, gen)
 }
 
-fn stat_docs_fallback(store: &IndexStore, docs: &[u32], gen: u64) -> (usize, usize, usize) {
+fn stat_docs_fallback(store: &IndexStore, docs: &[u32], gen: u64) -> (usize, usize, usize, usize) {
     let mut ok = 0usize;
     let mut bad = 0usize;
+    let mut changed = 0usize;
     for &doc_id in docs {
         let idx = doc_id as usize;
         if u32::from(store.entries[idx].kind) == KIND_FOLDER {
@@ -852,8 +912,13 @@ fn stat_docs_fallback(store: &IndexStore, docs: &[u32], gen: u64) -> (usize, usi
         let full = store.full_path(idx);
         match read_meta(&full) {
             Some((size, mtime)) => {
+                let was_verified = cell.is_ever_verified();
+                let prev = cell.load();
                 cell.store(size, mtime, gen);
                 ok += 1;
+                if !was_verified || prev != (size, mtime) {
+                    changed += 1;
+                }
             }
             None => {
                 cell.mark_failed(gen);
@@ -861,21 +926,20 @@ fn stat_docs_fallback(store: &IndexStore, docs: &[u32], gen: u64) -> (usize, usi
             }
         }
     }
-    (ok, bad, docs.len())
+    (ok, bad, changed, docs.len())
+}
+
+#[inline]
+fn is_user_hot_dir_name(seg: &str) -> bool {
+    seg.eq_ignore_ascii_case("desktop")
+        || seg.eq_ignore_ascii_case("documents")
+        || seg.eq_ignore_ascii_case("download")
+        || seg.eq_ignore_ascii_case("downloads")
 }
 
 #[inline]
 fn is_primary_user_dir(dir_path: &str) -> bool {
-    for seg in dir_path.split(['/', '\\']) {
-        if seg.eq_ignore_ascii_case("desktop")
-            || seg.eq_ignore_ascii_case("documents")
-            || seg.eq_ignore_ascii_case("download")
-            || seg.eq_ignore_ascii_case("downloads")
-        {
-            return true;
-        }
-    }
-    false
+    dir_path.split(['/', '\\']).any(is_user_hot_dir_name)
 }
 
 #[inline]
@@ -885,10 +949,7 @@ fn is_hot_dir(dir_path: &str, dir_mtime: i64, now_sec: i64) -> bool {
     }
     // 顶层高频用户目录始终实时核验，确保日常原地改写立即反映。
     let last_seg = dir_path.rsplit(['/', '\\']).next().unwrap_or("");
-    last_seg.eq_ignore_ascii_case("desktop")
-        || last_seg.eq_ignore_ascii_case("documents")
-        || last_seg.eq_ignore_ascii_case("download")
-        || last_seg.eq_ignore_ascii_case("downloads")
+    is_user_hot_dir_name(last_seg)
 }
 
 #[cfg(unix)]
@@ -1164,6 +1225,91 @@ mod tests {
         let s3 = index2.current_store();
         let keep_idx = s3.find_by_path(&f_keep.to_string_lossy()).unwrap();
         assert_eq!(s3.metas[keep_idx].load().0, 10);
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&snap_dir);
+    }
+
+    /// 真实触发目录剪枝、racy-git 边界、ever_verified=false 拒剪、纯目录父节点剪枝与热目录零变动零写盘。
+    #[test]
+    fn incremental_pruning_racy_git_and_zero_write_invariants() {
+        let root = scratch("inc_deep");
+        let parent_only = root.join("parent_only");
+        let sub = parent_only.join("sub");
+        let desktop = root.join("Desktop");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&desktop).unwrap();
+        let f_leaf = sub.join("leaf.txt");
+        let f_desk = desktop.join("note.md");
+        std::fs::write(&f_leaf, b"hello").unwrap();
+        std::fs::write(&f_desk, b"desk").unwrap();
+
+        let root_str = root.to_string_lossy().into_owned();
+        let parent_only_str = parent_only.to_string_lossy().into_owned();
+        let sub_str = sub.to_string_lossy().into_owned();
+
+        // 1. 全量扫描：验证纯目录父节点 `parent_only` 也采集到了非零 `(mtime, ctime)`
+        let index = Arc::new(FileIndex::new());
+        let g1 = index.begin_generation();
+        ScanJob::new(vec![root_str.clone()], vec![], vec![], Arc::clone(&index), g1)
+            .with_mode(ScanMode::Full)
+            .run();
+        let s1 = index.current_store();
+        let p_did = s1.dir_id_of(&parent_only_str).unwrap();
+        assert_ne!(s1.dir_meta(p_did), (0, 0), "纯目录父节点必须采集 dir_meta");
+        let (sub_mtime, _) = s1.dir_meta(s1.dir_id_of(&sub_str).unwrap());
+
+        let snap_dir = scratch("inc_deep_snap");
+        let snap_file = snap_dir.join(crate::snapshot::SNAPSHOT_FILE);
+        let cfg_hash = crate::snapshot::config_hash(std::slice::from_ref(&root_str), &[], &[]);
+
+        // 2. 模拟 10 天后增量启动（避开 racy-git 与 7 天热窗）：
+        //    - 冷目录 (`root`, `parent_only`, `sub`) 被真实剪枝 (`pruned_dirs >= 3`)
+        //    - 热目录 (`Desktop`) 仍实时 stat，但因 size/mtime 未变，meta.changed == 0 且 persist_version 不递增
+        //    - on_ns_done 被调用（确保 Overlay 裁剪），on_cal_done 不被调用（0 字节写盘）
+        let future_now = sub_mtime + HOT_DIR_WINDOW_SECS + 10_000;
+        crate::snapshot::save(&snap_file, &s1, cfg_hash, (sub_mtime + 100) * 1000).unwrap();
+        let loaded = crate::snapshot::load_filtered(&snap_file, cfg_hash, |_| true).unwrap();
+        let idx_inc = Arc::new(FileIndex::new());
+        assert!(idx_inc.restore(loaded.store));
+        let pv_before = idx_inc.persist_version();
+
+        let ns_cb_hits = Arc::new(AtomicUsize::new(0));
+        let cal_cb_hits = Arc::new(AtomicUsize::new(0));
+        let g2 = idx_inc.begin_generation();
+        let job2 = ScanJob::new(vec![root_str.clone()], vec![], vec![], Arc::clone(&idx_inc), g2)
+            .with_mode(ScanMode::Incremental)
+            .with_now_override(future_now)
+            .with_callbacks(
+                {
+                    let c = Arc::clone(&ns_cb_hits);
+                    Box::new(move || { c.fetch_add(1, Ordering::Relaxed); })
+                },
+                {
+                    let c = Arc::clone(&cal_cb_hits);
+                    Box::new(move || { c.fetch_add(1, Ordering::Relaxed); })
+                },
+            );
+        let ns2 = job2.scan_namespace().unwrap();
+        assert!(ns2.pruned_dirs >= 3, "冷目录（含纯目录父节点）必须命中剪枝，实际={}", ns2.pruned_dirs);
+        assert!(!ns2.upsert.has_changes());
+        let meta2 = job2.scan_meta(&ns2.store).unwrap();
+        assert_eq!(meta2.changed, 0, "未变动热目录文件不应计为 changed");
+        assert!(idx_inc.finish_calibration(g2, meta2.changed > 0));
+        assert_eq!(idx_inc.persist_version(), pv_before, "零变动增量扫描不得推进 persist_version");
+        assert_eq!(cal_cb_hits.load(Ordering::Relaxed), 0);
+
+        // 3. racy-git 边界：saved_at_sec == sub_mtime + 1（<= 2s 保护窗），绝不可剪枝
+        crate::snapshot::save(&snap_file, &s1, cfg_hash, (sub_mtime + 1) * 1000).unwrap();
+        let loaded_racy = crate::snapshot::load_filtered(&snap_file, cfg_hash, |_| true).unwrap();
+        let idx_racy = Arc::new(FileIndex::new());
+        assert!(idx_racy.restore(loaded_racy.store));
+        let g3 = idx_racy.begin_generation();
+        let job3 = ScanJob::new(vec![root_str], vec![], vec![], Arc::clone(&idx_racy), g3)
+            .with_mode(ScanMode::Incremental)
+            .with_now_override(future_now);
+        let ns3 = job3.scan_namespace().unwrap();
+        assert_eq!(ns3.pruned_dirs, 0, "racy-git 2s 窗口内不得剪枝");
 
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&snap_dir);

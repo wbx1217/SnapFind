@@ -27,6 +27,28 @@ import { TreemapViewModel } from '../viewmodel/TreemapViewModel';
 const MAIN_SEARCH_ID: string = 'main_search_input';
 const WORKSPACE_FOCUS_ID: string = 'workspace_focus_anchor';
 
+interface QuickActionDef {
+  key: string;
+  label: string;
+  shortcut: string;
+  icon: Resource;
+}
+
+const FOLDER_QUICK_ACTIONS: QuickActionDef[] = [
+  { key: 'open', label: '打开', shortcut: 'Enter', icon: $r('sys.symbol.folder') },
+  { key: 'locate', label: '打开所在目录', shortcut: '', icon: $r('sys.symbol.folder') },
+  { key: 'copyPath', label: '复制路径', shortcut: 'Ctrl+Shift+C', icon: $r('sys.symbol.doc_text') },
+  { key: 'copyName', label: '复制文件名', shortcut: '', icon: $r('sys.symbol.text_clipboard') },
+];
+
+const FILE_QUICK_ACTIONS: QuickActionDef[] = [
+  { key: 'open', label: '打开', shortcut: 'Enter', icon: $r('sys.symbol.arrow_up_right') },
+  { key: 'preview', label: '快速预览', shortcut: 'Space', icon: $r('sys.symbol.eye') },
+  { key: 'locate', label: '打开所在目录', shortcut: '', icon: $r('sys.symbol.folder') },
+  { key: 'copyPath', label: '复制路径', shortcut: 'Ctrl+Shift+C', icon: $r('sys.symbol.doc_text') },
+  { key: 'copyName', label: '复制文件名', shortcut: '', icon: $r('sys.symbol.text_clipboard') },
+];
+
 /** 响应式断点（鸿蒙 2in1 宽窗最佳实践）：窄窗自动收起副栏、全屏宽窗适度加宽栏宽与搜索框。 */
 const BP_COMPACT: number = 820;
 const BP_WIDE: number = 1280;
@@ -301,7 +323,7 @@ struct Index {
    * （如 Ctrl+C/V/A/X/Z、Shift+↑/↓、Ctrl+Space、Logo+↑/↓ 等），避免与系统或编辑快捷键冲突。
    */
   private handleSearchPreImeKey(event: KeyEvent): boolean {
-    if (event.type !== KeyType.Down || this.showScopeSheet) {
+    if (event.type !== KeyType.Down || this.showScopeSheet || this.showQuickActions) {
       return false;
     }
 
@@ -445,17 +467,16 @@ struct Index {
 
     // 快捷动作面板打开时，接管 Esc / ↑ / ↓ / Enter / Ctrl+K。
     if (this.showQuickActions) {
-      const target: ResultItem | null = this.vm.selectedItem;
-      const isFolder: boolean = target !== null && (target.hit.kind & KIND_FOLDER) !== 0;
-      const actionCount: number = isFolder ? 4 : 5;
+      const actions: QuickActionDef[] = this.currentQuickActions();
+      const actionCount: number = actions.length;
       if ((noModifier && event.keyCode === KeyCode.KEYCODE_ESCAPE)
         || (ctrlPressed && !shiftPressed && event.keyCode === KeyCode.KEYCODE_K)) {
         this.showQuickActions = false;
         event.stopPropagation();
-      } else if (noModifier && event.keyCode === KeyCode.KEYCODE_DPAD_DOWN) {
+      } else if (noModifier && event.keyCode === KeyCode.KEYCODE_DPAD_DOWN && actionCount > 0) {
         this.quickActionIndex = (this.quickActionIndex + 1) % actionCount;
         event.stopPropagation();
-      } else if (noModifier && event.keyCode === KeyCode.KEYCODE_DPAD_UP) {
+      } else if (noModifier && event.keyCode === KeyCode.KEYCODE_DPAD_UP && actionCount > 0) {
         this.quickActionIndex = (this.quickActionIndex + actionCount - 1) % actionCount;
         event.stopPropagation();
       } else if (noModifier && (event.keyCode === KeyCode.KEYCODE_ENTER || event.keyCode === KeyCode.KEYCODE_NUMPAD_ENTER)) {
@@ -478,6 +499,7 @@ struct Index {
       if (this.vm.selectedItem !== null) {
         this.quickActionIndex = 0;
         this.showQuickActions = true;
+        this.focusWorkspace();
         event.stopPropagation();
       }
       return;
@@ -633,16 +655,23 @@ struct Index {
     }
   }
 
+  private currentQuickActions(): QuickActionDef[] {
+    const target: ResultItem | null = this.vm.selectedItem;
+    if (target === null) {
+      return [];
+    }
+    return (target.hit.kind & KIND_FOLDER) !== 0 ? FOLDER_QUICK_ACTIONS : FILE_QUICK_ACTIONS;
+  }
+
   private async runQuickAction(index: number): Promise<void> {
     const target: ResultItem | null = this.vm.selectedItem;
+    const actions: QuickActionDef[] = this.currentQuickActions();
     this.showQuickActions = false;
-    if (target === null) {
+    if (target === null || actions.length === 0) {
       return;
     }
     const isFolder: boolean = (target.hit.kind & KIND_FOLDER) !== 0;
-    const actionKey: string = isFolder
-      ? (['open', 'locate', 'copyPath', 'copyName'][index] ?? 'open')
-      : (['open', 'preview', 'locate', 'copyPath', 'copyName'][index] ?? 'open');
+    const actionKey: string = (actions[index] ?? actions[0]).key;
     if (actionKey === 'open') {
       this.openSelectedByKey(target);
       return;
@@ -734,18 +763,9 @@ struct Index {
 
           Divider().color(AppColor.divider).strokeWidth(0.5)
 
-          if ((this.vm.selectedItem.hit.kind & KIND_FOLDER) !== 0) {
-            this.quickActionRow('打开', 'Enter', $r('sys.symbol.folder'), 0)
-            this.quickActionRow('打开所在目录', '', $r('sys.symbol.folder'), 1)
-            this.quickActionRow('复制路径', 'Ctrl+Shift+C', $r('sys.symbol.doc_text'), 2)
-            this.quickActionRow('复制文件名', '', $r('sys.symbol.text_clipboard'), 3)
-          } else {
-            this.quickActionRow('打开', 'Enter', $r('sys.symbol.arrow_up_right'), 0)
-            this.quickActionRow('快速预览', 'Space', $r('sys.symbol.eye'), 1)
-            this.quickActionRow('打开所在目录', '', $r('sys.symbol.folder'), 2)
-            this.quickActionRow('复制路径', 'Ctrl+Shift+C', $r('sys.symbol.doc_text'), 3)
-            this.quickActionRow('复制文件名', '', $r('sys.symbol.text_clipboard'), 4)
-          }
+          ForEach(this.currentQuickActions(), (act: QuickActionDef, idx: number) => {
+            this.quickActionRow(act.label, act.shortcut, act.icon, idx)
+          }, (act: QuickActionDef): string => act.key)
         }
         .width(320)
         .padding({ left: 8, right: 8, top: 8, bottom: 8 })

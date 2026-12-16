@@ -692,7 +692,7 @@ mod tests {
         engine.index.commit_namespace(g3, b3.finish(), true).unwrap();
         engine.compute_treemap("", 800.0, 600.0, 3, Metric::Bytes);
         let key3 = engine.treemap_cache.lock().as_ref().unwrap().key();
-        engine.index.advance_calibration(g3, 256);
+        engine.index.advance_calibration(g3, 256, true);
         engine.compute_treemap("", 800.0, 600.0, 3, Metric::Bytes);
         let key4 = engine.treemap_cache.lock().as_ref().unwrap().key();
         assert_ne!(key4, key3, "校准进度跨桶必须触发重建");
