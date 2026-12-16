@@ -1,5 +1,5 @@
 import { KIND_ALL } from '../common/constants/SearchKinds';
-import { AppColor, AppRadius, AppSpace, AppText } from '../common/theme/AppTheme';
+import { AppColor, AppSpace, AppText } from '../common/theme/AppTheme';
 import {
   KIND_CATEGORIES, KindCategorySpec, scanRootColors, scanRootLabel, scanRootSymbol,
 } from '../common/util/FileKindIcon';
@@ -125,28 +125,6 @@ export struct SearchSidebar {
       .align(Alignment.Top)
       .scrollBar(BarState.Off)
       .layoutWeight(1)
-
-      // 空间模式专属：键位提示收敛在左下角，不新增底部状态栏。
-      if (this.treemapMode) {
-        Column({ space: 4 }) {
-          Text('快捷操作')
-            .fontSize(AppText.micro)
-            .fontWeight(FontWeight.Medium)
-            .fontColor(AppColor.textTertiary)
-            .width('100%')
-          this.keyRow('滚轮上 / 下', '缩放')
-          this.keyRow('单击', '选中项目')
-          this.keyRow('双击 / Enter', '进入或打开')
-          this.keyRow('右键', '文件菜单')
-          this.keyRow('Space', '快速预览')
-          this.keyRow('Backspace', '返回上一层')
-        }
-        .width('100%')
-        .padding({ left: 10, right: 10, top: 8, bottom: 8 })
-        .borderRadius(AppRadius.card)
-        .backgroundColor(AppColor.subtleSurface)
-        .border({ width: 0.6, color: AppColor.cardBorder })
-      }
     }
     .width(this.sidebarWidth)
     .height('100%')
@@ -155,29 +133,6 @@ export struct SearchSidebar {
       policy: BlurStyleActivePolicy.ALWAYS_ACTIVE,
     })
     .border({ width: { right: 0.5 }, color: { right: AppColor.cardBorder } })
-  }
-
-  @Builder
-  private keyRow(key: string, action: string) {
-    Row() {
-      Text(key)
-        .fontSize(10.5)
-        .fontColor(AppColor.textSecondary)
-        .maxLines(1)
-        .padding({ left: 5, right: 5, top: 1, bottom: 1 })
-        .borderRadius(4)
-        .backgroundColor(AppColor.surface)
-        .border({ width: 0.5, color: AppColor.cardBorder })
-      Text(action)
-        .fontSize(AppText.micro)
-        .fontColor(AppColor.textTertiary)
-        .maxLines(1)
-        .layoutWeight(1)
-        .textAlign(TextAlign.End)
-    }
-    .width('100%')
-    .height(22)
-    .alignItems(VerticalAlign.Center)
   }
 
   private isCategoryActive(mask: number): boolean {

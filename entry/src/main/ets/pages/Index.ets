@@ -276,20 +276,14 @@ struct Index {
   }
 
   /**
-   * 顶栏左区宽度（始终返回确定数值，确保侧边栏展开/收起时可平滑补间动画）：
-   * - 侧边栏展开时与 sidebarWidth() 严格等宽，使右侧搜索框左边缘与下方结果列像素级纵轴对齐；
-   * - 侧边栏收起时平滑收拢至按钮 + 标题（及未授权胶囊）的紧凑宽度。
+   * 顶栏左区宽度：与常驻侧边栏 sidebarWidth() 保持等宽对齐，
+   * 使右侧搜索框左边缘与下方结果列纵轴对齐，同时保证模式切换胶囊不被遮挡。
    */
   private topbarLeftWidth(): number {
-    // 顶栏左区实际内容最小所需宽度：侧栏按钮 + 闪搜 + 模式胶囊（未授权时再加「未授权」胶囊），
-    // 确保搜索框绝不遮挡「搜索列表 / 空间分布」切换胶囊；已授权且展开侧栏时仍与 sidebarWidth() 严丝合缝对齐。
     const pillWidth: number = this.windowWidth >= BP_WIDE ? 132 : 88;
     const unauthExtra: number = (this.vm.initialized && !this.vm.authorized) ? 74 : 0;
-    const minNeeded: number = 104 + unauthExtra + pillWidth;
-    if (this.vm.showSidebar) {
-      return Math.max(this.sidebarWidth(), minNeeded);
-    }
-    return minNeeded;
+    const minNeeded: number = 64 + unauthExtra + pillWidth;
+    return Math.max(this.sidebarWidth(), minNeeded);
   }
 
   /** 列表 / 空间分布切换：离开空间模式立即停掉重算，回来时以当前尺寸重画。 */
@@ -1088,38 +1082,28 @@ struct Index {
 
   @Builder
   private sidebarPane(treemap: boolean) {
-    if (this.vm.showSidebar) {
-      Column() {
-        SearchSidebar({
-          vm: this.vm,
-          sidebarWidth: this.sidebarWidth(),
-          treemapMode: treemap,
-          treemapMask: this.treemapVm.categoryMask,
-          treemapRoot: this.treemapVm.currentRootPath,
-          onInteract: () => {
-            this.focusWorkspace();
-          },
-          onEditScope: () => {
-            this.openDirectory();
-          },
-          onTreemapCategory: (mask: number) => {
-            if (this.treemapVm.categoryMask !== mask) {
-              this.treemapVm.onCategoryChanged(mask);
-            }
-            this.focusWorkspace();
-          },
-          onTreemapRoot: (path: string) => {
-            this.treemapRootChanged(path);
-          },
-        })
-      }
-      .height('100%')
-      .transition(
-        TransitionEffect.move(TransitionEdge.START)
-          .combine(TransitionEffect.OPACITY)
-          .animation({ duration: 240, curve: Curve.Friction })
-      )
-    }
+    SearchSidebar({
+      vm: this.vm,
+      sidebarWidth: this.sidebarWidth(),
+      treemapMode: treemap,
+      treemapMask: this.treemapVm.categoryMask,
+      treemapRoot: this.treemapVm.currentRootPath,
+      onInteract: () => {
+        this.focusWorkspace();
+      },
+      onEditScope: () => {
+        this.openDirectory();
+      },
+      onTreemapCategory: (mask: number) => {
+        if (this.treemapVm.categoryMask !== mask) {
+          this.treemapVm.onCategoryChanged(mask);
+        }
+        this.focusWorkspace();
+      },
+      onTreemapRoot: (path: string) => {
+        this.treemapRootChanged(path);
+      },
+    })
   }
 
   @Builder
@@ -1325,27 +1309,8 @@ struct Index {
         Column() {
         // 顶部 2in1 一体化搜索与状态栏（左区与侧边栏同宽，搜索框左边缘与结果列垂直对齐）
         Row() {
-          // 左侧：侧边栏开关 + 标题（展开态宽度 = sidebarWidth，与下方侧边栏内边距及右分割线纵轴对齐）
+          // 左侧：应用标题 + 模式切换（与常驻侧边栏等宽，右边缘与结果列纵轴对齐）
           Row({ space: AppSpace.sm }) {
-            Stack() {
-              SymbolGlyph($r('sys.symbol.line_3_horizontal'))
-                .fontSize(16)
-                .fontColor([AppColor.iconPrimary])
-            }
-            .width(32)
-            .height(32)
-            .borderRadius(9)
-            .accessibilityText('切换侧边栏')
-            .backgroundColor(Color.Transparent)
-            .hoverEffect(HoverEffect.Highlight)
-            .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
-            .onClick(() => {
-              this.userToggledPanes = true;
-              this.getUIContext().animateTo({ duration: 240, curve: Curve.Friction }, () => {
-                this.vm.toggleSidebar();
-              });
-            })
-
             Text('闪搜')
               .fontSize(AppText.section)
               .fontWeight(FontWeight.Bold)

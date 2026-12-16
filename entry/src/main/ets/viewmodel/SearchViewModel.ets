@@ -113,8 +113,7 @@ export class SearchViewModel {
   @Trace selectedPath: string = '';
   @Trace selectedItem: ResultItem | null = null;
 
-  /** 三栏布局显隐控制。 */
-  @Trace showSidebar: boolean = true;
+  /** 右侧详情栏显隐控制。 */
   @Trace showPreview: boolean = true;
 
   /** 当前生效的索引目录列表（供左侧边栏展示）。 */
@@ -649,10 +648,6 @@ export class SearchViewModel {
     this.selectedPath = target.path;
     this.selectedItem = target;
     return nextRow;
-  }
-
-  toggleSidebar(): void {
-    this.showSidebar = !this.showSidebar;
   }
 
   togglePreview(): void {

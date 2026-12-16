@@ -53,7 +53,7 @@ const SYNTAX_ITEMS: SyntaxGuideItem[] = [
   { sample: "'report", title: '精确字面', desc: '前置单引号，关闭相似结果兜底' },
 ];
 
-const SHORTCUT_ITEMS: ShortcutGuideItem[] = [
+const SEARCH_SHORTCUT_ITEMS: ShortcutGuideItem[] = [
   { keys: 'Ctrl + F', label: '聚焦搜索框' },
   { keys: '↑ / ↓', label: '上下选择文件' },
   { keys: 'Enter', label: '打开选中项' },
@@ -62,6 +62,16 @@ const SHORTCUT_ITEMS: ShortcutGuideItem[] = [
   { keys: 'Ctrl + Shift + C', label: '复制完整路径' },
   { keys: 'Esc', label: '逐级清空条件' },
   { keys: 'Backspace', label: '空框移除胶囊' },
+];
+
+const TREEMAP_SHORTCUT_ITEMS: ShortcutGuideItem[] = [
+  { keys: '滚轮上 / 下', label: '缩放视图' },
+  { keys: '单击', label: '选中项目' },
+  { keys: '双击 / Enter', label: '进入目录或打开文件' },
+  { keys: '右键', label: '打开文件菜单' },
+  { keys: 'Space', label: '快速预览文件' },
+  { keys: 'Backspace', label: '返回上一层' },
+  { keys: '0 / Esc', label: '重置缩放或清除分类' },
 ];
 
 /**
@@ -83,6 +93,33 @@ export struct HelpGuideSheet {
       .margin({ bottom: 8 })
   }
 
+  @Builder
+  private shortcutList(items: ShortcutGuideItem[]) {
+    Column({ space: 6 }) {
+      ForEach(items, (item: ShortcutGuideItem) => {
+        Row() {
+          Text(item.label)
+            .fontSize(AppText.caption)
+            .fontColor(AppColor.textPrimary)
+            .layoutWeight(1)
+          Text(item.keys)
+            .fontSize(AppText.micro)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(AppColor.textSecondary)
+            .padding({ left: 8, right: 8, top: 3, bottom: 3 })
+            .borderRadius(6)
+            .backgroundColor(AppColor.subtleSurface)
+            .border({ width: 0.5, color: AppColor.cardBorder })
+        }
+        .width('100%')
+        .padding({ left: 12, right: 12, top: 7, bottom: 7 })
+        .borderRadius(9)
+        .backgroundColor(AppColor.surface)
+        .border({ width: 0.5, color: AppColor.cardBorder })
+      }, (item: ShortcutGuideItem): string => `${item.keys}:${item.label}`)
+    }
+  }
+
   build() {
     Column() {
       // 顶栏：标题 + 关闭按钮
@@ -92,7 +129,7 @@ export struct HelpGuideSheet {
             .fontSize(AppText.title)
             .fontWeight(FontWeight.Bold)
             .fontColor(AppColor.textPrimary)
-          Text('搜索模式、进阶语法与桌面快捷键一览')
+          Text('搜索能力、进阶语法与快捷操作一览')
             .fontSize(AppText.caption)
             .fontColor(AppColor.textSecondary)
         }
@@ -221,32 +258,18 @@ export struct HelpGuideSheet {
           .width('100%')
           .alignItems(HorizontalAlign.Start)
 
-          // 3. 桌面快捷键
+          // 3. 搜索列表快捷键
           Column() {
-            this.sectionTitle('桌面快捷键')
-            Column({ space: 6 }) {
-              ForEach(SHORTCUT_ITEMS, (item: ShortcutGuideItem) => {
-                Row() {
-                  Text(item.label)
-                    .fontSize(AppText.caption)
-                    .fontColor(AppColor.textPrimary)
-                    .layoutWeight(1)
-                  Text(item.keys)
-                    .fontSize(AppText.micro)
-                    .fontWeight(FontWeight.Medium)
-                    .fontColor(AppColor.textSecondary)
-                    .padding({ left: 8, right: 8, top: 3, bottom: 3 })
-                    .borderRadius(6)
-                    .backgroundColor(AppColor.subtleSurface)
-                    .border({ width: 0.5, color: AppColor.cardBorder })
-                }
-                .width('100%')
-                .padding({ left: 12, right: 12, top: 7, bottom: 7 })
-                .borderRadius(9)
-                .backgroundColor(AppColor.surface)
-                .border({ width: 0.5, color: AppColor.cardBorder })
-              }, (item: ShortcutGuideItem): string => item.keys)
-            }
+            this.sectionTitle('搜索列表快捷键')
+            this.shortcutList(SEARCH_SHORTCUT_ITEMS)
+          }
+          .width('100%')
+          .alignItems(HorizontalAlign.Start)
+
+          // 4. 空间分布操作
+          Column() {
+            this.sectionTitle('空间分布操作')
+            this.shortcutList(TREEMAP_SHORTCUT_ITEMS)
           }
           .width('100%')
           .alignItems(HorizontalAlign.Start)
