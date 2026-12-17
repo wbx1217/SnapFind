@@ -1,4 +1,5 @@
 import { AppColor, AppRadius, AppSpace, AppText } from '../common/theme/AppTheme';
+import { isBoundHotkeyLabel } from '../domain/QuickLauncherPolicy';
 
 interface FeatureGuideItem {
   title: string;
@@ -39,7 +40,7 @@ const FEATURE_ITEMS: FeatureGuideItem[] = [
   },
   {
     title: '全局快搜',
-    desc: '随时按快捷键唤起悬浮搜索条，关闭主窗自动驻留系统托盘；可在右上角设置中自定义热键。',
+    desc: '随时按快捷键唤起悬浮搜索条，关闭主窗默认驻留系统托盘；可在右上角设置中从预设组合切换热键。',
     icon: $r('sys.symbol.bolt_fill'),
     colors: ['#2563EB', '#60A5FA'],
   },
@@ -185,7 +186,7 @@ export struct HelpGuideSheet {
                 Text('随时按')
                   .fontSize(AppText.caption)
                   .fontColor(AppColor.textSecondary)
-                Text(this.activeHotkeyLabel.length > 0 && this.activeHotkeyLabel !== '未启用'
+                Text(isBoundHotkeyLabel(this.activeHotkeyLabel)
                   ? this.activeHotkeyLabel
                   : '未设置热键')
                   .fontSize(AppText.micro)
@@ -198,14 +199,14 @@ export struct HelpGuideSheet {
                   .fontSize(AppText.caption)
                   .fontColor(AppColor.textSecondary)
               }
-              Text('关闭主窗自动收进右上角托盘，不打扰桌面')
+              Text('关闭主窗默认收进右上角托盘，不打扰桌面')
                 .fontSize(AppText.micro)
                 .fontColor(AppColor.textTertiary)
             }
             .alignItems(HorizontalAlign.Start)
             .layoutWeight(1)
 
-            Text('修改热键')
+            Text('切换热键')
               .fontSize(AppText.caption)
               .fontWeight(FontWeight.Medium)
               .fontColor(AppColor.textEmphasize)

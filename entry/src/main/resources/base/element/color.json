@@ -5,6 +5,10 @@
       "value": "#FFFFFF"
     },
     {
+      "name": "quick_start_bg",
+      "value": "#00000000"
+    },
+    {
       "name": "row_hover_bg",
       "value": "#080F172A"
     },
@@ -19,6 +23,38 @@
     {
       "name": "menu_pill_bg",
       "value": "#0A0F172A"
+    },
+    {
+      "name": "subtle_surface_bg",
+      "value": "#060F172A"
+    },
+    {
+      "name": "card_border",
+      "value": "#140F172A"
+    },
+    {
+      "name": "card_shadow",
+      "value": "#080F172A"
+    },
+    {
+      "name": "hover_bg",
+      "value": "#0B0A59F7"
+    },
+    {
+      "name": "select_bg",
+      "value": "#160A59F7"
+    },
+    {
+      "name": "select_border",
+      "value": "#380A59F7"
+    },
+    {
+      "name": "scrim_bg",
+      "value": "#380F172A"
+    },
+    {
+      "name": "sheet_shadow",
+      "value": "#1A0F172A"
     }
   ]
 }

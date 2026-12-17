@@ -47,10 +47,10 @@ export class AppColor {
   static readonly alert: ResourceStr = $r('sys.color.alert');
   /** 柔和高级红：删除菜单项、删除确认文字（参考 macOS / HarmonyOS 经典克制红，深浅色双佳） */
   static readonly danger: ResourceStr = '#E5484D';
-  /** 半模态遮罩底色 */
-  static readonly scrim: ResourceStr = 'rgba(15, 23, 42, 0.22)';
-  /** 抽屉悬浮阴影 */
-  static readonly sheetShadow: ResourceStr = 'rgba(15, 23, 42, 0.10)';
+  /** 半模态遮罩底色（base 浅底深色薄罩 / dark 更深黑罩，成对资源） */
+  static readonly scrim: ResourceStr = $r('app.color.scrim_bg');
+  /** 抽屉悬浮阴影（深浅色独立校准：浅色淡墨 / 深色更深投影） */
+  static readonly sheetShadow: ResourceStr = $r('app.color.sheet_shadow');
 
   /** 主图标 */
   static readonly iconPrimary: ResourceStr = $r('sys.color.icon_primary');
@@ -61,18 +61,18 @@ export class AppColor {
 
   /** 分割线 */
   static readonly divider: ResourceStr = $r('sys.color.comp_divider');
-  /** 极轻柔内嵌表面底色（路径框、辅助动作格等，告别厚重灰块） */
-  static readonly subtleSurface: ResourceStr = 'rgba(15, 23, 42, 0.025)';
-  /** 卡片与控件轻盈描边（通透克制） */
-  static readonly cardBorder: ResourceStr = 'rgba(15, 23, 42, 0.08)';
-  /** 空气感极轻投影（几乎无感，只留一丝浮层层次） */
-  static readonly cardShadow: ResourceStr = 'rgba(15, 23, 42, 0.025)';
-  /** 悬停（2in1 鼠标轻柔微亮） */
-  static readonly hover: ResourceStr = 'rgba(10, 89, 247, 0.045)';
-  /** 选中底色（清透品牌蓝微光，替代偏深偏黑的默认灰块） */
-  static readonly select: ResourceStr = 'rgba(10, 89, 247, 0.085)';
-  /** 选中细边高光 */
-  static readonly selectBorder: ResourceStr = 'rgba(10, 89, 247, 0.22)';
+  /** 极轻柔内嵌表面底色（路径框、辅助动作格等；深浅色成对资源，深色改用浅色叠层） */
+  static readonly subtleSurface: ResourceStr = $r('app.color.subtle_surface_bg');
+  /** 卡片与控件轻盈描边（通透克制；深浅色成对资源） */
+  static readonly cardBorder: ResourceStr = $r('app.color.card_border');
+  /** 空气感极轻投影（浅色淡墨 / 深色更深的黑色投影，保证深底上仍有层次） */
+  static readonly cardShadow: ResourceStr = $r('app.color.card_shadow');
+  /** 悬停（2in1 鼠标轻柔微亮；深浅色成对资源） */
+  static readonly hover: ResourceStr = $r('app.color.hover_bg');
+  /** 选中底色（清透品牌蓝微光；深色提高叠层透明度） */
+  static readonly select: ResourceStr = $r('app.color.select_bg');
+  /** 选中细边高光（深浅色成对资源） */
+  static readonly selectBorder: ResourceStr = $r('app.color.select_border');
   /** 搜索结果行中性悬停底（深浅色双模式独立校准） */
   static readonly rowHover: ResourceStr = $r('app.color.row_hover_bg');
   /** 搜索结果行中性玻璃选中/聚焦底（深浅色双模式独立校准） */

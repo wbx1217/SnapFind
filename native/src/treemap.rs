@@ -41,7 +41,7 @@ use crate::file_kind::{
 };
 use crate::index::IndexSnapshot;
 use crate::model::{split_parent_name, IndexStore};
-use crate::overlay::Overlay;
+use crate::overlay::{Overlay, OverlaySnapshot};
 use rustc_hash::FxHashMap;
 use std::hash::Hasher;
 use std::sync::Arc;
@@ -233,6 +233,8 @@ pub struct CacheKey {
     roots_hash: u64,
     meta_bucket: u32,
     calibration_done: bool,
+    /// Overlay 变更序号：refresh/remove/hydrate/清空后即使 store 未换代也必须重建聚合树。
+    overlay_seq: u64,
 }
 
 impl CacheKey {
@@ -245,6 +247,7 @@ impl CacheKey {
             roots_hash: hash_roots(roots),
             meta_bucket: (meta_done / META_DONE_STEP) as u32,
             calibration_done,
+            overlay_seq: 0,
         }
     }
 }
@@ -254,6 +257,7 @@ pub fn make_cache_key(
     generation: u64,
     snapshot: &IndexSnapshot,
     roots: &[String],
+    overlay_seq: u64,
 ) -> CacheKey {
     CacheKey {
         store_ptr: Arc::as_ptr(store) as u64,
@@ -261,6 +265,7 @@ pub fn make_cache_key(
         roots_hash: hash_roots(roots),
         meta_bucket: (snapshot.meta_done / META_DONE_STEP) as u32,
         calibration_done: !snapshot.calibrating,
+        overlay_seq,
     }
 }
 
@@ -459,7 +464,11 @@ impl AggregatedTree {
     }
 }
 
-fn build_tree(store: &IndexStore, roots: &[String], overlay: Option<&Overlay>) -> AggregatedTree {
+fn build_tree(
+    store: &IndexStore,
+    roots: &[String],
+    overlay: Option<&OverlaySnapshot>,
+) -> AggregatedTree {
     let mut normalized: Vec<String> = roots.iter().map(|r| normalize_root(r)).collect();
     normalized.retain(|r| !r.is_empty());
     normalized.sort_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)));
@@ -472,6 +481,10 @@ fn build_tree(store: &IndexStore, roots: &[String], overlay: Option<&Overlay>) -
         }
     }
 
+    let empty_snapshot = OverlaySnapshot::default();
+    let ov = overlay.unwrap_or(&empty_snapshot);
+    let has_overlay = !ov.is_empty();
+
     let mut tree = AggregatedTree::new();
     let existing: Vec<String> = selected
         .iter()
@@ -479,6 +492,10 @@ fn build_tree(store: &IndexStore, roots: &[String], overlay: Option<&Overlay>) -
             store.dir_id_of(root).is_some()
                 || (0..store.dir_count())
                     .any(|d| is_same_or_under(store.dir_path(d as u32), root))
+                || ov
+                    .added_entries()
+                    .iter()
+                    .any(|e| is_same_or_under(&e.path, root))
         })
         .cloned()
         .collect();
@@ -487,15 +504,13 @@ fn build_tree(store: &IndexStore, roots: &[String], overlay: Option<&Overlay>) -
         tree.root_indices.push(idx);
     }
 
-    let has_removed = overlay.is_some_and(|ov| ov.has_removed());
-
     // 仅遍历目录表（通常仅为总条目数的 1/15~1/20），每个目录合并直属文件后只做一次祖先汇总。
     for dir_id in 0..store.dir_count() {
         let dir_path = store.dir_path(dir_id as u32);
         if !existing.iter().any(|root| is_same_or_under(dir_path, root)) {
             continue;
         }
-        if has_removed && overlay.is_some_and(|ov| ov.is_removed(dir_path)) {
+        if has_overlay && ov.is_removed(dir_path) {
             continue;
         }
         let dir_node_idx = tree.ensure_dir(dir_path);
@@ -512,15 +527,15 @@ fn build_tree(store: &IndexStore, roots: &[String], overlay: Option<&Overlay>) -
             if kind == KIND_FOLDER {
                 // 目录条目只用于还原空目录层级；其 st_size 绝不累加。
                 let full = store.full_path(idx);
-                if has_removed && overlay.is_some_and(|ov| ov.is_removed(&full)) {
+                if has_overlay && ov.is_store_overridden(&full) {
                     continue;
                 }
                 tree.ensure_dir(&full);
                 continue;
             }
-            if has_removed {
+            if has_overlay {
                 let full = store.full_path(idx);
-                if overlay.is_some_and(|ov| ov.is_removed(&full)) {
+                if ov.is_store_overridden(&full) {
                     continue;
                 }
             }
@@ -536,6 +551,28 @@ fn build_tree(store: &IndexStore, roots: &[String], overlay: Option<&Overlay>) -
             tree.accumulate_dir_up(dir_node_idx, dir_bytes, dir_files, &dir_kb, &dir_kf);
         }
     }
+
+    // P2-07：把 Overlay 新增/覆盖条目并入聚合树。
+    // 与主索引同路径的 added 条目已在上面通过 `is_store_overridden` 跳过旧值，不会重复计数。
+    if has_overlay {
+        for entry in ov.added_entries() {
+            if !existing.iter().any(|root| is_same_or_under(&entry.path, root)) {
+                continue;
+            }
+            if entry.kind == KIND_FOLDER {
+                tree.ensure_dir(&entry.path);
+                continue;
+            }
+            let (parent_path, _) = split_parent_name(&entry.path);
+            let dir_idx = tree.ensure_dir(parent_path);
+            let slot = kind_slot(entry.kind);
+            let mut kb = [0u64; KIND_SLOTS];
+            let mut kf = [0u64; KIND_SLOTS];
+            kb[slot] = entry.size;
+            kf[slot] = 1;
+            tree.accumulate_dir_up(dir_idx, entry.size, 1, &kb, &kf);
+        }
+    }
     tree.attach_roots();
     tree
 }
@@ -547,23 +584,27 @@ pub struct TreemapCache {
     tree: AggregatedTree,
     /// 来自同一次快照的真实校准状态；布局只透传，不根据字节数伪造。
     calibrating: bool,
-    /// 当前缓存构筑时被 Overlay 标记删除的路径快照（空时零开销）。
-    removed_exact: rustc_hash::FxHashSet<String>,
-    removed_dirs: Vec<String>,
+    /// 构建缓存时的 Overlay 只读快照（added 条目 + tombstone）；空时零开销。
+    overlay: OverlaySnapshot,
+    /// 父目录路径 → `overlay.added` 下标（仅非文件夹条目），供子项合并时 O(1) 取用。
+    added_by_dir: FxHashMap<String, Vec<u32>>,
 }
 
 #[derive(Clone, Copy)]
 enum ChildItem {
     Dir(u32),
     File(u32),
+    /// `TreemapCache::overlay.added` 中的下标（Overlay 新增/覆盖的文件）。
+    Overlay(u32),
 }
 
 impl ChildItem {
     #[inline]
-    fn bytes(self, tree: &AggregatedTree, store: &IndexStore) -> u64 {
+    fn bytes(self, tree: &AggregatedTree, store: &IndexStore, overlay: &OverlaySnapshot) -> u64 {
         match self {
             ChildItem::Dir(idx) => tree.nodes[idx as usize].bytes,
             ChildItem::File(doc_id) => store.metas[doc_id as usize].load().0,
+            ChildItem::Overlay(i) => overlay.added[i as usize].size,
         }
     }
 
@@ -571,14 +612,20 @@ impl ChildItem {
     fn files(self, tree: &AggregatedTree) -> u64 {
         match self {
             ChildItem::Dir(idx) => tree.nodes[idx as usize].files,
-            ChildItem::File(_) => 1,
+            ChildItem::File(_) | ChildItem::Overlay(_) => 1,
         }
     }
 
     #[inline]
-    fn value(self, tree: &AggregatedTree, store: &IndexStore, metric: Metric) -> u64 {
+    fn value(
+        self,
+        tree: &AggregatedTree,
+        store: &IndexStore,
+        overlay: &OverlaySnapshot,
+        metric: Metric,
+    ) -> u64 {
         match metric {
-            Metric::Bytes => self.bytes(tree, store),
+            Metric::Bytes => self.bytes(tree, store, overlay),
             Metric::Files => self.files(tree),
         }
     }
@@ -589,28 +636,47 @@ impl ChildItem {
     }
 
     #[inline]
-    fn kind(self, tree: &AggregatedTree, store: &IndexStore) -> u32 {
+    fn kind(self, tree: &AggregatedTree, store: &IndexStore, overlay: &OverlaySnapshot) -> u32 {
         match self {
             ChildItem::Dir(idx) => tree.nodes[idx as usize].dominant_kind(),
             ChildItem::File(doc_id) => u32::from(store.entries[doc_id as usize].kind),
+            ChildItem::Overlay(i) => overlay.added[i as usize].kind,
         }
     }
 
-    fn path_string(self, tree: &AggregatedTree, store: &IndexStore) -> String {
+    fn path_string(
+        self,
+        tree: &AggregatedTree,
+        store: &IndexStore,
+        overlay: &OverlaySnapshot,
+    ) -> String {
         match self {
             ChildItem::Dir(idx) => tree.nodes[idx as usize].path.clone(),
             ChildItem::File(doc_id) => store.full_path(doc_id as usize),
+            ChildItem::Overlay(i) => overlay.added[i as usize].path.clone(),
         }
     }
 
-    fn name_str<'a>(self, tree: &'a AggregatedTree, store: &'a IndexStore) -> &'a str {
+    fn name_str<'a>(
+        self,
+        tree: &'a AggregatedTree,
+        store: &'a IndexStore,
+        overlay: &'a OverlaySnapshot,
+    ) -> &'a str {
         match self {
             ChildItem::Dir(idx) => tree.nodes[idx as usize].name(),
             ChildItem::File(doc_id) => store.name(doc_id as usize),
+            ChildItem::Overlay(i) => &overlay.added[i as usize].name,
         }
     }
 
-    fn cmp_path(self, other: Self, tree: &AggregatedTree, store: &IndexStore) -> std::cmp::Ordering {
+    fn cmp_path(
+        self,
+        other: Self,
+        tree: &AggregatedTree,
+        store: &IndexStore,
+        overlay: &OverlaySnapshot,
+    ) -> std::cmp::Ordering {
         // 同父目录下比较完整路径：若二者同为当前目录的直属子项，比较 name 即可；
         // 跨根（如虚拟根下各扫描根）按完整路径比较，保持完全确定性。
         match (self, other) {
@@ -623,9 +689,28 @@ impl ChildItem {
                 da.cmp(db)
                     .then_with(|| store.name(a as usize).cmp(store.name(b as usize)))
             }
+            (ChildItem::Overlay(a), ChildItem::Overlay(b)) => {
+                overlay.added[a as usize].path.cmp(&overlay.added[b as usize].path)
+            }
+            (ChildItem::File(a), ChildItem::Overlay(b)) => {
+                let ea = &store.entries[a as usize];
+                let da = store.dir_path(ea.parent_id);
+                let eb = &overlay.added[b as usize];
+                let (db, _) = split_parent_name(&eb.path);
+                da.cmp(db)
+                    .then_with(|| store.name(a as usize).cmp(eb.name.as_str()))
+            }
+            (ChildItem::Overlay(a), ChildItem::File(b)) => {
+                let ea = &overlay.added[a as usize];
+                let eb = &store.entries[b as usize];
+                let da = store.dir_path(eb.parent_id);
+                let (pa, _) = split_parent_name(&ea.path);
+                pa.cmp(da)
+                    .then_with(|| ea.name.as_str().cmp(store.name(b as usize)))
+            }
             _ => self
-                .path_string(tree, store)
-                .cmp(&other.path_string(tree, store)),
+                .path_string(tree, store, overlay)
+                .cmp(&other.path_string(tree, store, overlay)),
         }
     }
 }
@@ -635,42 +720,50 @@ fn collect_ranked_children(
     store: &IndexStore,
     parent: usize,
     metric: Metric,
-    removed_exact: &rustc_hash::FxHashSet<String>,
-    removed_dirs: &[String],
+    overlay: &OverlaySnapshot,
+    added_by_dir: &FxHashMap<String, Vec<u32>>,
 ) -> Vec<ChildItem> {
     let dir_node = &tree.nodes[parent];
     let mut ranked: Vec<ChildItem> = Vec::with_capacity(dir_node.child_dirs.len());
     for &c in &dir_node.child_dirs {
         let item = ChildItem::Dir(c);
-        if item.value(tree, store, metric) > 0 {
+        if item.value(tree, store, overlay, metric) > 0 {
             ranked.push(item);
         }
     }
-    let has_removed = !removed_exact.is_empty() || !removed_dirs.is_empty();
+    let has_overlay = !overlay.is_empty();
     if dir_node.store_dir_id != u32::MAX {
         for &doc_id in store.docs_in_dir(dir_node.store_dir_id) {
             let idx = doc_id as usize;
             if u32::from(store.entries[idx].kind) == KIND_FOLDER {
                 continue;
             }
-            if has_removed {
+            if has_overlay {
                 let full = store.full_path(idx);
-                if removed_exact.contains(&full)
-                    || removed_dirs.iter().any(|p| full.starts_with(p))
-                {
+                if overlay.is_store_overridden(&full) {
                     continue;
                 }
             }
             let item = ChildItem::File(doc_id);
-            if item.value(tree, store, metric) > 0 {
+            if item.value(tree, store, overlay, metric) > 0 {
                 ranked.push(item);
             }
         }
     }
+    if has_overlay {
+        if let Some(ids) = added_by_dir.get(&dir_node.path) {
+            for &i in ids {
+                let item = ChildItem::Overlay(i);
+                if item.value(tree, store, overlay, metric) > 0 {
+                    ranked.push(item);
+                }
+            }
+        }
+    }
     ranked.sort_by(|&a, &b| {
-        b.value(tree, store, metric)
-            .cmp(&a.value(tree, store, metric))
-            .then_with(|| a.cmp_path(b, tree, store))
+        b.value(tree, store, overlay, metric)
+            .cmp(&a.value(tree, store, overlay, metric))
+            .then_with(|| a.cmp_path(b, tree, store, overlay))
     });
     ranked
 }
@@ -687,18 +780,26 @@ impl TreemapCache {
         key: CacheKey,
         overlay: Option<&Overlay>,
     ) -> Self {
-        let tree = build_tree(&store, roots, overlay);
-        let (removed_exact, removed_dirs) = match overlay {
-            Some(ov) if ov.has_removed() => ov.snapshot_removed(),
-            _ => (rustc_hash::FxHashSet::default(), Vec::new()),
-        };
+        let snapshot = overlay.map(|ov| ov.filter_snapshot()).unwrap_or_default();
+        let tree = build_tree(&store, roots, Some(&snapshot));
+        let mut added_by_dir: FxHashMap<String, Vec<u32>> = FxHashMap::default();
+        for (i, entry) in snapshot.added.iter().enumerate() {
+            if entry.kind == KIND_FOLDER {
+                continue;
+            }
+            let (parent, _) = split_parent_name(&entry.path);
+            added_by_dir
+                .entry(parent.to_string())
+                .or_default()
+                .push(i as u32);
+        }
         Self {
             key,
             store,
             tree,
             calibrating: !key.calibration_done,
-            removed_exact,
-            removed_dirs,
+            overlay: snapshot,
+            added_by_dir,
         }
     }
 
@@ -759,18 +860,18 @@ impl TreemapCache {
             &self.store,
             root_idx,
             metric,
-            &self.removed_exact,
-            &self.removed_dirs,
+            &self.overlay,
+            &self.added_by_dir,
         );
         result.top_children = ranked
             .iter()
             .take(8)
             .map(|&item| TopItem {
-                name: item.name_str(&self.tree, &self.store).to_string(),
-                path: item.path_string(&self.tree, &self.store),
+                name: item.name_str(&self.tree, &self.store, &self.overlay).to_string(),
+                path: item.path_string(&self.tree, &self.store, &self.overlay),
                 is_dir: item.is_dir(),
-                kind: item.kind(&self.tree, &self.store),
-                bytes: item.bytes(&self.tree, &self.store),
+                kind: item.kind(&self.tree, &self.store, &self.overlay),
+                bytes: item.bytes(&self.tree, &self.store, &self.overlay),
                 files: item.files(&self.tree),
             })
             .collect();
@@ -796,7 +897,8 @@ impl TreemapCache {
             max_depth,
             metric,
             &opts,
-            (&self.removed_exact, &self.removed_dirs),
+            &self.overlay,
+            &self.added_by_dir,
             &mut result.tiles,
         );
         result
@@ -845,13 +947,14 @@ fn layout_children(
     max_depth: u32,
     metric: Metric,
     opts: &LayoutOptions,
-    removed: (&rustc_hash::FxHashSet<String>, &[String]),
+    overlay: &OverlaySnapshot,
+    added_by_dir: &FxHashMap<String, Vec<u32>>,
     out: &mut Vec<Tile>,
 ) {
     if area.w <= 0.0 || area.h <= 0.0 {
         return;
     }
-    let ranked = collect_ranked_children(tree, store, parent, metric, removed.0, removed.1);
+    let ranked = collect_ranked_children(tree, store, parent, metric, overlay, added_by_dir);
     if ranked.is_empty() {
         return;
     }
@@ -861,20 +964,20 @@ fn layout_children(
         .iter()
         .map(|&item| LayoutSlot {
             item: Some(item),
-            bytes: item.bytes(tree, store),
+            bytes: item.bytes(tree, store, overlay),
             files: item.files(tree),
             others_count: 0,
         })
         .collect();
     let mut values: Vec<f64> = ranked[..kept]
         .iter()
-        .map(|&item| item.value(tree, store, metric) as f64)
+        .map(|&item| item.value(tree, store, overlay, metric) as f64)
         .collect();
     if kept < ranked.len() {
         let tail = &ranked[kept..];
         let bytes: u64 = tail
             .iter()
-            .map(|&item| item.bytes(tree, store))
+            .map(|&item| item.bytes(tree, store, overlay))
             .fold(0u64, u64::saturating_add);
         let files: u64 = tail
             .iter()
@@ -882,7 +985,7 @@ fn layout_children(
             .fold(0u64, u64::saturating_add);
         let value: u64 = tail
             .iter()
-            .map(|&item| item.value(tree, store, metric))
+            .map(|&item| item.value(tree, store, overlay, metric))
             .fold(0u64, u64::saturating_add);
         if value > 0 {
             // 尾部合并成一个 Others 槽位，不增加新的树节点、不复制聚合树。
@@ -896,7 +999,20 @@ fn layout_children(
         }
     }
     let rects = squarify(&values, area);
-    emit_tiles(tree, store, parent, &slots, &rects, depth, max_depth, metric, opts, removed, out);
+    emit_tiles(
+        tree,
+        store,
+        parent,
+        &slots,
+        &rects,
+        depth,
+        max_depth,
+        metric,
+        opts,
+        overlay,
+        added_by_dir,
+        out,
+    );
 }
 
 /// 一个参与 squarify 的槽位：真实目录/文件子项或合并后的 Others。
@@ -920,7 +1036,8 @@ fn emit_tiles(
     max_depth: u32,
     metric: Metric,
     opts: &LayoutOptions,
-    removed: (&rustc_hash::FxHashSet<String>, &[String]),
+    overlay: &OverlaySnapshot,
+    added_by_dir: &FxHashMap<String, Vec<u32>>,
     out: &mut Vec<Tile>,
 ) {
     let parent_path = tree.nodes[parent].path.clone();
@@ -959,8 +1076,8 @@ fn emit_tiles(
         } else {
             None
         };
-        let path = child.path_string(tree, store);
-        let name = child.name_str(tree, store).to_string();
+        let path = child.path_string(tree, store, overlay);
+        let name = child.name_str(tree, store, overlay).to_string();
         out.push(Tile {
             id: path.clone(),
             name,
@@ -969,7 +1086,7 @@ fn emit_tiles(
             is_dir,
             is_others: false,
             others_count: 0,
-            kind: child.kind(tree, store),
+            kind: child.kind(tree, store, overlay),
             bytes: layout_slot.bytes,
             files: layout_slot.files,
             depth,
@@ -993,7 +1110,8 @@ fn emit_tiles(
                 max_depth,
                 metric,
                 opts,
-                removed,
+                overlay,
+                added_by_dir,
                 out,
             );
         }
@@ -1155,7 +1273,8 @@ mod tests {
             1,
             Metric::Bytes,
             &opts,
-            (&c.removed_exact, &c.removed_dirs),
+            &c.overlay,
+            &c.added_by_dir,
             &mut tiles,
         );
         let others: Vec<&Tile> = tiles.iter().filter(|t| t.is_others).collect();
@@ -1299,5 +1418,91 @@ mod tests {
             assert!(tile.rect.y >= header.bottom() - 0.01, "child overlaps header");
         }
         assert_finite(&deep.tiles, 800.0, 600.0);
+    }
+
+    fn cache_with_overlay(
+        store: &Arc<IndexStore>,
+        roots: &[&str],
+        overlay: &Overlay,
+    ) -> TreemapCache {
+        let owned: Vec<String> = roots.iter().map(|s| s.to_string()).collect();
+        let mut key = CacheKey::synthetic(1, &owned, 0, true);
+        key.overlay_seq = overlay.seq();
+        TreemapCache::build_with_overlay(Arc::clone(store), &owned, key, Some(overlay))
+    }
+
+    /// P2-07：Overlay 新增/覆盖/删除/删除目录必须全部正确反映到 Treemap 聚合与瓦片。
+    #[test]
+    fn overlay_added_entries_and_tombstones_are_reflected_in_treemap() {
+        let store = store_from(&[
+            ("/a/keep.txt", KIND_DOCUMENT, 100),
+            ("/a/updated.txt", KIND_DOCUMENT, 50),
+            ("/a/gone.txt", KIND_DOCUMENT, 30),
+            ("/a/tree", KIND_FOLDER, 0),
+            ("/a/tree/old.pdf", KIND_DOCUMENT, 40),
+            ("/a/tree/deep", KIND_FOLDER, 0),
+            ("/a/tree/deep/old2.pdf", KIND_DOCUMENT, 20),
+        ]);
+        let mut ov = Overlay::new();
+        ov.record_added("/a/new.png".to_string(), KIND_IMAGE, 250, 100);
+        // 覆盖主索引已有路径：旧值 50 必须被 500 替换而不是叠加。
+        ov.record_added("/a/updated.txt".to_string(), KIND_DOCUMENT, 500, 100);
+        ov.record_added("/a/newdir".to_string(), KIND_FOLDER, 0, 100);
+        ov.record_added("/a/newdir/inside.pdf".to_string(), KIND_DOCUMENT, 60, 100);
+        ov.record_removed("/a/gone.txt");
+        ov.record_removed_dir("/a/tree");
+
+        let c = cache_with_overlay(&store, &["/a"], &ov);
+        let root = c.layout("", 800.0, 600.0, 4, Metric::Bytes);
+        assert_eq!(root.total_bytes, 100 + 500 + 250 + 60, "overlay add/override/remove bytes");
+        assert_eq!(root.total_files, 4);
+        let a = c.layout("/a", 800.0, 600.0, 4, Metric::Bytes);
+        assert_eq!(a.total_bytes, 910);
+        assert_eq!(a.total_files, 4);
+        let paths: Vec<&str> = a.tiles.iter().map(|t| t.path.as_str()).collect();
+        assert!(paths.contains(&"/a/new.png"), "added file tile missing: {paths:?}");
+        assert!(paths.contains(&"/a/newdir"), "added folder tile missing: {paths:?}");
+        assert!(paths.contains(&"/a/newdir/inside.pdf"), "added child tile missing: {paths:?}");
+        assert!(paths.contains(&"/a/updated.txt"), "overridden store file tile missing");
+        assert!(!paths.iter().any(|p| p.starts_with("/a/tree")), "removed dir subtree leaked: {paths:?}");
+        assert!(!paths.contains(&"/a/gone.txt"), "removed exact file leaked");
+        let updated = a.tiles.iter().find(|t| t.path == "/a/updated.txt").unwrap();
+        assert_eq!(updated.bytes, 500, "overridden store value must not double count");
+        assert_finite(&a.tiles, 800.0, 600.0);
+    }
+
+    /// P1-03/P1-04：重建同名目录后 Treemap 只显示新子项，旧子孙不再出现。
+    #[test]
+    fn overlay_recreated_dir_hides_old_descendants_in_treemap() {
+        let store = store_from(&[
+            ("/a/sub", KIND_FOLDER, 0),
+            ("/a/sub/old.pdf", KIND_DOCUMENT, 40),
+            ("/a/sub/deep", KIND_FOLDER, 0),
+            ("/a/sub/deep/old2.pdf", KIND_DOCUMENT, 20),
+        ]);
+        let mut ov = Overlay::new();
+        ov.record_removed_dir("/a/sub");
+        ov.record_added("/a/sub".to_string(), KIND_FOLDER, 0, 100);
+        ov.record_added("/a/sub/new.pdf".to_string(), KIND_DOCUMENT, 70, 100);
+
+        let c = cache_with_overlay(&store, &["/a"], &ov);
+        let result = c.layout("/a", 800.0, 600.0, 4, Metric::Bytes);
+        assert_eq!(result.total_bytes, 70);
+        assert_eq!(result.total_files, 1);
+        let paths: Vec<&str> = result.tiles.iter().map(|t| t.path.as_str()).collect();
+        assert!(paths.contains(&"/a/sub"), "recreated dir should be visible");
+        assert!(paths.contains(&"/a/sub/new.pdf"));
+        assert!(!paths.contains(&"/a/sub/old.pdf"));
+        assert!(!paths.contains(&"/a/sub/deep"));
+        assert!(!paths.contains(&"/a/sub/deep/old2.pdf"));
+
+        // 仅删除目录（无 added 覆盖）时整棵子树从 Treemap 消失。
+        let mut removed_only = Overlay::new();
+        removed_only.record_removed_dir("/a/sub");
+        let c2 = cache_with_overlay(&store, &["/a"], &removed_only);
+        let empty = c2.layout("/a", 800.0, 600.0, 4, Metric::Bytes);
+        assert_eq!(empty.total_bytes, 0);
+        assert_eq!(empty.total_files, 0);
+        assert!(empty.tiles.is_empty());
     }
 }

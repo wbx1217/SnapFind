@@ -62,7 +62,7 @@
 - **双态后端**：支持 `Owned(Vec<u8>)`（扫描构建中与回退路径）与 `Mapped(Arc<MmapGuard>)`（只读 `mmap` 映射文件），对外统一暴露 `as_slice(&self) -> &[T]`（O(1) 零开销，搜索热路径零分支退化）。
 - **严格 `unsafe` 隔离**：所有 `#[repr(C)]` POD 切片强转（`CompactEntry`、`UniqueName`、`u32`）全部收敛在单一内部存储模块内，并由以下编译期与运行期不变量共同守护：
   - 编译期：`#[repr(C)]` + `assert!(align_of::<T>() <= 8)` + 精确 `size_of::<T>()` 静态断言；
-  - 运行期：加载时强制校验每个段的起始偏移满足 `offset % align_of::<T>() == 0`、字节长度为 `size_of::<T>()` 整数倍、且所有 `offset + len <= file_len`、全部字符串段边界与索引引用在打开时或安全访问时合法。
+  - 运行期：加载时强制校验每个段的起始偏移满足 `offset % align_of::<T>() == 0`、字节长度为 `size_of::<T>()` 整数倍、且所有 `offset + len <= file_len`。**打开时做 O(N) 结构与 UTF-8 校验**（任一失败 → `load` 返回空 → 重新扫描重建，不 panic/UB）：`dir_str_offsets` 单调且每段 UTF-8、`dir_offsets` 单调且端点合法、`dir_docs` 是合法排列且 `parent_id` 匹配/名称严格有序、`dir_sorted_ids` 在范围内且有序、唯一名 lower 切片在范围内且 UTF-8、`entries` 的 `parent_id`/`name_id` 在范围内且 `name_len` 一致、`orig_off` 切片在范围内且 UTF-8；`pinyin_arena` 每个 block 的 len/bitmap 边界合法且文本 UTF-8。`.ro` 格式不设 CRC，以结构校验兜底。
 - **自动延迟清理守卫（`MmapGuard`）**：封装只读映射句柄与底层文件路径；当新代替换旧代时可标记旧文件为「待删除」，待最后一个 `Arc<MmapGuard>`（包括全部在途搜索线程）Drop 后先 `munmap` 再 `remove_file`，彻底消除 `SIGBUS` 与文件句柄泄漏。
 
 ### 2. V4 双文件二进制契约（只读段 + 元数据侧车 + 清单）
@@ -78,6 +78,8 @@
    - Sections (10 个只读扁平段，零压缩直接映射):
      dir_arena, dir_str_offsets, dir_sorted_ids, dir_offsets, dir_docs,
      unique_names, lower_arena, orig_arena, pinyin_arena, entries
+     - pinyin_arena block 格式：`[pinyin_mask:u32][count:u8] ([len:u16][text bytes][boundary bitmap: ceil((len+1)/8) bytes])*`；bit i 表示字节偏移 i 是音节/汉字起点（ASCII 按字节 `i` 为起点）。匹配与高亮共用该边界位图，保证「音节边界起点的子串」语义（P3-11）。
+     - 旧版（无 boundary bitmap）的 `.ro` 会在打开校验时被拒绝并在下次保存后重建；`FORMAT_VERSION` 保持 4。
    - Trailer (尾部哨兵):
      trailer_magic ("4RSF"), ro_id (u64), total_bytes (u64)
 
@@ -96,7 +98,7 @@
 ```
 
 - **降级容错规则**：
-  - `manifest` 缺失/损坏或 `.ro` 头部/对齐/尾部哨兵校验失败 → 静默返回空索引并触发常规扫描，同时清理孤儿 `.ro` / `.tmp` / 旧 `index.v3.snap` 文件。
+  - `manifest` 缺失/损坏或 `.ro` 头部/对齐/尾部哨兵/内部结构校验失败 → 静默返回空索引并触发常规扫描。清理面严格限定为 SnapFind 自有命名：旧版 `filesearch-index.snap`、孤儿 `index.v4.<id>.ro`、以及 SnapFind 自有的临时文件名（`index.v4.<id>.ro.tmp.<pid>.<tok>` / `index.v4.meta.tmp.<pid>.<tok>` / `index.v4.manifest.tmp.<pid>.<tok>` 及旧版 `index.v4.<id>.tmp...` / `index.v4.tmp...`）；共享 `cacheDir` 中其他模块的 `*.tmp` 文件与目录一律不动（P2-39）。
   - `.ro` 合法但 `.meta` 缺失或 `ro_id` 不一致 → 照常零拷贝加载 `.ro`（所有条目以未校验零值 `MetaCell` 初始化），立即可搜，后台校准自动补齐并生成匹配的新 `.meta`。
   - 配置变更（`config_hash` 不一致）→ 按既有语义标记 `config_matches_snapshot = false`，避免目录剪枝误判，必要时过滤重建。
 
@@ -109,6 +111,7 @@
 - **后台闲置页回收（`trim_memory` N-API 接口）**：
   - 在 Rust N-API 侧新增轻量接口 `trimMemory()`（Unix/OHOS 下对当前活跃只读 `mmap` 调用 `libc::madvise(ptr, len, libc::MADV_DONTNEED)`；非 Unix 平台为安全 no-op）。
   - 在 ArkTS 侧接入生命周期：当主窗口隐藏到托盘或退居后台（`onBackground` / `hideMainToTray`）且快速搜索窗未显示时，延迟触发一次 `trimMemory()`（例如闲置 15 秒防抖，避免频繁切窗反复换页），立即释放干净文件页。
+  - **保存/热切换后不立即 `trimMemory()`**：`write_snapshot` / `Owned → Mapped` 热切换完成后不再顺手丢弃 mmap 页，避免前台使用中下一次搜索/Treemap 重新缺页造成延迟尖峰；页回收只由显式后台/托盘闲置触发（P2-39）。
 
 ### 4. 分段实施与评审门禁
 
@@ -117,7 +120,7 @@
   - **M1 评审门禁**：逐行审计全部 `unsafe` 块边界、对齐断言与 Drop 顺序；跑通 Rust 单测。
 - **M2：热切换链路、孤儿文件清理与 `trimMemory` 集成**
   - 接入扫描后后台落盘 `Owned → Mapped` 零丢失热切换、退后台仅轻量写 `.meta` 侧车、旧 `.ro`/V3 文件清理、以及 `trimMemory` N-API 桥接与托盘闲置防抖调用。
-  - **M2 评审门禁**：并发压测（搜索 + 校准 + 热切换并发不丢数据、无 `SIGBUS`）、`verify-all.sh --native` 全 4 关通过。
+  - **M2 评审门禁**：并发压测（搜索 + 校准 + 热切换并发不丢数据、无 `SIGBUS`）、`verify-all.sh --native` 全 7 关通过（Rust 单测 / 项目零 warning / 双 ABI 构建 / `.so` 新鲜度 / domain-guard / N-API 契约检查 + 负向自测 / HAP 构建）。
 
 ---
 
@@ -130,8 +133,10 @@
 ### 待测模块与核心用例
 1. **V4 编解码与零拷贝加载（Rust 单测）**
    - 完整往返：含中英文、多音字、大写/小写、多目录与已校验/未校验条目的 `IndexStore` 写出 `.ro` + `.meta` 后 `mmap` 加载，验证 `entries`/`dir_path`/`dir_id_of`/`unique_name_lower`/`unique_name_spellings`/`metas` 与原版逐项等价。
-   - 故障与损坏容忍：截断文件、篡改 Header 魔数、篡改 Trailer 哨兵、越界段偏移、未对齐段偏移、`.meta` 缺失或 `ro_id` 不匹配 → 均安全降级不 panic。
-   - 孤儿与旧版清理：加载或切换新代后，旧代 `index.v4.<old>.ro` 在引用释放后从磁盘删除，旧 `index.v3.snap` 被自动清理。
+   - 故障与损坏容忍：截断文件、篡改 Header 魔数、篡改 Trailer 哨兵、越界段偏移、未对齐段偏移、内部引用越界（`dir_docs`/`dir_sorted_ids`/`name_id`/`parent_id` 等）、非 UTF-8 字符串、`pinyin_arena` 位图越界、`.meta` 缺失或 `ro_id` 不匹配 → 均安全降级不 panic；对损坏输入做中间字节变异测试，覆盖打开校验全部断言。
+   - 拼音边界位图：`pinyin_arena` 往返保留每个拼写的 `pinyin_mask`、文本与 boundary bitmap；旧格式 `.ro` 被拒绝并在下次保存后重建。
+   - 孤儿与旧版清理：加载或切换新代后，旧代 `index.v4.<old>.ro` 在引用释放后从磁盘删除，旧 `index.v3.snap` 被自动清理；共享缓存目录中的非 SnapFind 自有 `*.tmp` 文件/目录不被误删。
+   - 页回收时机：保存/热切换后不调用 `trimMemory()`，仅在显式后台/托盘闲置调用时触发 `madvise(MADV_DONTNEED)`。
 2. **热切换与并发安全（Rust 单测）**
    - `Owned → Mapped` 热切换后，`IndexStore::approx_heap_bytes()` 显著下降（只读段堆占用归零），且切换前后并发 `MetaCell::store()` 写入的 `size`/`mtime` 100% 保留。
    - 在途读者持有旧 `Arc<IndexStore>` 期间完成新代切换并触发旧代替换，旧读者仍可完整读完不出错，Drop 后旧文件才被物理删除。

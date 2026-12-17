@@ -1,9 +1,11 @@
 use crate::file_kind::{KIND_ALL, KIND_FOLDER};
-use crate::fuzzy::fuzzy_utf16_ranges;
+use crate::fuzzy::{fuzzy_score_only, fuzzy_utf16_ranges};
 use crate::model::{char_mask, IndexStore, MatchRange, SearchHit};
 use crate::overlay::{Overlay, OverlayEntry};
-use crate::pinyin::{match_token_in_spellings, pinyin_match_byte_spans, spellings};
-use crate::query_parser::{dir_tokens_match, parse_query, ItemKindFilter, ParsedQuery, SearchMode};
+use crate::pinyin::{match_token_in_name, match_token_in_spellings, pinyin_match_byte_spans};
+use crate::query_parser::{
+    dir_tokens_match, parse_query, path_is_under_prefix, ItemKindFilter, ParsedQuery, SearchMode,
+};
 use crate::rank::{classify_primary, path_bonus, MatchClass, RankContext};
 use crate::text::byte_span_to_utf16;
 use memchr::{memchr, memmem};
@@ -527,6 +529,17 @@ pub fn search_with_options(
 
     let parsed: ParsedQuery = parse_query(opts.query, opts.now_sec, opts.utc_offset_sec);
 
+    // 矛盾/空区间过滤（反向 size:、file:+folder:、无公共前缀的重复 in: 等）：
+    // 解析阶段已标记 impossible，这里直接零命中，绝不忽略矛盾条件放宽结果。
+    if parsed.impossible {
+        return QueryResult {
+            hits: Vec::new(),
+            total_matched: 0,
+            matched_ids: None,
+            cancelled: false,
+        };
+    }
+
     // SimilarOnly 模式下：无文件名词或 `'exact` 严格字面模式直接返回空。
     if opts.mode == SearchMode::SimilarOnly
         && (parsed.strict_literal || parsed.name_tokens.is_empty())
@@ -545,8 +558,15 @@ pub fn search_with_options(
     let mut tokens = parsed.name_tokens.clone();
     tokens.sort_by_key(|a| std::cmp::Reverse(a.len()));
 
-    // 空文件名词（或纯条件过滤）时，相关度排序自动回退到「最近修改优先」。
-    let effective_spec = if opts.spec.field == SortField::Relevance && tokens.is_empty() {
+    // SimilarOnly 永远按 (Fuzzy, score) 相关度排序，与主列表请求的 Name/Mtime/Size 排序
+    // 及方向解耦：Top-K 选择与 Overlay 合并必须使用同一个排序键，否则 sort != Relevance
+    // 时主索引按请求字段选择/方向、Overlay 却按 class/score 合并，顺序会混乱且 Overlay
+    // 被错误降级到 Contains/0 之后。
+    //
+    // 主通道下，空文件名词（或纯条件过滤）时相关度排序自动回退到「最近修改优先」。
+    let effective_spec = if opts.mode == SearchMode::SimilarOnly {
+        SortSpec::new(SortField::Relevance, false)
+    } else if opts.spec.field == SortField::Relevance && tokens.is_empty() {
         SortSpec::new(SortField::Mtime, false)
     } else {
         opts.spec
@@ -628,6 +648,8 @@ pub fn search_with_options(
     let limit = opts.limit.min(store.len());
     let mut total_matched = 0usize;
     let mut top = TopK::new(effective_spec, limit, store.len());
+    // Overlay 活跃时复用同一路径缓冲：避免为每个候选命中分配完整 `String`。
+    let mut path_scratch = String::new();
 
     if tokens.is_empty() {
         let mut chunk_start = 0usize;
@@ -651,8 +673,10 @@ pub fn search_with_options(
                 ) {
                     continue;
                 }
-                if active_overlay.is_some_and(|ov| ov.is_overridden(&store.full_path(idx))) {
-                    continue;
+                if let Some(ov) = active_overlay {
+                    if overlay_overrides_entry(ov, store, idx) {
+                        continue;
+                    }
                 }
                 total_matched += 1;
                 top.push(store, idx, limit, effective_spec.asc);
@@ -753,12 +777,14 @@ pub fn search_with_options(
             if !mask_ok {
                 return NameMatchMeta::default();
             }
-            if let Some((fuzzy_score, _)) = fuzzy_utf16_ranges(name_lower, name_lower, orig_tokens)
-            {
+            // 这里只判断“小写名是否包含全部 token 的子序列”；真实分数在阶段二用
+            // 原始文件名逐条重算（保留驼峰加分，使主索引与 Overlay 同文件同分同序），
+            // 且使用仅打分路径，不为每个候选构造即将丢弃的 UTF-16 高亮区间。
+            if fuzzy_score_only(name_lower, name_lower, orig_tokens).is_some() {
                 NameMatchMeta {
                     matched: true,
                     class: MatchClass::Fuzzy,
-                    base_score: fuzzy_score,
+                    base_score: 0,
                 }
             } else {
                 NameMatchMeta::default()
@@ -856,7 +882,10 @@ pub fn search_with_options(
             .map(|d| path_bonus(store.dir_path(d as u32)))
             .collect();
         let dir_lens: Vec<usize> = (0..dir_count)
-            .map(|d| store.dir_path(d as u32).len() + 1)
+            .map(|d| {
+                let dp = store.dir_path(d as u32);
+                dp.len() + usize::from(!dp.is_empty() && !dp.ends_with('/') && !dp.ends_with('\\'))
+            })
             .collect();
 
         let frecency_dirs: FxHashSet<&str> = rank_ctx
@@ -901,24 +930,39 @@ pub fn search_with_options(
                 if !nm.matched {
                     continue;
                 }
-                if active_overlay.is_some_and(|ov| ov.is_overridden(&store.full_path(idx))) {
-                    continue;
+                if let Some(ov) = active_overlay {
+                    if overlay_overrides_entry(ov, store, idx) {
+                        continue;
+                    }
                 }
+                let pid = entry.parent_id as usize;
+                // SimilarOnly：按原始文件名仅打分（无 UTF-16 span 分配）。与 Overlay 的
+                // `match_overlay_name` 使用同一 `fuzzy_*` 评分核心，保证驼峰等加分一致。
+                let (class, base_score) = if opts.mode == SearchMode::SimilarOnly {
+                    let lower = store.name_lower(idx);
+                    let orig = store.name(idx);
+                    let Some(fuzzy_score) = fuzzy_score_only(orig, lower, orig_tokens) else {
+                        continue;
+                    };
+                    (MatchClass::Fuzzy, fuzzy_score)
+                } else {
+                    (nm.class, nm.base_score)
+                };
                 total_matched += 1;
                 if let Some(ids) = collected_ids.as_mut() {
                     if ids.len() < MAX_NARROW_IDS {
                         ids.push(idx as u32);
                     }
                 }
-                let pid = entry.parent_id as usize;
                 let freq = if !dir_has_frecency.is_empty() && dir_has_frecency[pid] {
-                    rank_ctx.frecency_bonus_for(&store.full_path(idx))
+                    build_path_into(store, idx, &mut path_scratch);
+                    rank_ctx.frecency_bonus_for(&path_scratch)
                 } else {
                     0
                 };
-                let score = nm.base_score + dir_bonuses[pid] + freq;
+                let score = base_score + dir_bonuses[pid] + freq;
                 let path_len = dir_lens[pid] + entry.name_len as usize;
-                top.push_ranked(store, idx, limit, false, nm.class, score, path_len);
+                top.push_ranked(store, idx, limit, false, class, score, path_len);
             }
             chunk_start = chunk_end;
         }
@@ -948,8 +992,10 @@ pub fn search_with_options(
                 if !name_matches.get(name_id).matched {
                     continue;
                 }
-                if active_overlay.is_some_and(|ov| ov.is_overridden(&store.full_path(idx))) {
-                    continue;
+                if let Some(ov) = active_overlay {
+                    if overlay_overrides_entry(ov, store, idx) {
+                        continue;
+                    }
                 }
                 total_matched += 1;
                 if let Some(ids) = collected_ids.as_mut() {
@@ -1127,16 +1173,32 @@ fn merge_overlay_hits(
 
 #[inline]
 fn dir_under_prefix(dir_path: &str, prefix: &str) -> bool {
-    if dir_path == prefix {
-        return true;
+    path_is_under_prefix(dir_path, prefix)
+}
+
+/// 把 `store[idx]` 的完整路径写入复用缓冲（无每命中堆分配）。
+#[inline]
+fn build_path_into(store: &IndexStore, idx: usize, out: &mut String) {
+    out.clear();
+    let Some(e) = store.entries.get(idx) else {
+        return;
+    };
+    let dir = store.dir_path(e.parent_id);
+    out.push_str(dir);
+    if !dir.is_empty() && !dir.ends_with('/') && !dir.ends_with('\\') {
+        out.push(if dir.contains('\\') { '\\' } else { '/' });
     }
-    if prefix == "/" {
-        return dir_path.starts_with('/');
-    }
-    match dir_path.strip_prefix(prefix) {
-        Some(rest) => rest.starts_with('/') || rest.starts_with('\\'),
-        None => false,
-    }
+    out.push_str(store.name(idx));
+}
+
+/// 主索引条目是否被 Overlay 覆盖（同路径 added 或 removed / 已删目录前缀下）。
+///
+/// 直接委托 `Overlay::is_overridden_entry`（P2-40）：`<=512B` 路径栈缓冲拼接、`removed_dirs`
+/// 哈希祖先链查找，零堆分配。`overlay::tests::is_overridden_entry_matches_path_api` 保证
+/// 其与旧的 `is_overridden(&full_path)` 语义一致。
+#[inline]
+fn overlay_overrides_entry(ov: &Overlay, store: &IndexStore, idx: usize) -> bool {
+    ov.is_overridden_entry(store, idx)
 }
 
 fn pass_overlay_filters(
@@ -1205,17 +1267,13 @@ fn match_overlay_name(
     let mut all_literal = true;
     let mut any_pinyin_prefix = false;
     let mut primary_matched = true;
-    let sp = if !strict_literal {
-        spellings(&e.name_lower)
-    } else {
-        Vec::new()
-    };
     for (tok, finder) in finders {
         if finder.find(hay).is_some() {
             continue;
         }
         if !strict_literal && tok.bytes().all(|b| b.is_ascii_lowercase()) {
-            if let Some(is_pref) = match_token_in_spellings(sp.iter().map(String::as_str), tok) {
+            // 与主索引 `match_token_in_spellings` 共用同一套读音组合 + 音节边界规则。
+            if let Some(is_pref) = match_token_in_name(&e.name_lower, tok) {
                 all_literal = false;
                 if is_pref {
                     any_pinyin_prefix = true;
@@ -1982,5 +2040,321 @@ mod tests {
         );
         assert_eq!(names(&res), vec!["a.txt", "b.txt"]);
         assert_eq!(res.total_matched, 2);
+    }
+
+    fn search_at(
+        store: &IndexStore,
+        query: &str,
+        spec: SortSpec,
+        now: i64,
+        mode: SearchMode,
+    ) -> QueryResult {
+        search_with_options(
+            store,
+            0,
+            &SearchOptions {
+                query,
+                type_mask: KIND_ALL,
+                limit: 50,
+                spec,
+                exts: &[],
+                mode,
+                now_sec: now,
+                utc_offset_sec: 0,
+                rank_ctx: &RankContext::empty(),
+                within: None,
+                collect_matched: false,
+                cancel: None,
+                overlay: None,
+            },
+        )
+    }
+
+    fn hit_range_texts(hit: &SearchHit) -> Vec<String> {
+        hit.ranges
+            .iter()
+            .map(|r| {
+                let units: Vec<u16> = hit
+                    .name
+                    .encode_utf16()
+                    .skip(r.start)
+                    .take(r.end.saturating_sub(r.start))
+                    .collect();
+                String::from_utf16(&units).unwrap()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn repeated_filters_intersect_and_never_expand_results() {
+        let now = 1_760_000_000i64;
+        let fifteen_mb = 15 * 1024 * 1024;
+        let store = build_store(&[
+            ("/rootA/report_a.txt", KIND_DOCUMENT, fifteen_mb, now - 100),
+            ("/rootA/sub/report_sub.txt", KIND_DOCUMENT, fifteen_mb, now - 100),
+            ("/rootAB/report_ab.txt", KIND_DOCUMENT, fifteen_mb, now - 100),
+            ("/rootB/report_b.txt", KIND_DOCUMENT, fifteen_mb, now - 100),
+            ("/rootB/small_b.txt", KIND_DOCUMENT, 1024, now - 100),
+            ("/rootB/img.png", KIND_IMAGE, 1024, now - 100),
+            ("/rootB/folder", KIND_FOLDER, 0, now - 100),
+        ]);
+        let rel = SortSpec::new(SortField::Relevance, false);
+        let name_asc = SortSpec::new(SortField::Name, true);
+
+        // size 交集：两个条件都生效，而不是后写的 `<20mb` 覆盖 `>10mb`。
+        let r = search_at(&store, "size:>10mb size:<20mb", name_asc, now, SearchMode::Primary);
+        assert_eq!(r.total_matched, 4);
+        assert!(names(&r).iter().all(|n| n.starts_with("report_")));
+
+        // 不相交 size / 反向区间 => 空，且不被交换扩大。
+        assert_eq!(search_at(&store, "size:>10mb size:<5mb", name_asc, now, SearchMode::Primary).total_matched, 0);
+        assert_eq!(search_at(&store, "size:50mb..1mb", name_asc, now, SearchMode::Primary).total_matched, 0);
+        assert_eq!(search_at(&store, "size:50mb..1mb report", name_asc, now, SearchMode::Primary).total_matched, 0);
+
+        // dm 交集：today ∩ yesterday 为空。
+        assert_eq!(search_at(&store, "dm:today dm:yesterday", name_asc, now, SearchMode::Primary).total_matched, 0);
+
+        // in: 交集：无公共前缀 => 空；即使 /rootB 下有 report 也不得回退成只保留 B。
+        let r = search_at(&store, "in:\"/rootA\" in:\"/rootB\" report", name_asc, now, SearchMode::Primary);
+        assert_eq!(r.total_matched, 0, "activeRoot /rootA + typed /rootB must be empty");
+        let r = search_at(&store, "in:\"/rootA\" in:\"/rootAB\"", name_asc, now, SearchMode::Primary);
+        assert_eq!(r.total_matched, 0, "component prefix only: /rootA does not contain /rootAB");
+        let r = search_at(&store, "in:\"/rootA\" in:\"/rootA/sub\"", name_asc, now, SearchMode::Primary);
+        assert_eq!(names(&r), vec!["report_sub.txt"]);
+        let r = search_at(&store, "in:\"/rootA\"", name_asc, now, SearchMode::Primary);
+        assert_eq!(names(&r), vec!["report_a.txt", "report_sub.txt"]);
+        assert!(!names(&r).contains(&"report_ab.txt".to_string()));
+
+        // file:/folder: 冲突 => 空；单独 folder: 仍正常。
+        assert_eq!(search_at(&store, "file: folder:", name_asc, now, SearchMode::Primary).total_matched, 0);
+        assert_eq!(search_at(&store, "folder: file:", name_asc, now, SearchMode::Primary).total_matched, 0);
+        assert_eq!(search_at(&store, "size:>1kb folder:", name_asc, now, SearchMode::Primary).total_matched, 0);
+        let r = search_at(&store, "folder:", name_asc, now, SearchMode::Primary);
+        assert_eq!(names(&r), vec!["folder"]);
+
+        // type: 重复仍是并集。
+        let r = search_at(&store, "type:image type:doc", name_asc, now, SearchMode::Primary);
+        assert_eq!(r.total_matched, 6, "5 docs + 1 image");
+        assert!(names(&r).contains(&"img.png".to_string()));
+        assert!(names(&r).contains(&"report_a.txt".to_string()));
+
+        // 交集命中的 size 仍可与关键词/目录组合。
+        let r = search_at(&store, "report size:>10mb size:<20mb", rel, now, SearchMode::Primary);
+        assert_eq!(r.total_matched, 4);
+    }
+
+    #[test]
+    fn parser_edge_cases_in_search() {
+        // 2026-03-01 01:00:00 UTC
+        let mar1 = 1_772_323_200i64;
+        let now = mar1 + 3600;
+        let feb28 = 1_772_236_800i64 + 3600; // 2026-02-28 01:00 UTC
+        let store = build_store(&[
+            ("/docs/feb28.txt", KIND_DOCUMENT, 100, feb28),
+            ("/docs/mar01.txt", KIND_DOCUMENT, 100, mar1 + 60),
+            ("/docs/future.txt", KIND_DOCUMENT, 100, now + 100_000),
+            ("/docs/recent.txt", KIND_DOCUMENT, 100, now - 100),
+            ("/docs/photo.png", KIND_IMAGE, 100, now - 100),
+            ("/docs/photo.jpg", KIND_IMAGE, 100, now - 100),
+            ("/docs/report.pdf", KIND_DOCUMENT, 100, now - 100),
+            ("/docs/ten.bin", KIND_DOCUMENT, 10 * 1024 * 1024, now - 100),
+        ]);
+        let name_asc = SortSpec::new(SortField::Name, true);
+
+        // 尾部分隔符不再让整条 type: 失效。
+        let r = search_at(&store, "type:image;", name_asc, now, SearchMode::Primary);
+        assert_eq!(names(&r), vec!["photo.jpg", "photo.png"]);
+        let r = search_at(&store, "ext:pdf;", name_asc, now, SearchMode::Primary);
+        assert_eq!(names(&r), vec!["report.pdf"]);
+
+        // 空 ext:/ext:; 不得变成“无过滤=全部命中”，应零命中。
+        for q in ["ext:", "ext:;", "type:", "type:;"] {
+            let r = search_at(&store, q, name_asc, now, SearchMode::Primary);
+            assert_eq!(r.total_matched, 0, "query {q:?} must not return all files");
+            assert!(r.hits.is_empty());
+        }
+
+        // 不存在的日历日期被拒绝（不会进位到 3 月 3 日而命中 mar01）。
+        let r = search_at(&store, "dm:2026-02-31", name_asc, now, SearchMode::Primary);
+        assert_eq!(r.total_matched, 0);
+        assert!(names(&r).is_empty());
+        let r = search_at(&store, "dm:2026-02-28", name_asc, now, SearchMode::Primary);
+        assert_eq!(names(&r), vec!["feb28.txt"]);
+
+        // 相对时间上界为 now：未来 mtime 不命中。
+        let r = search_at(&store, "dm:24h", name_asc, now, SearchMode::Primary);
+        assert!(names(&r).contains(&"recent.txt".to_string()));
+        assert!(!names(&r).contains(&"future.txt".to_string()), "future mtime must not match dm:24h");
+
+        // 反向 size 拒绝/空，合法闭区间边界保留。
+        assert_eq!(search_at(&store, "size:50mb..1mb", name_asc, now, SearchMode::Primary).total_matched, 0);
+        let r = search_at(&store, "size:10mb..10mb", name_asc, now, SearchMode::Primary);
+        assert_eq!(names(&r), vec!["ten.bin"]);
+    }
+
+    #[test]
+    fn pinyin_boundary_and_third_reading_in_search() {
+        let store = build_store(&[
+            ("/docs/长沙.txt", KIND_DOCUMENT, 10, 100),
+            ("/docs/银行流水.xlsx", KIND_DOCUMENT, 10, 100),
+            ("/docs/项目进度.xlsx", KIND_DOCUMENT, 10, 100),
+            ("/docs/小明.txt", KIND_DOCUMENT, 10, 100),
+            ("/docs/西安.txt", KIND_DOCUMENT, 10, 100),
+            ("/docs/着陆.txt", KIND_DOCUMENT, 10, 100),
+        ]);
+        let rel = SortSpec::new(SortField::Relevance, false);
+
+        // `hang` 只应命中“银行”（yinhang），绝不能命中“长沙”（chang 内部）。
+        let r = search_default(&store, "hang", KIND_ALL, 20, rel);
+        assert_eq!(names(&r), vec!["银行流水.xlsx"]);
+        let r = search_default(&store, "an", KIND_ALL, 20, rel);
+        assert_eq!(names(&r), vec!["西安.txt"], "an must not match inside xiang (项目)");
+        let r = search_default(&store, "xiang", KIND_ALL, 20, rel);
+        assert_eq!(names(&r), vec!["项目进度.xlsx"]);
+        let r = search_default(&store, "changsha", KIND_ALL, 20, rel);
+        assert_eq!(names(&r), vec!["长沙.txt"]);
+
+        // 合法的 xiaoming 全拼/首字母/后缀音节仍可命中。
+        let r = search_default(&store, "xiaoming", KIND_ALL, 20, rel);
+        assert_eq!(names(&r), vec!["小明.txt"]);
+        let r = search_default(&store, "ming", KIND_ALL, 20, rel);
+        assert_eq!(names(&r), vec!["小明.txt"]);
+        assert_eq!(hit_range_texts(&r.hits[0]), vec!["明"]);
+        let r = search_default(&store, "xm", KIND_ALL, 20, rel);
+        assert!(names(&r).contains(&"小明.txt".to_string()));
+
+        // 第三读音 zhuolu：命中且高亮“着陆”（此前 ranges 为空）。
+        let r = search_default(&store, "zhuolu", KIND_ALL, 20, rel);
+        assert_eq!(names(&r), vec!["着陆.txt"]);
+        assert_eq!(r.hits[0].ranges.len(), 1, "zhuolu match must be highlighted");
+        assert_eq!((r.hits[0].ranges[0].start, r.hits[0].ranges[0].end), (0, 2));
+        assert_eq!(hit_range_texts(&r.hits[0]), vec!["着陆"]);
+    }
+
+    #[test]
+    fn similar_only_main_and_overlay_score_the_same_original_name() {
+        // 主索引里的 AnnualReport.pdf 必须保留驼峰加分；否则同名的 Overlay 条目会凭
+        // 原始名驼峰加分排到前面。两条路径分数相等时按更短路径（/main 优先）排序。
+        let store = build_store(&[("/main/AnnualReport.pdf", KIND_DOCUMENT, 100, 100)]);
+        let mut ov = Overlay::new();
+        ov.record_added("/overlay/AnnualReport.pdf".to_string(), KIND_DOCUMENT, 100, 100);
+        let res = search_with_options(
+            &store,
+            0,
+            &SearchOptions {
+                query: "rprt",
+                type_mask: KIND_ALL,
+                limit: 10,
+                spec: SortSpec::new(SortField::Relevance, false),
+                exts: &[],
+                mode: SearchMode::SimilarOnly,
+                now_sec: 1000,
+                utc_offset_sec: 0,
+                rank_ctx: &RankContext::empty(),
+                within: None,
+                collect_matched: false,
+                cancel: None,
+                overlay: Some(&ov),
+            },
+        );
+        assert_eq!(res.total_matched, 2);
+        let paths: Vec<&str> = res.hits.iter().map(|h| h.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            vec!["/main/AnnualReport.pdf", "/overlay/AnnualReport.pdf"],
+            "main-index hit must keep the camelCase fuzzy bonus and tie with Overlay"
+        );
+        assert_eq!(res.hits[0].name, "AnnualReport.pdf");
+        assert_eq!(res.hits[1].name, "AnnualReport.pdf");
+        // 高亮仍在 Top-K 阶段生成，且两侧一致（相邻的 r、t 合并为一个区间 => 3 段）。
+        for hit in &res.hits {
+            assert_eq!(hit.ranges.len(), 3, "r,p,rt highlighted for both sources");
+        }
+    }
+
+    #[test]
+    fn similar_only_ignores_requested_sort_and_ranks_main_overlay_consistently() {
+        // 四个候选模糊分数完全相同（同形后缀 rxpxrxt、r 在 _ 后），因此最终顺序只由
+        // 路径长度 + 路径字典序的 tie-breaker 决定：/b、/q、/z 等长（16）且 b < q < z，
+        // /a_long_dir 更长（25）=> 相关度顺序固定为 b, q, z, a_long。
+        // 而 Name/Mtime/Size 的升/降序均是别的顺序；Overlay 的 /q 必须按同一排序键参与，
+        // 不能被当成 Contains/0 或放到末尾。
+        let store = build_store(&[
+            ("/z/z_rxpxrxt.txt", KIND_DOCUMENT, 300, 100),
+            ("/a_long_dir/a_rxpxrxt.txt", KIND_DOCUMENT, 100, 300),
+            ("/b/b_rxpxrxt.txt", KIND_DOCUMENT, 50, 400),
+        ]);
+        let mut ov = Overlay::new();
+        ov.record_added("/q/q_rxpxrxt.txt".to_string(), KIND_DOCUMENT, 200, 200);
+
+        let run = |spec: SortSpec, limit: usize, overlay: Option<&Overlay>| {
+            search_with_options(
+                &store,
+                0,
+                &SearchOptions {
+                    query: "rprt",
+                    type_mask: KIND_ALL,
+                    limit,
+                    spec,
+                    exts: &[],
+                    mode: SearchMode::SimilarOnly,
+                    now_sec: 1000,
+                    utc_offset_sec: 0,
+                    rank_ctx: &RankContext::empty(),
+                    within: None,
+                    collect_matched: false,
+                    cancel: None,
+                    overlay,
+                },
+            )
+        };
+        let specs = [
+            SortSpec::new(SortField::Name, true),
+            SortSpec::new(SortField::Name, false),
+            SortSpec::new(SortField::Mtime, true),
+            SortSpec::new(SortField::Mtime, false),
+            SortSpec::new(SortField::Size, true),
+            SortSpec::new(SortField::Size, false),
+        ];
+        let main_only_expected = vec![
+            "/b/b_rxpxrxt.txt",
+            "/z/z_rxpxrxt.txt",
+            "/a_long_dir/a_rxpxrxt.txt",
+        ];
+        let merged_expected = vec![
+            "/b/b_rxpxrxt.txt",
+            "/q/q_rxpxrxt.txt",
+            "/z/z_rxpxrxt.txt",
+            "/a_long_dir/a_rxpxrxt.txt",
+        ];
+        for spec in specs {
+            let main_only = run(spec, 10, None);
+            let paths: Vec<&str> = main_only.hits.iter().map(|h| h.path.as_str()).collect();
+            assert_eq!(
+                paths, main_only_expected,
+                "SimilarOnly main-only must stay relevance-ranked for {spec:?}"
+            );
+
+            let merged = run(spec, 10, Some(&ov));
+            assert_eq!(merged.total_matched, 4);
+            let paths: Vec<&str> = merged.hits.iter().map(|h| h.path.as_str()).collect();
+            assert_eq!(
+                paths, merged_expected,
+                "SimilarOnly merged main+Overlay must share relevance ranking for {spec:?}"
+            );
+            for hit in &merged.hits {
+                assert!(!hit.ranges.is_empty(), "Top-K fuzzy highlight must exist");
+            }
+
+            // 截断也必须先按相关度选 Top-K：/q 是 Overlay 条目，前二应为 b、q。
+            let top2 = run(spec, 2, Some(&ov));
+            let paths: Vec<&str> = top2.hits.iter().map(|h| h.path.as_str()).collect();
+            assert_eq!(
+                paths,
+                vec!["/b/b_rxpxrxt.txt", "/q/q_rxpxrxt.txt"],
+                "SimilarOnly Top-K selection must use relevance for {spec:?}"
+            );
+            assert_eq!(top2.total_matched, 4);
+        }
     }
 }

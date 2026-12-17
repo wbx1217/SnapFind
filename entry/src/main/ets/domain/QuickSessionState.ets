@@ -19,11 +19,19 @@ export const QUICK_WINDOW_WIDTH_VP: number = 560;
 export const QUICK_REMEMBER_WINDOW_MS: number = 10_000;
 
 export const QUICK_HEIGHT_ZERO_VP: number = 56;
+/** 结果区目标高度绝对上限（大屏/高分屏下也不超过该值）。 */
+export const QUICK_MAX_HEIGHT_VP: number = 640;
+/** 结果区高度最多占可用显示高度的比例：小屏（如 1366×768@150%）下避免 7 条结果溢出屏幕底部。 */
+export const QUICK_MAX_HEIGHT_RATIO: number = 0.72;
+/** 浮窗顶部定位：可用显示高度约 20%，并保留最小顶部安全距离。 */
+export const QUICK_TOP_RATIO: number = 0.2;
+export const QUICK_MIN_TOP_VP: number = 48;
 const QUICK_SCOPE_BAR_VP: number = 36;
 const QUICK_EMPTY_BODY_VP: number = 68;
 const QUICK_SIMILAR_BANNER_VP: number = 26;
 const QUICK_ROW_HEIGHT_VP: number = 46;
-const QUICK_LIST_PADDING_VP: number = 12;
+/** 列表上下内边距 12vp + 两条 0.5vp 分隔线，避免精确高度比内容少 1vp 导致列表出现 1px 滚动。 */
+const QUICK_LIST_PADDING_VP: number = 13;
 const QUICK_FOOTER_VP: number = 34;
 
 export function resolveVisualPhase(hasQueryOrTokens: boolean, hitCount: number): QuickVisualPhase {
@@ -33,21 +41,44 @@ export function resolveVisualPhase(hasQueryOrTokens: boolean, hitCount: number):
   return hitCount > 0 ? 'results' : 'empty';
 }
 
+/** 浮窗顶部 y 坐标（vp）：按当前显示高度定位，避免依赖主屏/默认屏固定比例。 */
+export function computeQuickTopVp(displayHeightVp: number): number {
+  const safeHeight = displayHeightVp > 0 ? displayHeightVp : 900;
+  return Math.max(QUICK_MIN_TOP_VP, Math.round(safeHeight * QUICK_TOP_RATIO));
+}
+
+/** 浮窗允许的最大高度（vp）：不超过 640vp，且不超过可用显示高度的 72%，确保底部始终在屏幕内。 */
+export function computeQuickMaxHeightVp(displayHeightVp: number): number {
+  const safeHeight = displayHeightVp > 0 ? displayHeightVp : 900;
+  const ratioCap = Math.floor(safeHeight * QUICK_MAX_HEIGHT_RATIO);
+  return Math.max(QUICK_HEIGHT_ZERO_VP, Math.min(QUICK_MAX_HEIGHT_VP, ratioCap));
+}
+
+/** 将期望高度夹紧到 [单行高度, 当前显示器允许的最大高度]。 */
+export function clampQuickHeightVp(heightVp: number, maxHeightVp: number): number {
+  const safeMax = Math.max(QUICK_HEIGHT_ZERO_VP, Math.floor(maxHeightVp));
+  const rounded = Number.isFinite(heightVp) ? Math.round(heightVp) : QUICK_HEIGHT_ZERO_VP;
+  return Math.max(QUICK_HEIGHT_ZERO_VP, Math.min(rounded, safeMax));
+}
+
 export function computeWindowHeightVp(
   phase: QuickVisualPhase,
   hitCount: number,
-  isSimilarFallback: boolean
+  isSimilarFallback: boolean,
+  maxHeightVp: number = QUICK_MAX_HEIGHT_VP
 ): number {
   if (phase === 'zero') {
     return QUICK_HEIGHT_ZERO_VP;
   }
+  const safeMax = Math.max(QUICK_HEIGHT_ZERO_VP, Math.floor(maxHeightVp));
   if (phase === 'empty') {
-    return QUICK_HEIGHT_ZERO_VP + QUICK_SCOPE_BAR_VP + QUICK_EMPTY_BODY_VP;
+    return Math.min(QUICK_HEIGHT_ZERO_VP + QUICK_SCOPE_BAR_VP + QUICK_EMPTY_BODY_VP, safeMax);
   }
   const clamped = Math.max(1, Math.min(QUICK_MAX_HITS, Math.floor(hitCount)));
   const banner = isSimilarFallback ? QUICK_SIMILAR_BANNER_VP : 0;
-  return QUICK_HEIGHT_ZERO_VP + QUICK_SCOPE_BAR_VP + banner + clamped * QUICK_ROW_HEIGHT_VP +
+  const desired = QUICK_HEIGHT_ZERO_VP + QUICK_SCOPE_BAR_VP + banner + clamped * QUICK_ROW_HEIGHT_VP +
     QUICK_LIST_PADDING_VP + QUICK_FOOTER_VP;
+  return Math.max(QUICK_HEIGHT_ZERO_VP, Math.min(desired, safeMax));
 }
 
 export function buildHandoffPayload(

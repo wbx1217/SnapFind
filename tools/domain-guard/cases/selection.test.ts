@@ -145,3 +145,64 @@ describe('SelectionModel / 名字级排除冲突裁剪与段名提取', () => {
     expect(m.getExcludes()).assertArray([]);
   });
 });
+
+describe('SelectionModel / 取消父级必须连带取消整棵子树（P3-14）', () => {
+  it('取消根时，被排除目录里重新勾选的更深 include 一并移除', () => {
+    const m = new SelectionModel();
+    m.load(['/u', '/u/docs/a'], ['/u/docs']);
+    m.toggle('/u', false);
+    expect(m.getIncludes()).assertArray([]);
+    expect(m.getExcludes()).assertArray([]);
+    expect(m.isEmpty()).assertTrue();
+  });
+
+  it('取消中间父级时，其下重新勾选的子孙被移除，父级之上仍保留排除记录', () => {
+    const m = new SelectionModel();
+    m.load(['/u', '/u/docs/a'], ['/u/docs']);
+    m.toggle('/u/docs', false);
+    expect(m.getIncludes()).assertArray(['/u']);
+    expect(m.getExcludes()).assertArray(['/u/docs']);
+    expect(m.isChecked('/u/docs/a')).assertFalse();
+  });
+});
+
+describe('SelectionModel / 挖洞回选归一化（P1-06）', () => {
+  it('排除祖先之下显式回选更深目录时，回选项与排除项都保留', () => {
+    const m = new SelectionModel();
+    m.load(['/u', '/u/docs/a/b'], ['/u/docs']);
+    expect(m.getIncludes()).assertSet(['/u', '/u/docs/a/b']);
+    expect(m.getExcludes()).assertArray(['/u/docs']);
+    expect(m.isChecked('/u/docs/a/b')).assertTrue();
+    expect(m.isChecked('/u/docs/b')).assertFalse();
+  });
+
+  it('回选目录内部更高一层的子孙 include 被吸收，不重复保留', () => {
+    const m = new SelectionModel();
+    m.load(['/u', '/u/docs/a', '/u/docs/a/b'], ['/u/docs']);
+    expect(m.getIncludes()).assertSet(['/u', '/u/docs/a']);
+    expect(m.getExcludes()).assertArray(['/u/docs']);
+  });
+
+  it('被祖先 exclude 覆盖的更细 exclude 被去重，只保留最浅的一条', () => {
+    const m = new SelectionModel();
+    m.load(['/u'], ['/u/docs', '/u/docs/a', '/u/docs/b']);
+    expect(m.getIncludes()).assertArray(['/u']);
+    expect(m.getExcludes()).assertArray(['/u/docs']);
+  });
+});
+
+describe('SelectionModel / 排除名单仅按 ASCII 忽略大小写（P2-32）', () => {
+  it('非 ASCII 目录名不做 Unicode 折叠：ärger 不会误删 Ärger', () => {
+    const m = new SelectionModel();
+    m.load(['/u/Ärger', '/u/ärger'], []);
+    m.pruneByExcludedNames('/u', ['ärger']);
+    expect(m.getIncludes()).assertArray(['/u/Ärger']);
+  });
+
+  it('ASCII 大小写仍按忽略处理：NODE_MODULES 会删掉 node_modules 段', () => {
+    const m = new SelectionModel();
+    m.load(['/u/Desktop', '/u/node_modules', '/u/Projects/NODE_MODULES/pkg'], []);
+    m.pruneByExcludedNames('/u', ['node_modules']);
+    expect(m.getIncludes()).assertArray(['/u/Desktop']);
+  });
+});

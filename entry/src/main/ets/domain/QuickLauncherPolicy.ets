@@ -152,19 +152,38 @@ export function validateHotkeySpec(preKeys: number[], finalKey: number): HotkeyV
 }
 
 export const DEFAULT_HOTKEY_CANDIDATES: HotkeySpec[] = [
-  { preKeys: [KEY_ALT_LEFT], finalKey: KEY_SPACE, label: 'Alt + Space' },
   { preKeys: [KEY_ALT_LEFT], finalKey: KEY_Q, label: 'Alt + Q' },
+  { preKeys: [KEY_ALT_LEFT], finalKey: KEY_SPACE, label: 'Alt + Space' },
   { preKeys: [KEY_CTRL_LEFT, KEY_ALT_LEFT], finalKey: KEY_Q, label: 'Ctrl + Alt + Q' }
 ];
 
-/** 设置页「常用组合」一键切换：录制不可用（如模拟器）时的兜底入口。 */
+/** 设置页「常用组合」一键切换。 */
 export const HOTKEY_PRESETS: HotkeySpec[] = [
-  { preKeys: [KEY_ALT_LEFT], finalKey: KEY_SPACE, label: 'Alt + Space' },
   { preKeys: [KEY_ALT_LEFT], finalKey: KEY_Q, label: 'Alt + Q' },
+  { preKeys: [KEY_ALT_LEFT], finalKey: KEY_SPACE, label: 'Alt + Space' },
   { preKeys: [KEY_CTRL_LEFT, KEY_ALT_LEFT], finalKey: KEY_Q, label: 'Ctrl + Alt + Q' },
   { preKeys: [KEY_CTRL_LEFT, KEY_ALT_LEFT], finalKey: KEY_SPACE, label: 'Ctrl + Alt + Space' },
   { preKeys: [KEY_CTRL_LEFT, KEY_SHIFT_LEFT], finalKey: KEY_SPACE, label: 'Ctrl + Shift + Space' }
 ];
+
+/** 热键未绑定时的统一展示文案（设置/帮助/托盘判定共用，杜绝「未启用/未绑定」混用）。 */
+export const HOTKEY_UNBOUND_LABEL: string = '未绑定';
+
+/** 热键文案是否代表一个真实已绑定的组合键。 */
+export function isBoundHotkeyLabel(label: string): boolean {
+  const trimmed = label.trim();
+  return trimmed.length > 0 && trimmed !== HOTKEY_UNBOUND_LABEL && trimmed !== '未启用';
+}
+
+/** 判断一个热键是否属于设置页可选的预设组合（用于预设-only 界面与旧版自定义热键兼容）。 */
+export function isPresetHotkey(spec: RawHotkey): boolean {
+  for (let i = 0; i < HOTKEY_PRESETS.length; i++) {
+    if (hotkeysConflict(HOTKEY_PRESETS[i], spec)) {
+      return true;
+    }
+  }
+  return false;
+}
 
 export function hotkeysConflict(a: RawHotkey, b: RawHotkey): boolean {
   if (a.finalKey !== b.finalKey) {

@@ -1,4 +1,5 @@
 use crate::ro_store::{MmapGuard, Pod, RoBytes, RoSlice};
+use crate::pinyin::SpellingRef;
 use rustc_hash::FxHashMap;
 use std::cmp::Ordering as CmpOrdering;
 use std::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering};
@@ -298,8 +299,19 @@ pub struct PinyinSpellings<'a> {
     remaining: u8,
 }
 
+impl<'a> PinyinSpellings<'a> {
+    #[inline]
+    fn empty() -> Self {
+        Self {
+            bytes: &[],
+            pos: 0,
+            remaining: 0,
+        }
+    }
+}
+
 impl<'a> Iterator for PinyinSpellings<'a> {
-    type Item = &'a str;
+    type Item = SpellingRef<'a>;
 
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
@@ -309,11 +321,16 @@ impl<'a> Iterator for PinyinSpellings<'a> {
         let len = u16::from_le_bytes([self.bytes[self.pos], self.bytes[self.pos + 1]]) as usize;
         let start = self.pos + 2;
         let end = start.checked_add(len)?;
-        let slice = self.bytes.get(start..end)?;
-        self.pos = end;
+        let text_bytes = self.bytes.get(start..end)?;
+        let boundary_start = end;
+        let boundary_end = boundary_start
+            .checked_add(crate::pinyin::boundary_bitmap_len(len))?;
+        let boundaries = self.bytes.get(boundary_start..boundary_end)?;
+        self.pos = boundary_end;
         self.remaining -= 1;
-        // SAFETY: `pinyin_arena` 仅写入合法 ASCII/UTF-8 拼写。
-        Some(unsafe { std::str::from_utf8_unchecked(slice) })
+        // 安全转换：打开时已校验全部拼写为合法 UTF-8 / ASCII；此处不再使用 unchecked。
+        let text = std::str::from_utf8(text_bytes).ok()?;
+        Some(SpellingRef { text, boundaries })
     }
 }
 
@@ -389,8 +406,8 @@ fn build_dir_sorted_ids(dir_arena: &[u8], dir_str_offsets: &[u32]) -> Vec<u32> {
     let n = dir_str_offsets.len().saturating_sub(1);
     let mut ids: Vec<u32> = (0..n as u32).collect();
     ids.sort_unstable_by(|&a, &b| {
-        let sa = dir_slice(dir_arena, dir_str_offsets, a);
-        let sb = dir_slice(dir_arena, dir_str_offsets, b);
+        let sa = dir_slice_checked(dir_arena, dir_str_offsets, a).unwrap_or(&[]);
+        let sb = dir_slice_checked(dir_arena, dir_str_offsets, b).unwrap_or(&[]);
         sa.cmp(sb)
     });
     ids.shrink_to_fit();
@@ -398,11 +415,18 @@ fn build_dir_sorted_ids(dir_arena: &[u8], dir_str_offsets: &[u32]) -> Vec<u32> {
 }
 
 #[inline]
-fn dir_slice<'a>(dir_arena: &'a [u8], dir_str_offsets: &[u32], dir_id: u32) -> &'a [u8] {
+fn dir_slice_checked<'a>(
+    dir_arena: &'a [u8],
+    dir_str_offsets: &[u32],
+    dir_id: u32,
+) -> Option<&'a [u8]> {
     let i = dir_id as usize;
-    let start = dir_str_offsets[i] as usize;
-    let end = dir_str_offsets[i + 1] as usize;
-    &dir_arena[start..end]
+    let start = *dir_str_offsets.get(i)? as usize;
+    let end = *dir_str_offsets.get(i.checked_add(1)?)? as usize;
+    if end < start {
+        return None;
+    }
+    dir_arena.get(start..end)
 }
 
 impl IndexStore {
@@ -535,10 +559,13 @@ impl IndexStore {
         let docs = self.docs_in_dir(dir_id);
         for &doc_id in docs {
             let idx = doc_id as usize;
-            if u32::from(self.entries[idx].kind) == crate::file_kind::KIND_FOLDER {
+            let Some(entry) = self.entries.get(idx) else {
+                continue;
+            };
+            if u32::from(entry.kind) == crate::file_kind::KIND_FOLDER {
                 continue;
             }
-            if !self.metas[idx].is_ever_verified() {
+            if !self.metas.get(idx).is_some_and(MetaCell::is_ever_verified) {
                 return false;
             }
         }
@@ -599,47 +626,65 @@ impl IndexStore {
 
     #[inline]
     pub fn unique_name_lower(&self, name_id: u32) -> &str {
-        let u = &self.unique_names[name_id as usize];
+        let Some(u) = self.unique_names.get(name_id as usize) else {
+            return "";
+        };
         let start = u.lower_off as usize;
-        let end = start + u.name_len as usize;
-        // SAFETY: 写入 `lower_arena` 时只从合法 `&str` 写入。
-        unsafe { std::str::from_utf8_unchecked(&self.lower_arena[start..end]) }
+        let Some(end) = start.checked_add(u.name_len as usize) else {
+            return "";
+        };
+        let Some(bytes) = self.lower_arena.get(start..end) else {
+            return "";
+        };
+        // 打开时已逐条校验 UTF-8；此处仍用安全转换，杜绝 unchecked 构造非法 &str。
+        std::str::from_utf8(bytes).unwrap_or("")
     }
 
     #[inline]
     pub fn unique_name_mask(&self, name_id: u32) -> u32 {
-        self.unique_names[name_id as usize].char_mask
+        self.unique_names
+            .get(name_id as usize)
+            .map_or(0, |u| u.char_mask)
     }
 
     #[inline]
     pub fn unique_name_pinyin_mask(&self, name_id: u32) -> u32 {
-        let off = self.unique_names[name_id as usize].pinyin_off;
+        let Some(u) = self.unique_names.get(name_id as usize) else {
+            return 0;
+        };
+        let off = u.pinyin_off;
         if off == u32::MAX {
             return 0;
         }
-        let i = off as usize;
-        u32::from_le_bytes([
-            self.pinyin_arena[i],
-            self.pinyin_arena[i + 1],
-            self.pinyin_arena[i + 2],
-            self.pinyin_arena[i + 3],
-        ])
+        let Some(bytes) = self.pinyin_arena.get(off as usize..) else {
+            return 0;
+        };
+        let Some(head) = bytes.get(..4) else {
+            return 0;
+        };
+        u32::from_le_bytes([head[0], head[1], head[2], head[3]])
     }
 
     #[inline]
     pub fn unique_name_spellings(&self, name_id: u32) -> PinyinSpellings<'_> {
-        let off = self.unique_names[name_id as usize].pinyin_off;
+        let Some(u) = self.unique_names.get(name_id as usize) else {
+            return PinyinSpellings::empty();
+        };
+        let off = u.pinyin_off;
         if off == u32::MAX {
-            return PinyinSpellings {
-                bytes: &[],
-                pos: 0,
-                remaining: 0,
-            };
+            return PinyinSpellings::empty();
         }
-        let i = off as usize;
-        let count = self.pinyin_arena[i + 4];
+        let Some(rest) = self.pinyin_arena.get(off as usize..) else {
+            return PinyinSpellings::empty();
+        };
+        let Some(&count) = rest.get(4) else {
+            return PinyinSpellings::empty();
+        };
+        let Some(bytes) = rest.get(5..) else {
+            return PinyinSpellings::empty();
+        };
         PinyinSpellings {
-            bytes: &self.pinyin_arena[i + 5..],
+            bytes,
             pos: 0,
             remaining: count,
         }
@@ -679,53 +724,80 @@ impl IndexStore {
 
     #[inline]
     pub fn dir_path(&self, dir_id: u32) -> &str {
-        let slice = dir_slice(&self.dir_arena, &self.dir_str_offsets, dir_id);
-        // SAFETY: 写入 `dir_arena` 时只从合法 `&str` 写入。
-        unsafe { std::str::from_utf8_unchecked(slice) }
+        let Some(slice) = dir_slice_checked(&self.dir_arena, &self.dir_str_offsets, dir_id) else {
+            return "";
+        };
+        // 打开时已逐目录校验 UTF-8；安全转换，不构造 unchecked &str。
+        std::str::from_utf8(slice).unwrap_or("")
     }
 
     /// 返回目录 `dir_id` 下的全部 `doc_id` 切片。
     #[inline]
     pub fn docs_in_dir(&self, dir_id: u32) -> &[u32] {
         let d = dir_id as usize;
-        let start = self.dir_offsets[d] as usize;
-        let end = self.dir_offsets[d + 1] as usize;
-        &self.dir_docs[start..end]
+        let Some(&start) = self.dir_offsets.get(d) else {
+            return &[];
+        };
+        let Some(&end) = self.dir_offsets.get(d + 1) else {
+            return &[];
+        };
+        let (start, end) = (start as usize, end as usize);
+        if end < start {
+            return &[];
+        }
+        self.dir_docs.get(start..end).unwrap_or(&[])
     }
 
     #[inline]
     pub fn name_lower(&self, idx: usize) -> &str {
-        self.unique_name_lower(self.entries[idx].name_id)
+        self.entries
+            .get(idx)
+            .map_or("", |e| self.unique_name_lower(e.name_id))
     }
 
     #[inline]
     pub fn name(&self, idx: usize) -> &str {
-        let e = &self.entries[idx];
+        let Some(e) = self.entries.get(idx) else {
+            return "";
+        };
         if e.orig_off == u32::MAX {
             self.unique_name_lower(e.name_id)
         } else {
             let start = e.orig_off as usize;
             let len = e.name_len as usize;
-            unsafe { std::str::from_utf8_unchecked(&self.orig_arena[start..start + len]) }
+            let Some(end) = start.checked_add(len) else {
+                return "";
+            };
+            let Some(bytes) = self.orig_arena.get(start..end) else {
+                return "";
+            };
+            // 打开时已逐条校验 UTF-8；安全转换，不构造 unchecked &str。
+            std::str::from_utf8(bytes).unwrap_or("")
         }
     }
 
     #[inline]
     pub fn kind(&self, idx: usize) -> u32 {
-        u32::from(self.entries[idx].kind)
+        self.entries.get(idx).map_or(0, |e| u32::from(e.kind))
     }
 
     /// 按需拼装完整路径。只用于最终入选的 ≤ 200 条搜索命中与快照落盘。
     pub fn full_path(&self, idx: usize) -> String {
-        let e = &self.entries[idx];
+        let Some(e) = self.entries.get(idx) else {
+            return String::new();
+        };
         join_dir_name(self.dir_path(e.parent_id), self.name(idx))
     }
 
     /// 零分配比较两条记录的完整路径字典序（用于排序 tie-breaker）。
     #[inline]
     pub fn compare_path(&self, a: usize, b: usize) -> CmpOrdering {
-        let ea = &self.entries[a];
-        let eb = &self.entries[b];
+        let Some(ea) = self.entries.get(a) else {
+            return CmpOrdering::Equal;
+        };
+        let Some(eb) = self.entries.get(b) else {
+            return CmpOrdering::Equal;
+        };
         if ea.parent_id == eb.parent_id {
             return self.name(a).cmp(self.name(b));
         }
@@ -746,7 +818,11 @@ impl IndexStore {
     pub fn dir_id_of(&self, dir_path: &str) -> Option<u32> {
         let needle = dir_path.as_bytes();
         self.dir_sorted_ids
-            .binary_search_by(|&id| dir_slice(&self.dir_arena, &self.dir_str_offsets, id).cmp(needle))
+            .binary_search_by(|&id| {
+                dir_slice_checked(&self.dir_arena, &self.dir_str_offsets, id)
+                    .unwrap_or(&[])
+                    .cmp(needle)
+            })
             .ok()
             .map(|pos| self.dir_sorted_ids[pos])
     }
@@ -771,8 +847,9 @@ impl IndexStore {
     #[inline]
     pub fn lookup_meta_by_dir_id(&self, dir_id: u32, name: &str) -> Option<(u8, u64, i64)> {
         let idx = self.find_in_dir(dir_id, name)?;
-        let (size, mtime) = self.metas[idx].load();
-        Some((self.entries[idx].kind, size, mtime))
+        let cell = self.metas.get(idx)?;
+        let (size, mtime) = cell.load();
+        Some((self.entries.get(idx)?.kind, size, mtime))
     }
 }
 
@@ -851,34 +928,61 @@ impl IndexBuilder {
     }
 
     fn alloc_unique_name(&mut self, lower_bytes: &[u8]) -> Option<u32> {
+        // 安全转换：调用方只传合法 UTF-8（ASCII 小写化保持 UTF-8 合法性）。
+        let Ok(lower_str) = std::str::from_utf8(lower_bytes) else {
+            return None;
+        };
         if self.lower_arena.len() + lower_bytes.len() > u32::MAX as usize {
             return None;
         }
         let lower_off = self.lower_arena.len() as u32;
         self.lower_arena.extend_from_slice(lower_bytes);
-        // SAFETY: 调用方传入合法 UTF-8 `name`，ASCII 小写化保持 UTF-8 合法性。
-        let lower_str = unsafe { std::str::from_utf8_unchecked(lower_bytes) };
         let mask = char_mask(lower_str);
 
         let pinyin_off = if (mask & MASK_NON_ASCII) != 0 && crate::pinyin::has_han(lower_str) {
-            let spellings = crate::pinyin::spellings(lower_str);
+            // 每个拼写块：`[len:u16][text bytes][boundary bitmap]`（位图长度由 text 长度推导）。
+            let spellings: Vec<crate::pinyin::OwnedSpelling> =
+                crate::pinyin::spellings_owned(lower_str)
+                    .into_iter()
+                    .filter(|sp| {
+                        sp.text.len() <= u16::MAX as usize
+                            && sp.boundaries.len()
+                                == crate::pinyin::boundary_bitmap_len(sp.text.len())
+                    })
+                    .collect();
             if spellings.is_empty() {
                 u32::MAX
             } else {
-                let mut py_mask = 0u32;
-                for sp in &spellings {
-                    py_mask |= char_mask(sp);
+                let needed = 4usize
+                    + 1
+                    + spellings
+                        .iter()
+                        .map(|sp| 2 + sp.text.len() + sp.boundaries.len())
+                        .sum::<usize>();
+                if self
+                    .pinyin_arena
+                    .len()
+                    .checked_add(needed)
+                    .map_or(true, |n| n > u32::MAX as usize)
+                    || spellings.len() > u8::MAX as usize
+                {
+                    u32::MAX
+                } else {
+                    let mut py_mask = 0u32;
+                    for sp in &spellings {
+                        py_mask |= char_mask(&sp.text);
+                    }
+                    let off = self.pinyin_arena.len() as u32;
+                    self.pinyin_arena.extend_from_slice(&py_mask.to_le_bytes());
+                    self.pinyin_arena.push(spellings.len() as u8);
+                    for sp in &spellings {
+                        let len = sp.text.len() as u16;
+                        self.pinyin_arena.extend_from_slice(&len.to_le_bytes());
+                        self.pinyin_arena.extend_from_slice(sp.text.as_bytes());
+                        self.pinyin_arena.extend_from_slice(&sp.boundaries);
+                    }
+                    off
                 }
-                let off = self.pinyin_arena.len() as u32;
-                self.pinyin_arena.extend_from_slice(&py_mask.to_le_bytes());
-                self.pinyin_arena.push(spellings.len() as u8);
-                for sp in &spellings {
-                    let len = sp.len().min(u16::MAX as usize) as u16;
-                    self.pinyin_arena.extend_from_slice(&len.to_le_bytes());
-                    self.pinyin_arena
-                        .extend_from_slice(&sp.as_bytes()[..len as usize]);
-                }
-                off
             }
         } else {
             u32::MAX
@@ -1370,5 +1474,36 @@ mod tests {
         let idx2 = store.find_by_path("/a/b/lower.txt").unwrap();
         assert_eq!(store.entries[idx2].orig_off, u32::MAX, "纯小写共享 arena");
         assert_eq!(store.name(idx2), "lower.txt");
+    }
+
+    #[test]
+    fn unique_name_spellings_carry_all_readings_and_syllable_boundaries() {
+        let mut b = IndexBuilder::with_capacity(2);
+        assert!(b.push_path("/d/着陆.txt", 1, 10, 20));
+        let store = b.finish();
+        let name_id = store.entries[0].name_id;
+        let spellings: Vec<(String, bool, bool)> = store
+            .unique_name_spellings(name_id)
+            .map(|sp| {
+                (
+                    sp.text.to_string(),
+                    sp.is_boundary(0),
+                    sp.is_boundary(sp.text.len()),
+                )
+            })
+            .collect();
+        assert!(
+            spellings.iter().any(|(text, _, _)| text == "zhuolu.txt"),
+            "第三读音 zhuolu 必须写入 pinyin_arena: {spellings:?}"
+        );
+        assert!(
+            spellings.iter().all(|(_, starts, ends)| *starts && *ends),
+            "每个拼写都必须带起点/终点音节边界位图"
+        );
+        // 纯 ASCII 名没有拼音块，迭代器为空。
+        let mut b2 = IndexBuilder::with_capacity(1);
+        assert!(b2.push_path("/d/plain.txt", 1, 10, 20));
+        let s2 = b2.finish();
+        assert_eq!(s2.unique_name_spellings(s2.entries[0].name_id).count(), 0);
     }
 }

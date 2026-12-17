@@ -48,7 +48,12 @@ CHANGE 会重新渲染数据对应组件」；但同一份《LazyForEach》指�
 两处表述互相冲突，赌错的表现是「高亮不刷新且没有任何报错」——这个坑本工程已经踩过一次。
 `@Trace` 那条路径有明确的属性级观测定义，不依赖框架对「键值未变时 CHANGE 是否重建」的隐式行为。
 
-### 3. 增量粒度：只做 insert / delete，不做 move
+### 3. 增量粒度：只做 insert / delete，不做 move（历史方案，已被下方「迁移到 Repeat」作废）
+
+> **历史注记（2026-12-17）**：本节描述的 `domain/ListDiff.ets`（`planListDiff`）、`ResultDataSource`
+> 与 `cases/listdiff.test.ts` 已随「迁移到 Repeat」全部删除，现行实现是 `domain/ResultMerge.ets` 的
+> `planMerge` 与 `tools/domain-guard/cases/resultmerge.test.ts`；保留本节仅用于记录当时为何不做 move。
+> 下文出现 `ListDiff` / `listdiff.test.ts` 的引用均指已删除的历史文件，不是当前仓库路径。
 
 差异计算在 `domain/ListDiff.ets`（纯函数，`planListDiff(prev, next)` 返回可顺序执行的操作），
 数据源只负责 `splice` + 通知。
@@ -56,7 +61,7 @@ CHANGE 会重新渲染数据对应组件」；但同一份《LazyForEach》指�
 不实现 `onDataMove` 的理由：唯一会真正改变相对顺序的场景是**空查询下的 mtime 重排**
 （非空查询按扫描插入顺序返回，扫描期间是纯尾部追加）。`onDataMove` 需要正确的 from/to 映射，
 算错一次就是整表错位；用「先删后插」表达同样的结果，代价只是被移动的行重建一次。
-`cases/listdiff.test.ts` 里用 200 组伪随机用例断言「应用操作后的数组 === 目标数组」，
+`cases/listdiff.test.ts`（历史文件，已随 ListDiff 删除；同类伪随机不变量现由 `cases/resultmerge.test.ts` 的 `planMerge` 用例承接）里用 200 组伪随机用例断言「应用操作后的数组 === 目标数组」，
 把下标在连续 splice 中失效这类错误挡在提交前。
 
 操作数 ≥ 120 时退回 `onDataReloaded()`：这个量级意味着结果集几乎全换（用户刚改条件），
@@ -188,7 +193,7 @@ IndexData {
 `retain_seen(old_gen)` 先跑，会把新扫描刚写入 `seen_gen = new_gen` 的条目全部当垃圾删光，
 并把 `scanning` 误置 false —— UI 显示「扫描完成」但索引为空。触发路径真实可达：
 冷启动扫描未完成时进目录页保存配置 → `updateScanRoots` → 第二次 `start_scan`。
-`index::tests::stale_generation_cannot_delete_newer_entries` 用 `Barrier` 确定性地复现此路径。
+`index::tests::stale_generation_cannot_commit_or_finish`（现名；`index.rs` 中仍用 `Barrier` 确定性复现此路径）验证过期代际既不能提交也不能结束本轮扫描。
 
 ### revision：`AtomicU32`，只在成功收尾发布一次
 
@@ -222,7 +227,7 @@ IndexData {
 
 ## 引擎紧凑存储与两阶段扫描演进（2026-12-06）
 
-- **存储结构**：`FileIndex` 由可变 `Vec<Arc<FileEntry>>` 升级为不可变 `Arc<IndexStore>`（16B `CompactEntry` + 双字节池 + CSR 目录索引）与 24B 无锁 `MetaCell`（seqlock + 单字原子 `state`，保证无撕裂读且 `verified`/`failed` 严格互斥）。
+- **存储结构**：`FileIndex` 由可变 `Vec<Arc<FileEntry>>` 升级为不可变 `Arc<IndexStore>`（16B `CompactEntry` + 双字节池 + CSR 目录索引）与 16B 无锁 `MetaCell`（`size: AtomicU64` + `mtime: AtomicU32` + 单字原子 `word: AtomicU32`，seqlock 保证无撕裂读且 `verified`/`failed` 严格互斥；编译期断言 `size_of::<MetaCell>() == 16`）。
 - **两阶段扫描**：
   1. 阶段一（命名空间）：`commit_namespace` 原子发布新 `IndexStore`，立刻置 `scanning = false`、`calibrating = true` 并递增 `revision`，列表瞬间可搜；
   2. 阶段二（元数据校准）：后台按目录 `fstatat` 校准 `size`/`mtime`，首批热目录完成后通过 `notify_hot_calibrated` 触发一次轻量 `revision` 刷新，让默认按修改时间排序的前 200 条尽早就位；全部完成后 `finish_calibration` 置 `calibrating = false`。

@@ -1,7 +1,7 @@
 import { common } from '@kit.AbilityKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
-import { EngineStatus, FileMeta, SearchHit } from 'libfilesearch.so';
+import { EngineStatus, FileMeta, SearchHit, SearchResult } from 'libfilesearch.so';
 import { DEFAULT_DISPLAY_COUNT, LOG_DOMAIN, LOG_TAG, HYDRATE_BUFFER, HYDRATE_MAX, MAX_RESULTS, PROGRESS_POLL_MS, RESCAN_MIN_INTERVAL_MS, SEARCH_DEBOUNCE_MS } from '../common/constants/AppConfig';
 import {
   KIND_ALL,
@@ -22,6 +22,7 @@ import {
 import { PreferenceStore } from '../data/repository/PreferenceStore';
 import { SearchRepository } from '../data/repository/SearchRepository';
 import { RootWatcherService } from '../data/service/RootWatcherService';
+import { QuickLauncherCoordinator } from '../data/service/QuickLauncherCoordinator';
 import { ResultItem } from '../data/model/ResultItem';
 import { SearchSeqGate } from '../domain/SearchSeqGate';
 import { HandoffPayload } from '../domain/QuickSessionState';
@@ -39,17 +40,19 @@ import {
   upsertFacetToken,
 } from '../domain/QueryTokens';
 import { ScanConfig } from '../domain/ScanConfig';
-import { ScanRootManager } from '../domain/ScanRootManager';
+import { ScanRootManager } from '../data/service/ScanRootManager';
 import {
   emptyMultiSelect,
   MultiSelectState,
-  reconcileMultiSelect,
   selectMultiRange,
   selectSinglePath,
   toggleMultiSelectPath
 } from '../domain/MultiSelectModel';
 import { pushRecentSearch, removeRecentSearch } from '../domain/RecentSearchHistory';
 import { SimilarListModel, SimilarMappingInput, SimilarRowRef, SimilarSectionState } from '../domain/SimilarListModel';
+
+/** 连续多少次状态读取异常/无效帧后判定状态机失败并停止轮询（500ms × 3 = 1.5s）。 */
+const STATUS_FAILURE_THRESHOLD: number = 3;
 
 /**
  * 页面状态与交互逻辑。UI 组件只依赖这里的响应式字段。
@@ -130,6 +133,28 @@ export class SearchViewModel {
   @Trace selectedItem: ResultItem | null = null;
   /** 多选路径列表（至少包含 selectedPath，长度 > 1 时进入多选汇总态）。 */
   @Trace selectedPaths: string[] = [];
+
+  // ── P2-13 / P3-02 / P2-04 扫描与搜索错误可观察状态（UI 契约字段，名字不可改）────────────
+  /** 扫描错误/部分失败摘要（'' 表示无错误）；正常扫描结束且无失败时清除。 */
+  @Trace scanError: string = '';
+  /** 最近一轮扫描的失败条目计数（部分失败时 > 0，反映在 UI 提示上）。 */
+  @Trace failedCount: number = 0;
+  /** 最近一轮扫描是否正常成功：清空/取消/失败均为 false，仅正常结束且无失败为 true。 */
+  @Trace lastScanSucceeded: boolean = false;
+  /** 800ms 重扫节流是否生效（响应式，供按钮禁用/提示）。 */
+  @Trace rescanCooldownActive: boolean = false;
+  /** 当前禁止重扫的原因：'' | 'scanning' | 'throttled' | 'empty' | 'unauthorized' | 'failed'。 */
+  @Trace rescanBlockedReason: string = '';
+  /** 最近一次主/相似搜索失败的用户可读提示；成功后清除。 */
+  @Trace searchError: string = '';
+  /** 每次搜索失败更新的时间戳，供 UI @Monitor 弹 toast。 */
+  @Trace searchErrorAt: number = 0;
+  /** 是否存在用户发起的待防抖/在途搜索：为 true 时旧 selectedItem 已失效，动作快捷键应忽略。 */
+  @Trace searchPending: boolean = false;
+  /** 当前授权实际模式：'rw' | 'ro'（未授权 / 激活异常时为空或 'ro'）。 */
+  @Trace accessMode: string = '';
+  /** 冷启动权限激活瞬时失败的用户可读提示（'' 表示无）；不因瞬时 IPC 错误丢弃持久化授权（P2-33）。 */
+  @Trace activationNotice: string = '';
   private multiSelectAnchor: string = '';
 
   /** 右侧详情栏显隐控制。 */
@@ -215,6 +240,42 @@ export class SearchViewModel {
   /** 顶层高频目录浅层监听器。 */
   private rootWatcher: RootWatcherService | null = null;
 
+  // ── 内部状态机（非 UI 观察）────────────────────────────────────────────────────────────
+  /** 最近一次「重新扫描」触发的 800ms 冷却定时器。 */
+  private rescanCooldownTimer: number = -1;
+  /** 连续状态读取失败计数（revision < 0 或 status() 异常兜底帧）。 */
+  private statusFailureCount: number = 0;
+  /** 后台刷新（扫描/水合/删除/页面恢复）待合并标记：不抢用户防抖/在途用户查询（P3-05）。 */
+  private bgRefreshPending: boolean = false;
+  /** 当前是否有主搜索请求在途。 */
+  private searchInFlight: boolean = false;
+  /** 在途主搜索是否为用户发起。 */
+  private userSearchInFlight: boolean = false;
+  /** 当前在途主搜索的 seq（旧请求晚到时不得清掉新请求的标记）。 */
+  private activeSearchSeq: number = 0;
+  /** 页面是否处于隐藏/后台（onPageHide → true；暂停轮询与 watcher）。 */
+  private pageHidden: boolean = false;
+  /** 非空范围/排除变更后，新 store 尚未提交：旧索引结果不得上屏（P2-01）。 */
+  private configCommitPending: boolean = false;
+  /** 配置变更窗口内被丢弃的用户查询：提交后以 userInitiated 语义重放（滚动回顶等）。 */
+  private deferredUserSearch: boolean = false;
+  /** 用户是否在冷启动异步读盘期间改过对应偏好/历史（P3-07：防止旧值覆盖新值）。 */
+  private userSetFrecency: boolean = false;
+  private userSetRecentSearches: boolean = false;
+  /** 已经呈递过的激活失败提示来源值；来源清空后才允许同一文案再次提示（配合 UI 去重）。 */
+  private lastMirroredActivationNotice: string = '';
+  /** activationNotice 短暂展示后自动清空的定时器（UI @Monitor 依赖「非空 → 空」重置去重状态）。 */
+  private activationNoticeClearTimer: number = -1;
+  /** 是否有相似结果请求在途：后台主查询必须避让，禁止用新 seq 取消用户正在等待的相似加载（T9）。 */
+  private similarInFlight: boolean = false;
+  /** 相似请求被取消后的有界补拉次数；成功落定/新展开/新主结果时清零。 */
+  private similarCancelledRetries: number = 0;
+  /**
+   * 在途/待防抖的用户查询被本地删除等操作作废、但尚未以用户语义重放（T14）：
+   * 期间 `searchPending` 保持 true 且选中项保持为空，直到重放的用户查询落定。
+   */
+  private userQueryReplayPending: boolean = false;
+
   /** 冷启动初始化：恢复偏好、校验持久化授权并在已授权时启动引擎扫描。 */
   async initialize(context: common.UIAbilityContext): Promise<void> {
     // 快照固定放沙箱 cacheDir：它是「可重建数据」，系统空间紧张时允许清理，
@@ -222,31 +283,42 @@ export class SearchViewModel {
     this.cacheDir = context.cacheDir;
     this.filesDir = context.filesDir;
     this.rootWatcher = new RootWatcherService(() => {
-      if (!this.destroyed) {
-        this.doSearch(false);
-      }
+      this.handleExternalRefresh();
     });
 
     // 先恢复用户偏好，再启动引擎：否则第一次查询会用错排序/数量，
     // 用户会看到列表闪一下再变。
-    this.prefs = new PreferenceStore(context);
-    const ok: boolean = await this.prefs.initialize();
+    const prefs: PreferenceStore = new PreferenceStore(context);
+    this.prefs = prefs;
+    const ok: boolean = await prefs.initialize();
+    // P3-07：每一项都在 await 返回后重新检查「用户是否已改过」，绝不拿旧持久化值覆盖
+    // 冷启动异步读盘窗口内的用户操作；也避免重复赋值造成无关状态抖动。
     if (ok && !this.destroyed) {
-      if (!this.userSetDisplayCount) {
-        this.displayCount = await this.prefs.readDisplayCount(DEFAULT_DISPLAY_COUNT);
+      const persistedDisplay: number = await prefs.readDisplayCount(DEFAULT_DISPLAY_COUNT);
+      if (!this.destroyed && !this.userSetDisplayCount) {
+        this.displayCount = persistedDisplay;
       }
-      if (!this.userSetSortOrder) {
-        this.sortOrder = await this.prefs.readSortOrder(SortOrder.defaultOrder());
+      const persistedSort: SortOrder = await prefs.readSortOrder(SortOrder.defaultOrder());
+      if (!this.destroyed && !this.userSetSortOrder) {
+        this.sortOrder = persistedSort;
       }
-      this.frecencyEnabled = await this.prefs.readFrecencyEnabled(true);
-      const persistedGuideShown: boolean = await this.prefs.readOnboardingGuideShown(false);
-      this.onboardingGuideShown = this.userMarkedGuideShown || persistedGuideShown;
-      if (this.userMarkedGuideShown && !persistedGuideShown) {
-        this.prefs.saveOnboardingGuideShown(true);
+      const persistedFrecency: boolean = await prefs.readFrecencyEnabled(true);
+      if (!this.destroyed && !this.userSetFrecency) {
+        this.frecencyEnabled = persistedFrecency;
       }
-      this.recentSearches = await this.prefs.readRecentSearches();
+      const persistedGuideShown: boolean = await prefs.readOnboardingGuideShown(false);
+      if (!this.destroyed) {
+        this.onboardingGuideShown = this.userMarkedGuideShown || persistedGuideShown;
+        if (this.userMarkedGuideShown && !persistedGuideShown) {
+          prefs.saveOnboardingGuideShown(true);
+        }
+      }
+      const persistedRecent: string[] = await prefs.readRecentSearches();
+      if (!this.destroyed && !this.userSetRecentSearches) {
+        this.recentSearches = persistedRecent;
+      }
       SearchRepository.setFrecencyEnabled(this.frecencyEnabled);
-      if (this.userSetDisplayCount || this.userSetSortOrder) {
+      if (this.userSetDisplayCount || this.userSetSortOrder || this.userSetFrecency) {
         this.persistPrefs();
       }
     }
@@ -291,6 +363,7 @@ export class SearchViewModel {
       next.every((v: string, idx: number): boolean => v === this.recentSearches[idx])) {
       return;
     }
+    this.userSetRecentSearches = true;
     this.recentSearches = next;
     if (this.prefs !== null) {
       this.prefs.saveRecentSearches(next);
@@ -306,6 +379,7 @@ export class SearchViewModel {
 
   /** 删除单条最近搜索记录。 */
   removeRecentSearchItem(term: string): void {
+    this.userSetRecentSearches = true;
     const next: string[] = removeRecentSearch(this.recentSearches, term);
     this.recentSearches = next;
     if (this.prefs !== null) {
@@ -318,6 +392,7 @@ export class SearchViewModel {
     if (this.recentSearches.length === 0) {
       return;
     }
+    this.userSetRecentSearches = true;
     this.recentSearches = [];
     if (this.prefs !== null) {
       this.prefs.saveRecentSearches([]);
@@ -365,6 +440,11 @@ export class SearchViewModel {
   destroy(): void {
     this.destroyed = true;
     this.statusListeners = [];
+    this.searchPending = false;
+    this.searchInFlight = false;
+    this.userSearchInFlight = false;
+    this.similarInFlight = false;
+    this.userQueryReplayPending = false;
     if (this.progressTimer >= 0) {
       clearInterval(this.progressTimer);
       this.progressTimer = -1;
@@ -376,6 +456,14 @@ export class SearchViewModel {
     if (this.pendingBgRefreshTimer >= 0) {
       clearTimeout(this.pendingBgRefreshTimer);
       this.pendingBgRefreshTimer = -1;
+    }
+    if (this.rescanCooldownTimer >= 0) {
+      clearTimeout(this.rescanCooldownTimer);
+      this.rescanCooldownTimer = -1;
+    }
+    if (this.activationNoticeClearTimer >= 0) {
+      clearTimeout(this.activationNoticeClearTimer);
+      this.activationNoticeClearTimer = -1;
     }
     if (this.rootWatcher !== null) {
       this.rootWatcher.stopAll();
@@ -404,6 +492,9 @@ export class SearchViewModel {
       }
       this.query = value;
     }
+    // P1-09：输入变化后立刻失效旧选中/旧相似区，不等 20ms 防抖或结果返回；
+    // 这样在结果到达前按 Enter/Space/Delete/Ctrl+K 不会作用在旧查询的 selectedItem 上。
+    this.invalidateForUserSearch();
     this.scheduleSearch();
   }
 
@@ -547,29 +638,125 @@ export class SearchViewModel {
     this.doSearch(true);
   }
 
+  /**
+   * 用户发起新查询条件（输入、筛选、排序、根过滤、handoff）时立即失效旧态：
+   * - selectedItem/selectedPath/selectedPaths/similarFocused 全部清空（P1-09）；
+   * - 旧相似区立即收起并取消在途相似请求（P1-08 / P3-03）；
+   * - 门禁推进，在途旧响应全部作废（P2-03）。
+   * 只用于用户主动查询；扫描/水合/watcher 的后台刷新不得调用。
+   */
+  private invalidateForUserSearch(): void {
+    this.similarSeq++;
+    this.similarInFlight = false;
+    this.similarCancelledRetries = 0;
+    this.similarState = 'hidden';
+    this.similarHits = [];
+    this.similarFocused = false;
+    this.selectedItem = null;
+    this.selectedPath = '';
+    this.selectedPaths = [];
+    this.multiSelectAnchor = '';
+    this.queryCalibratingHint = false;
+    // 新用户查询开始：清掉上一轮搜索/相似错误提示，等待本轮结果重新判定。
+    this.searchError = '';
+    this.searchGate.invalidate();
+    this.updateSearchPending();
+  }
+
+  /**
+   * 仅当存在「用户发起的待防抖/在途/被作废待重放」搜索时为 true；后台刷新在途不算（不阻塞用户操作）。
+   */
+  private updateSearchPending(): void {
+    if (this.destroyed) {
+      this.searchPending = false;
+      return;
+    }
+    if (this.searchTimer >= 0) {
+      this.searchPending = true;
+      return;
+    }
+    if (this.userQueryReplayPending) {
+      this.searchPending = true;
+      return;
+    }
+    this.searchPending = this.searchInFlight
+      && this.userSearchInFlight
+      && this.activeSearchSeq > 0
+      && this.activeSearchSeq === this.searchGate.currentSeq();
+  }
+
+  /** 当前是否有用户发起的查询待防抖或在途（用于判断本地删除是否作废了用户查询，T14）。 */
+  private isUserQueryPendingOrInFlight(): boolean {
+    if (this.searchTimer >= 0) {
+      return true;
+    }
+    return this.searchInFlight
+      && this.userSearchInFlight
+      && this.activeSearchSeq > 0
+      && this.activeSearchSeq === this.searchGate.currentSeq();
+  }
+
+  /**
+   * 用户查询待定/被作废待重放期间，选中项必须保持为空：
+   * 不得在本地删除后自动挑旧查询列表里的行，也不得让旧行在重放搜索在途时变成可打开目标（T14）。
+   */
+  private shouldKeepSelectionEmpty(): boolean {
+    return this.searchPending || this.userQueryReplayPending;
+  }
+
   toggleSimilarSection(): void {
+    // auto_fallback 是主结果为 0 的只读兜底提示（UI 不画 chevron）：点击/回车一律视为无操作。
+    if (!SimilarListModel.isHeaderInteractive(this.similarState)) {
+      return;
+    }
     const next: SimilarSectionState = SimilarListModel.nextStateOnToggle(this.similarState);
     if (next === this.similarState) {
       return;
     }
-    this.similarState = next;
     if (next === 'expanded') {
+      this.similarCancelledRetries = 0;
+      this.similarState = next;
       this.fetchSimilarHits(false);
-    } else if (next === 'collapsed') {
+    } else {
       this.similarSeq++;
+      this.similarInFlight = false;
+      this.similarCancelledRetries = 0;
       this.similarHits = [];
+      this.similarState = next;
+      this.similarFocused = false;
+      this.reconcileSelectionWithVisible();
+      // 取消在途相似加载后，补执行此前因避让它而合并的后台刷新（若有）。
+      this.flushPendingBackgroundRefresh();
     }
   }
 
+  /**
+   * 拉取相似命中（P3-03 / P2-04 / P1-08）：
+   * - `autoFallback=true`：主结果为 0 的自动兜底；0 命中回落 hidden，有命中进入 auto_fallback；
+   * - `autoFallback=false`：手动展开/后台刷新；0 命中回落 collapsed，不得停留在空 expanded；
+   * - 请求失败保持失败：保留已有相似命中并给出错误提示，不伪造空结果；
+   * - 结果落定后先更新 similarHits/similarState，再对账选中，确保 selectedItem 不指向不可见旧项。
+   *
+   * T9：相似请求与主查询共用主 lane 的取消水位线。相似加载在途时后台主查询必须合并避让
+   * （`similarInFlight`）；若仍被取消（只可能是主查询发起方非用户失效路径），保留用户的
+   * 显式展开/兜底意图而不是折叠，并在无主查询在途时做一次有界补拉。
+   */
   private fetchSimilarHits(autoFallback: boolean): void {
+    if (this.destroyed) {
+      return;
+    }
+    // 本方法会以新 simSeq 取代任何旧相似请求；旧请求晚到时因 simSeq 不匹配直接返回，不再改动标志。
+    this.similarInFlight = false;
     if (!this.engineStarted || this.selectedCount === 0) {
+      this.similarSeq++;
       this.similarHits = [];
-      if (autoFallback) {
-        this.similarState = 'hidden';
-      }
+      this.similarState = SimilarListModel.resolveAfterFetch(autoFallback, 0);
+      this.similarFocused = false;
+      this.reconcileSelectionWithVisible();
       return;
     }
     const simSeq: number = ++this.similarSeq;
+    this.similarInFlight = true;
     const fullQuery: string = this.fullComposedQuery();
     const exts: string[] = this.extFilter.length > 0 ? this.extFilter.slice() : [];
     const maskSnapshot: number = this.activeMask;
@@ -582,21 +769,64 @@ export class SearchViewModel {
       sortSnapshot,
       exts,
       SEARCH_MODE_SIMILAR_ONLY,
+      this.searchGate.currentSeq(),
       0
     ).then((simResult) => {
       if (this.destroyed || simSeq !== this.similarSeq) {
+        return;
+      }
+      this.similarInFlight = false;
+      if (Boolean(simResult.cancelled)) {
+        // T9：不能因被取消就把用户显式展开的相似区折叠（否则后续主结果看到 prev=collapsed 永不重拉）。
+        // 保留 expanded / auto_fallback 意图：在途主查询会在 applyPrimaryResult 中按 prev 状态重新发起；
+        // 无主查询在途时做一次有界补拉。
+        if (this.similarState === 'expanded' || this.similarState === 'auto_fallback') {
+          if (!this.searchInFlight && this.similarCancelledRetries < 1) {
+            this.similarCancelledRetries += 1;
+            this.fetchSimilarHits(autoFallback);
+            return;
+          }
+        }
+        this.flushPendingBackgroundRefresh();
         return;
       }
       const items: ResultItem[] = simResult.hits.map(
         (h: SearchHit): ResultItem => new ResultItem(h, false)
       );
       this.similarHits = items;
-      if (autoFallback) {
-        this.similarState = items.length > 0 ? 'auto_fallback' : 'hidden';
+      // P3-03：以纯状态机落定，0 命中不会留在 expanded / auto_fallback。
+      this.similarState = SimilarListModel.resolveAfterFetch(autoFallback, items.length);
+      this.similarCancelledRetries = 0;
+      // 相似结果成功落定（含失败后的重试成功）：清掉先前的搜索/相似错误提示。
+      this.searchError = '';
+      if (this.similarState === 'hidden' || this.similarState === 'auto_fallback') {
+        this.similarFocused = false;
       }
+      this.reconcileSelectionWithVisible();
       if (items.length > 0) {
         this.hydrateItems(items.slice(0, HYDRATE_MAX));
       }
+      this.flushPendingBackgroundRefresh();
+    }).catch((err: BusinessError) => {
+      if (this.destroyed || simSeq !== this.similarSeq) {
+        return;
+      }
+      this.similarInFlight = false;
+      const e = err as BusinessError;
+      hilog.error(LOG_DOMAIN, LOG_TAG, `similar search failed: ${e.code ?? 0} ${e.message ?? ''}`);
+      // P2-04：保留既有相似命中（若有）；auto_fallback 且无命中时回落 hidden 让错误空态可见。
+      if (autoFallback) {
+        this.similarState = this.similarHits.length > 0 ? 'auto_fallback' : 'hidden';
+      } else if (this.similarState === 'expanded' && this.similarHits.length === 0) {
+        this.similarState = 'collapsed';
+      }
+      if (this.similarState === 'hidden' || this.similarState === 'auto_fallback') {
+        this.similarFocused = false;
+      }
+      this.searchError = '相似结果加载失败，请稍后重试';
+      this.searchErrorAt = Date.now();
+      this.reconcileSelectionWithVisible();
+      this.flushPendingBackgroundRefresh();
     });
   }
 
@@ -607,7 +837,10 @@ export class SearchViewModel {
     this.rootWatcher.refreshAllNow();
   }
 
-  /** 立即冲刷待执行的防抖搜索（如用户快速打字后立刻按 Enter 打开首条结果）。 */
+  /**
+   * 立即冲刷待执行的防抖搜索：以用户语义马上发起搜索（不自动打开任何结果；
+   * 选中保持为空，直到新结果到达后按新列表对账，P1-09/T14）。
+   */
   flushPendingSearch(): void {
     if (this.searchTimer >= 0) {
       clearTimeout(this.searchTimer);
@@ -789,48 +1022,136 @@ export class SearchViewModel {
     this.selectedItem = keep.length > 0 ? this.findItemByPath(keep) : null;
   }
 
-  private findItemByPath(path: string): ResultItem | null {
+  /** 当前真正可见的路径集合：主结果 + 相似结果（仅当相似区处于展开/兜底且确有命中时）。 */
+  private visiblePaths(): string[] {
+    const out: string[] = [];
+    for (const h of this.hits) {
+      out.push(h.path);
+    }
+    if (SimilarListModel.showsSimilarHits(this.similarState, this.similarHits.length)) {
+      for (const s of this.similarHits) {
+        out.push(s.path);
+      }
+    }
+    return out;
+  }
+
+  private findVisibleItemByPath(path: string): ResultItem | null {
+    if (path.length === 0) {
+      return null;
+    }
     const inHits = this.hits.find((it: ResultItem): boolean => it.path === path);
     if (inHits !== undefined) {
       return inHits;
     }
-    const inSim = this.similarHits.find((it: ResultItem): boolean => it.path === path);
-    return inSim !== undefined ? inSim : null;
+    if (SimilarListModel.showsSimilarHits(this.similarState, this.similarHits.length)) {
+      const inSim = this.similarHits.find((it: ResultItem): boolean => it.path === path);
+      if (inSim !== undefined) {
+        return inSim;
+      }
+    }
+    return null;
   }
 
-  private syncMultiSelectWithList(): void {
-    const visiblePaths: string[] = [];
-    for (const h of this.hits) {
-      visiblePaths.push(h.path);
-    }
-    for (const s of this.similarHits) {
-      visiblePaths.push(s.path);
-    }
-    const reconciled: MultiSelectState = reconcileMultiSelect(
-      { paths: this.selectedPaths, anchorPath: this.multiSelectAnchor },
-      visiblePaths,
-      this.selectedPath
-    );
-    this.selectedPaths = reconciled.paths;
-    this.multiSelectAnchor = reconciled.anchorPath;
-    // 强制保持不变量：主选中项必须落在已存活的 selectedPaths 内，避免高亮行与详情栏脱节。
-    if (reconciled.paths.length === 0) {
-      this.selectedPath = '';
-      this.selectedItem = null;
-    } else if (reconciled.paths.indexOf(this.selectedPath) < 0) {
-      const primary: string = reconciled.paths[reconciled.paths.length - 1];
-      this.selectedPath = primary;
-      this.selectedItem = this.findItemByPath(primary);
-    }
+  private findItemByPath(path: string): ResultItem | null {
+    return this.findVisibleItemByPath(path);
   }
 
   /**
-   * 文件或目录移入回收站后：
-   * - O(1) 通知 Rust Overlay 隐藏该路径（含目录子树前缀），不触发全量重搜；
-   * - 仅原地摘除当前可见列表中的对应条目，性能开销最小化。
+   * 选中态防御性不变量（P1-08）：
+   * `selectedItem` / `selectedPath` / `selectedPaths` / `multiSelectAnchor` 必须全部落在当前
+   * 真正可见的主结果 + 相似结果（仅当相似区可见时）之内；任何列表/相似态变化后都调用本方法对账。
+   * 旧选中（如旧相似项）不在可见集时：主结果存在则选中首条，否则整体清空——绝不保留旧对象。
    */
-  removeDeletedItem(path: string, isDir: boolean): void {
-    SearchRepository.removeIndexedPath(path, isDir);
+  private reconcileSelectionWithVisible(): void {
+    // T14：用户查询待防抖/在途/被作废待重放期间，选中项必须保持为空：
+    // 本地删除或列表变化不得把旧查询列表里的行自动重新选成可打开目标。
+    if (this.shouldKeepSelectionEmpty()) {
+      this.selectedItem = null;
+      this.selectedPath = '';
+      this.selectedPaths = [];
+      this.multiSelectAnchor = '';
+      return;
+    }
+    const visible: string[] = this.visiblePaths();
+    const visibleSet: Set<string> = new Set<string>(visible);
+    if (visible.length === 0) {
+      this.selectedItem = null;
+      this.selectedPath = '';
+      this.selectedPaths = [];
+      this.multiSelectAnchor = '';
+      this.similarFocused = false;
+      return;
+    }
+    const keptPaths: string[] = this.selectedPaths.filter((p: string): boolean => visibleSet.has(p));
+    if (keptPaths.length === 0) {
+      if (this.hits.length > 0) {
+        const first: ResultItem = this.hits[0];
+        this.selectedPath = first.path;
+        this.selectedItem = first;
+        this.selectedPaths = [first.path];
+        this.multiSelectAnchor = first.path;
+      } else {
+        // 主结果为 0（auto_fallback 等）：不把旧选中留在旧相似项上，也不强行自动选中。
+        this.selectedPath = '';
+        this.selectedItem = null;
+        this.selectedPaths = [];
+        this.multiSelectAnchor = '';
+      }
+      return;
+    }
+    this.selectedPaths = keptPaths;
+    this.multiSelectAnchor = visibleSet.has(this.multiSelectAnchor)
+      ? this.multiSelectAnchor
+      : keptPaths[keptPaths.length - 1];
+    let primaryPath: string = this.selectedPath;
+    if (primaryPath.length === 0 || keptPaths.indexOf(primaryPath) < 0) {
+      primaryPath = keptPaths[keptPaths.length - 1];
+    }
+    const item: ResultItem | null = this.findVisibleItemByPath(primaryPath);
+    if (item !== null) {
+      this.selectedPath = item.path;
+      this.selectedItem = item;
+      return;
+    }
+    // 极端防御：路径在可见集但对象已解析不到时，回退首条主结果或整体清空。
+    if (this.hits.length > 0) {
+      const first: ResultItem = this.hits[0];
+      this.selectedPath = first.path;
+      this.selectedItem = first;
+      this.selectedPaths = [first.path];
+      this.multiSelectAnchor = first.path;
+    } else {
+      this.selectedPath = '';
+      this.selectedItem = null;
+      this.selectedPaths = [];
+      this.multiSelectAnchor = '';
+    }
+  }
+
+  private syncMultiSelectWithList(): void {
+    this.reconcileSelectionWithVisible();
+  }
+
+  /**
+   * 本地摘除被删除/已不存在的路径（目录含子树前缀）：
+   * - 推进本地门禁，使在途旧响应无法复活该路径（P2-03）；
+   * - 同步摘除 hits/lastRawHits/similarHits 并修正计数；
+   * - 若被删项正是选中项，优先落到同位置的下一条主结果，否则清空选中；
+   * - 相似区被删空时不得停留在空 expanded/auto_fallback；
+   * - T14：若删除作废了在途/待防抖的用户查询，进入用户语义重放待定态、保持选中为空，绝不自动挑旧行；
+   * - 正常删除时保留仍可见的幸存多选路径（只把被删项从 selectedPaths 中剔除）；
+   * - 最后按可见集对账选中不变量。返回是否真的移除了可见行或选中项。
+   */
+  private applyLocalDeletion(path: string, isDir: boolean): boolean {
+    // T14：在推进门禁之前判断是否作废了用户查询；若是，记录待重放（searchPending 保持 true）。
+    if (this.isUserQueryPendingOrInFlight()) {
+      this.userQueryReplayPending = true;
+    }
+    this.searchGate.invalidate();
+    this.similarSeq++;
+    this.similarInFlight = false;
+    this.similarCancelledRetries = 0;
     const clean: string = path.length > 1 ? path.replace(/\/+$/, '') : path;
     const prefix: string = `${clean}/`;
     const matchesDeleted = (p: string): boolean => p === clean || (isDir && p.startsWith(prefix));
@@ -840,28 +1161,83 @@ export class SearchViewModel {
     const nextHits: ResultItem[] = this.hits.filter((it: ResultItem): boolean => !matchesDeleted(it.path));
     const removedCount: number = prevCount - nextHits.length;
     this.lastRawHits = this.lastRawHits.filter((h: SearchHit): boolean => !matchesDeleted(h.path));
+    const prevSimilarCount: number = this.similarHits.length;
     this.similarHits = this.similarHits.filter((it: ResultItem): boolean => !matchesDeleted(it.path));
+    const removedSimilar: number = prevSimilarCount - this.similarHits.length;
     this.hits = nextHits;
     this.resultCount = nextHits.length;
     if (this.totalMatched > 0) {
-      this.totalMatched = Math.max(nextHits.length, this.totalMatched - removedCount);
+      // totalMatched 是主结果命中总数：只扣主列表摘除的行数，不能把相似区的命中重复计入。
+      this.totalMatched = Math.max(0, this.totalMatched - removedCount);
     }
     if (this.indexedCount > 0) {
       this.indexedCount = Math.max(0, this.indexedCount - removedCount);
     }
 
+    let selectionRemoved: boolean = false;
     if (this.selectedPath.length > 0 && matchesDeleted(this.selectedPath)) {
+      selectionRemoved = true;
       this.similarFocused = false;
-      if (nextHits.length > 0) {
-        const nextIdx: number = Math.min(Math.max(0, prevIndex), nextHits.length - 1);
-        this.selectedPath = nextHits[nextIdx].path;
-        this.selectedItem = nextHits[nextIdx];
-      } else {
+      if (this.shouldKeepSelectionEmpty()) {
+        // T14：用户查询待定/被作废重放期间不把旧查询列表里的下一条自动选成目标。
         this.selectedPath = '';
         this.selectedItem = null;
+        this.selectedPaths = [];
+        this.multiSelectAnchor = '';
+      } else {
+        // P3：保留仍存活的其它多选路径，只剔除被删项；active 行优先落到同位置下一条主结果。
+        const survivingPaths: string[] = this.selectedPaths.filter(
+          (p: string): boolean => !matchesDeleted(p)
+        );
+        if (nextHits.length > 0) {
+          const nextIdx: number = Math.min(Math.max(0, prevIndex), nextHits.length - 1);
+          const nextPath: string = nextHits[nextIdx].path;
+          this.selectedPath = nextPath;
+          this.selectedItem = nextHits[nextIdx];
+          this.selectedPaths = survivingPaths.indexOf(nextPath) >= 0
+            ? survivingPaths
+            : [nextPath].concat(survivingPaths);
+          this.multiSelectAnchor = nextPath;
+        } else {
+          // 主结果被删空：active 先清空；幸存路径若仍可见会由 reconcile 重新选为 active。
+          this.selectedPath = '';
+          this.selectedItem = null;
+          this.selectedPaths = survivingPaths;
+          this.multiSelectAnchor = survivingPaths.length > 0
+            ? survivingPaths[survivingPaths.length - 1]
+            : '';
+        }
       }
     }
-    this.syncMultiSelectWithList();
+    if ((this.similarState === 'expanded' || this.similarState === 'auto_fallback')
+      && this.similarHits.length === 0) {
+      this.similarState = SimilarListModel.resolveAfterFetch(
+        this.similarState === 'auto_fallback',
+        0
+      );
+      this.similarFocused = false;
+    }
+    this.reconcileSelectionWithVisible();
+    return removedCount > 0 || removedSimilar > 0 || selectionRemoved;
+  }
+
+  /**
+   * 文件或目录移入回收站后（公开 API，供主列表与快删回调调用，P2-14）：
+   * - 通知 Rust Overlay 隐藏该路径（含目录子树前缀）；
+   * - 本地摘除并推进门禁，旧响应不能复活已删项；
+   * - 通知状态观察者（Treemap 随 revision 刷新）；
+   * - 合并一次后台重查修正计数（不抢用户防抖/在途查询）。
+   */
+  removeDeletedItem(path: string, isDir: boolean): void {
+    if (this.destroyed) {
+      return;
+    }
+    SearchRepository.removeIndexedPath(path, isDir);
+    this.applyLocalDeletion(path, isDir);
+    // Rust remove_indexed_path 同步 bump revision：转发最新状态让 Treemap 立即看到变化。
+    this.notifyStatusListenersWithLatestStatus();
+    // 后台重查一次修正 totalMatched/indexedCount（P2-03）；若用户查询待防抖/在途会自动合并（P3-05）。
+    this.doSearch(false);
   }
 
   /**
@@ -876,6 +1252,10 @@ export class SearchViewModel {
     if (totalRows === 0) {
       return -1;
     }
+    // auto_fallback 的兜底提示头不可交互：键盘光标绝不停留在不可交互头上。
+    if (this.similarFocused && !SimilarListModel.isHeaderInteractive(this.similarState)) {
+      this.similarFocused = false;
+    }
 
     let curRow: number = -1;
     if (this.similarFocused) {
@@ -887,7 +1267,7 @@ export class SearchViewModel {
           break;
         }
       }
-      if (curRow < 0 && SimilarListModel.showsSimilarHits(this.similarState)) {
+      if (curRow < 0 && SimilarListModel.showsSimilarHits(this.similarState, simLen)) {
         for (let i = 0; i < simLen; i++) {
           if (this.similarHits[i].path === this.selectedPath) {
             curRow = len + 1 + i;
@@ -904,7 +1284,18 @@ export class SearchViewModel {
       nextRow = Math.max(0, Math.min(totalRows - 1, curRow + delta));
     }
 
-    const resolved: SimilarRowRef | null = SimilarListModel.resolveRow(nextRow, mapping);
+    let resolved: SimilarRowRef | null = SimilarListModel.resolveRow(nextRow, mapping);
+    if (resolved !== null && resolved.kind === 'header'
+      && !SimilarListModel.isHeaderInteractive(this.similarState)) {
+      // auto_fallback（主结果 0 条的只读兜底提示）：上下键直接落到相邻相似命中上，
+      // 避免第一次按 ↓ 只把光标停在不可回车/点击的提示头上。
+      const skipRow: number = delta >= 0 ? nextRow + 1 : nextRow - 1;
+      if (skipRow < 0 || skipRow >= totalRows) {
+        return -1;
+      }
+      nextRow = skipRow;
+      resolved = SimilarListModel.resolveRow(nextRow, mapping);
+    }
     if (resolved === null) {
       return -1;
     }
@@ -941,22 +1332,27 @@ export class SearchViewModel {
     }
     this.displayCount = count;
     if (this.engineStarted && this.selectedCount > 0) {
-      if (this.searchTimer >= 0) {
-        clearTimeout(this.searchTimer);
-        this.searchTimer = -1;
-        this.doSearch(true);
+      // 显示条数只是渲染规模，不是查询条件：不失效选中、不清用户防抖。
+      // 若用户查询正在防抖/在途，等它按新 displayCount 落定即可。
+      if (this.searchTimer >= 0 || (this.searchInFlight && this.userSearchInFlight)) {
+        // 留给待完成的用户查询按新 displayCount 应用。
       } else if (this.lastRawHits.length > 0) {
         const visible: SearchHit[] = this.lastRawHits.slice(0, this.displayCount);
         this.applyHits(visible);
+        this.reconcileSelectionWithVisible();
         this.scrollResetToken++;
-      } else {
-        this.doSearch(true);
+      } else if (!this.searchInFlight) {
+        this.doSearch(false);
       }
     }
     this.persistPrefs();
   }
 
-  /** 拉起系统 Picker 授权目录；返回是否已获得授权（不提前开扫，等目录页保存后再扫）。 */
+  /**
+   * 拉起系统 Picker 授权目录；返回是否已获得授权。
+   * P1-07：授权成功后默认范围已就绪就立即启动扫描（不等目录页保存），
+   * 这样用户取消范围抽屉或无改动保存都不会留下「已授权但引擎从未启动」的死状态。
+   */
   async authorizeRoot(): Promise<boolean> {
     if (this.rootManager === null) {
       return false;
@@ -974,11 +1370,15 @@ export class SearchViewModel {
       }
       if (ok) {
         await this.rootManager.reloadSelection();
-        if (this.destroyed) {
+        if (this.destroyed || this.rootManager === null) {
           return false;
         }
       }
       this.syncSelection();
+      if (ok && this.authorized) {
+        // 首次授权：init 启动；重新授权：配置相同为 no-op，根变化则按新范围重扫。
+        this.applyScanConfig(false);
+      }
       return ok;
     };
     const pending: Promise<boolean> = run().finally(() => {
@@ -986,6 +1386,52 @@ export class SearchViewModel {
     });
     this.authInFlight = pending;
     return pending;
+  }
+
+  /**
+   * 重新授权写权限并返回实际拿到的模式（P2-33）：'rw' | 'ro' | ''（取消/失败）。
+   * RO 回退时 authorize 仍可能返回 true，必须用实际模式判断是否真的拿到写权限。
+   */
+  async reauthorizeForWrite(): Promise<string> {
+    const ok: boolean = await this.authorizeRoot();
+    if (!ok || this.rootManager === null) {
+      return '';
+    }
+    return this.rootManager.hasWriteAccess() ? 'rw' : 'ro';
+  }
+
+  /** 当前授权是否可写（供删除等动作预先判断；RO 时返回 false）。 */
+  hasWriteAccess(): boolean {
+    return this.rootManager !== null && this.rootManager.hasWriteAccess();
+  }
+
+  /**
+   * 撤销目录授权（P2-33 / P2-34 撤销入口，UI 已接线）：真正撤销系统持久化权限并清空本地授权与勾选，
+   * 随后清空结果并通知引擎提交空索引（旧范围文件不再可搜）。
+   * `rootManager.revoke()` 返回是否「系统权限已撤销 + 本地记录已清空」：
+   * - 系统撤销失败：rootManager 保持原状态，sync 无变化，返回 false，UI 提示重试；
+   * - 系统已撤销但本地记录清理失败：内存态已清空，仍须 sync 让界面/索引回到未授权，返回 false 供 UI 警告。
+   * - `rootManager.revoke()` 抛错：直接返回 false 且不触碰任何本地状态（保持原授权/结果可继续使用）。
+   */
+  async revokeAuthorization(): Promise<boolean> {
+    if (this.rootManager === null || this.destroyed) {
+      return false;
+    }
+    let cleared: boolean = false;
+    try {
+      cleared = await this.rootManager.revoke();
+    } catch (err) {
+      const e = err as BusinessError;
+      hilog.error(LOG_DOMAIN, LOG_TAG, `revoke authorization failed: ${e.code ?? 0} ${e.message ?? ''}`);
+      // 抛错视为撤销未发生：不 sync、不清结果/索引，保持原授权与原结果（返回 false 由 UI 提示重试）。
+      return false;
+    }
+    if (this.destroyed || this.rootManager === null) {
+      return false;
+    }
+    this.syncSelection();
+    this.applyScanConfig(false);
+    return cleared;
   }
 
   /**
@@ -1012,74 +1458,193 @@ export class SearchViewModel {
    * 换代会让旧校准线程在下一个批次边界自行退出（`ScanJob::is_stale`），
    * 它的写入与收尾都会被索引层的代际门禁拒绝。
    */
-  /** 接收来自全局快速搜索窗的无损交接：同步关键词、胶囊与类型筛选并立即重查。 */
+  /**
+   * 接收来自全局快速搜索窗的交接（P2-06）：
+   * 快搜不带主窗的目录/后缀过滤，handoff 必须先把主窗遗留的 `activeRootPath`、`extFilter`、
+   * `customExts` 清空，再应用 payload 的关键词/胶囊/类型掩码并立即重查，保证结果与快搜一致。
+   */
   applyHandoff(payload: HandoffPayload): void {
+    this.activeRootPath = '';
+    this.extFilter = [];
+    this.customExts = [];
     this.query = payload.rawQuery;
     this.queryTokens = payload.tokens.slice();
     this.activeMask = payload.typeMask;
+    this.searchError = '';
     this.doSearch(true);
   }
 
+  /** 计算当前时刻禁止「重新扫描」的原因；'' 表示可以触发。 */
+  private rescanBlockedReasonFor(now: number): string {
+    if (!this.authorized) {
+      return 'unauthorized';
+    }
+    if (this.selectedCount === 0) {
+      return 'empty';
+    }
+    if (this.scanning) {
+      return 'scanning';
+    }
+    if (this.rescanCooldownActive
+      || (this.lastRescanAt > 0 && now - this.lastRescanAt < RESCAN_MIN_INTERVAL_MS)) {
+      return 'throttled';
+    }
+    return '';
+  }
+
+  /** 重新计算 `rescanBlockedReason`（不改变正在生效的冷却计时）。 */
+  private refreshRescanBlockedReason(): void {
+    this.rescanBlockedReason = this.rescanBlockedReasonFor(Date.now());
+  }
+
+  /** 启动 800ms 重扫冷却：期间 `rescanCooldownActive` 为 true（响应式），到点自动复位。 */
+  private startRescanCooldown(): void {
+    this.rescanCooldownActive = true;
+    if (this.rescanCooldownTimer >= 0) {
+      clearTimeout(this.rescanCooldownTimer);
+    }
+    this.rescanCooldownTimer = setTimeout(() => {
+      this.rescanCooldownTimer = -1;
+      if (this.destroyed) {
+        return;
+      }
+      this.rescanCooldownActive = false;
+      this.refreshRescanBlockedReason();
+    }, RESCAN_MIN_INTERVAL_MS) as number;
+  }
+
+  /**
+   * 用户主动「重新扫描」：不做配置比对，强制重新遍历（P3-02）。
+   *
+   * 连点保护：扫描中、或距上次成功触发不足 800ms 冷却，直接返回 false 并把原因写入
+   * `rescanBlockedReason`（'scanning' / 'throttled' / 'empty' / 'unauthorized' / 'failed'），
+   * 由 UI 区分「无需提示」「中性提示」「真正失败」。
+   *
+   * **校准期间可以重扫**：名字阶段只有 1.5~6.4 秒，校准要 18~38 秒，把按钮在 30 多秒里锁死
+   * 没有道理（这正是拆分两个阶段的目的）。换代会让旧校准线程在下一个批次边界自行退出。
+   */
   rescan(): boolean {
+    if (this.destroyed) {
+      return false;
+    }
     const now: number = Date.now();
-    if (!this.authorized || this.selectedCount === 0 || this.scanning || now - this.lastRescanAt < RESCAN_MIN_INTERVAL_MS) {
-      hilog.info(LOG_DOMAIN, LOG_TAG, 'rescan ignored: unauthorized, empty scope, scanning or throttled');
+    const blocked: string = this.rescanBlockedReasonFor(now);
+    if (blocked.length > 0) {
+      this.rescanBlockedReason = blocked;
+      hilog.info(LOG_DOMAIN, LOG_TAG, `rescan ignored: ${blocked}`);
       return false;
     }
     const started: boolean = this.applyScanConfig(true);
     if (started) {
       this.lastRescanAt = now;
+      this.startRescanCooldown();
+      this.refreshRescanBlockedReason();
+    } else {
+      // 真正提交失败：明确告知（与 scanning/throttled 的「可解释无操作」区分）。
+      this.rescanBlockedReason = 'failed';
     }
     return started;
   }
 
   /**
-   * 唯一的扫描入口：冷启动、目录页返回、重新授权三条路径都收敛到这里。
-   * 返回 true 表示确实启动了一轮新的扫描。
+   * 唯一的扫描入口：冷启动、目录页返回、重新授权、重新扫描四条路径都收敛到这里。
+   * 返回 true 表示确实向引擎提交了一轮新的扫描。
    *
-   * 配置与上次生效值相同就直接返回。用户只进目录页看一眼又退出来时，
-   * 重扫是纯浪费：虽然增量扫描不再清空索引、列表不会闪，但整棵树仍要
-   * 重新遍历一遍，没必要为「什么都没改」付这个 I/O。
+   * 语义（P1-05 / P1-07 / P2-01 / P3-02）：
+   * - 空范围（含引擎从未启动过）：无条件提交 `updateRoots([])` 清除旧索引，清空本地结果/门禁，
+   *   标记「本轮扫描非成功」，通知状态观察者（Treemap 清空）—— 绝不保留本地假成功或可搜旧索引；
+   * - 非空且范围/排除有变化：视为查询域失效 —— 立即清空旧结果与旧在途请求，提交新配置后立刻
+   *   按新过滤重查；由于 Rust 新 store 在扫描提交前仍可能是旧索引，提交前的结果一律不上屏，
+   *   等扫描结束（commit / 部分失败 commit）后再重查；全部根失败（旧 store 被保留）不重查；
+   * - 非空且配置未变：引擎已启动则 no-op；引擎未启动（首次/重新授权）即使 appliedConfig 相同也必须启动；
+   * - `appliedConfig` 只在原生调用成功后更新：提交失败时保持上次成功值，下次同配置仍会重试。
    */
   private applyScanConfig(force: boolean): boolean {
-    if (this.rootManager === null) {
+    if (this.destroyed || this.rootManager === null) {
+      this.rescanBlockedReason = 'failed';
       return false;
     }
     const next: ScanConfig = this.rootManager.getScanConfig();
-    // 未启动引擎且没有范围：保持现状，等用户勾选目录后再拉起。
-    if (next.isEmpty() && !this.engineStarted) {
+
+    if (next.isEmpty()) {
+      // 空范围：无论引擎是否启动过都必须清掉引擎里的旧索引（P1-05）。
+      if (this.rootWatcher !== null) {
+        this.rootWatcher.stopAll();
+      }
+      let updateFailed: boolean = false;
+      try {
+        SearchRepository.updateRoots([], next.excludeNames, next.excludePaths);
+      } catch (err) {
+        const e = err as BusinessError;
+        hilog.error(LOG_DOMAIN, LOG_TAG, `clear roots failed: ${e.code ?? 0} ${e.message ?? ''}`);
+        updateFailed = true;
+      }
+      if (!updateFailed) {
+        // 仅在原生清空成功后记录生效配置；失败时保持上次成功值，下次仍会重试清空。
+        this.appliedConfig = next;
+      }
+      this.configCommitPending = false;
+      this.deferredUserSearch = false;
+      this.statusFailureCount = 0;
+      this.scanning = false;
+      this.calibrating = false;
+      this.metaDone = 0;
+      this.metaTotal = 0;
+      this.failedCount = 0;
+      // 清空范围不是一次成功扫描：必须显式置 false（P3-02，避免绿勾残留）。
+      this.lastScanSucceeded = false;
+      this.scanError = updateFailed ? '清空索引失败，请重试' : '';
+      this.scanStartedAt = 0;
+      this.calibrationStartedAt = 0;
+      this.scanCostRecorded = true;
       this.clearResults();
+      this.stopProgressPolling();
+      // 通知 Treemap 等观察者：引擎索引已清空（revision 变化会驱动其重算/清空）。
+      this.notifyStatusListenersWithLatestStatus();
+      // T-P2-C：主索引作用域已清空 —— 作废旧快搜缓存，下次激活按当前查询重跑。
+      QuickLauncherCoordinator.notifyIndexScopeChanged();
+      this.refreshRescanBlockedReason();
+      hilog.info(LOG_DOMAIN, LOG_TAG, 'scan config cleared (0 roots)');
       return false;
     }
+
     const applied: ScanConfig | null = this.appliedConfig;
-    if (!force && applied !== null && applied.equals(next)) {
+    const configChanged: boolean = applied === null || !applied.equals(next);
+    if (!force && this.engineStarted && !configChanged) {
+      // 用户只进目录页看一眼又退出来：配置相同且引擎已在跑，不重复遍历整棵树。
       hilog.info(LOG_DOMAIN, LOG_TAG, `scan config unchanged (${next.describe()}), skip rescan`);
       return false;
     }
-    try {
-      if (next.isEmpty()) {
-        if (this.rootWatcher !== null) {
-          this.rootWatcher.stopAll();
-        }
-        // 已启动引擎后把全部目录取消勾选：同步空配置并立即清空界面结果与扫描态，
-        // 避免界面残留旧目录文件导致「尚未选择搜索范围」空态不可达。
-        SearchRepository.updateRoots([], next.excludeNames, next.excludePaths);
-        this.appliedConfig = next;
-        this.clearResults();
-        this.scanning = false;
-        this.calibrating = false;
-        this.metaDone = 0;
-        this.metaTotal = 0;
-        this.stopProgressPolling();
-        hilog.info(LOG_DOMAIN, LOG_TAG, 'scan config cleared (0 roots)');
+
+    if (this.engineStarted) {
+      try {
+        SearchRepository.updateRoots(next.roots, next.excludeNames, next.excludePaths, force);
+      } catch (err) {
+        const e = err as BusinessError;
+        hilog.error(LOG_DOMAIN, LOG_TAG, `update roots failed: ${e.code ?? 0} ${e.message ?? ''}`);
+        // 提交失败：appliedConfig 保持上次成功值，旧结果仍对应当前引擎配置；下次同配置会重试。
+        this.scanError = '更新索引范围失败，请重试';
+        this.lastScanSucceeded = false;
+        this.rescanBlockedReason = 'failed';
         return false;
       }
-      if (this.engineStarted) {
-        SearchRepository.updateRoots(next.roots, next.excludeNames, next.excludePaths, force);
-        this.startProgressPolling();
-      } else {
-        // cacheDir 只在首次 init 时给：快照就知道该写哪儿了。
-        // 用沙箱 cacheDir 而不是 hmdfs 路径 —— 后者单次 I/O 走 FUSE，慢两个数量级。
+      this.appliedConfig = next;
+      if (configChanged) {
+        // T-P2-C：作用域已成功提交给引擎 —— 作废旧快搜缓存（下次激活重跑当前查询）。
+        QuickLauncherCoordinator.notifyIndexScopeChanged();
+        // 查询域失效：旧范围结果立即清空，旧在途主/相似请求全部作废（P2-01 / P2-03）。
+        this.configCommitPending = true;
+        this.deferredUserSearch = true;
+        this.clearResults();
+        // 立即按新过滤（含已同步清掉的 activeRootPath 后的新查询）重查一次；
+        // 该请求若在扫描提交前返回，结果会因 configCommitPending 被丢弃，待提交后重放。
+        this.doSearch(true);
+      }
+      this.startProgressPolling();
+    } else {
+      // cacheDir 只在首次 init 时给：快照就知道该写哪儿了。
+      // 用沙箱 cacheDir 而不是 hmdfs 路径 —— 后者单次 I/O 走 FUSE，慢两个数量级。
+      try {
         SearchRepository.init(
           next.roots,
           next.excludeNames,
@@ -1088,37 +1653,67 @@ export class SearchViewModel {
           this.filesDir,
           force
         );
-        SearchRepository.setFrecencyEnabled(this.frecencyEnabled);
-        this.engineStarted = true;
-        this.startProgressPolling();
-        // 启动即查一次，边扫边出结果。
-        this.doSearch();
+      } catch (err) {
+        const e = err as BusinessError;
+        hilog.error(LOG_DOMAIN, LOG_TAG, `init engine failed: ${e.code ?? 0} ${e.message ?? ''}`);
+        // 初始化失败：engineStarted/appliedConfig 保持原状（false/null），下次同配置仍会重试。
+        this.scanError = '启动索引失败，请重试';
+        this.lastScanSucceeded = false;
+        this.rescanBlockedReason = 'failed';
+        return false;
       }
-      // 只在提交成功后记录；失败时不更新，下次同配置还会重试。
+      SearchRepository.setFrecencyEnabled(this.frecencyEnabled);
+      this.engineStarted = true;
       this.appliedConfig = next;
-      if (this.rootWatcher !== null) {
-        this.rootWatcher.syncRoots(sortScanRoots(next.roots, this.authorizedPath));
-      }
-      this.markScanStart();
-      // 乐观置位：不等 NAPI 回调。点了「重新扫描」要立刻看到按钮置灰 + 转圈，
-      // 否则会有几百毫秒的「点了没反应」。真实状态由轮询/回调纠正。
-      this.scanning = true;
-      // 同步清掉上一代的校准显示：`begin_generation` 在 Rust 侧已经把它复位了，
-      // 这里不跟上的话会有一次轮询（500ms）显示「索引中 · 校准 37%」这种自相矛盾的状态。
-      this.calibrating = false;
-      this.metaDone = 0;
-      this.metaTotal = 0;
-      hilog.info(LOG_DOMAIN, LOG_TAG, `scan config applied (${next.describe()})`);
-      return true;
-    } catch (err) {
-      const e = err as BusinessError;
-      hilog.error(LOG_DOMAIN, LOG_TAG, `apply scan config failed: ${e.code}`);
-      return false;
+      // 首次/重新启动即建立（或变更）主索引作用域：同样让快搜缓存失效，避免跨授权残留。
+      QuickLauncherCoordinator.notifyIndexScopeChanged();
+      this.configCommitPending = false;
+      this.deferredUserSearch = false;
+      this.startProgressPolling();
+      // 启动即查一次，边扫边出结果（首次启动不是用户查询，不失效选中、不回顶）。
+      this.doSearch(false);
     }
+
+    if (this.rootWatcher !== null) {
+      this.rootWatcher.syncRoots(sortScanRoots(next.roots, this.authorizedPath));
+    }
+    this.markScanStart();
+    // 乐观置位：不等 NAPI 回调。点了「重新扫描」要立刻看到按钮置灰 + 转圈，
+    // 否则会有几百毫秒的「点了没反应」。真实状态由轮询纠正。
+    this.scanning = true;
+    // 同步清掉上一代的校准显示：`begin_generation` 在 Rust 侧已经把它复位了，
+    // 这里不跟上的话会有一次轮询（500ms）显示「索引中 · 校准 37%」这种自相矛盾的状态。
+    this.calibrating = false;
+    this.metaDone = 0;
+    this.metaTotal = 0;
+    this.failedCount = 0;
+    this.statusFailureCount = 0;
+    // 新一轮扫描开始：清掉上一轮的扫描错误提示（成功/失败由 observeStatus 重新结算）。
+    this.scanError = '';
+    // 新一轮扫描开始：上一轮的成功态不再代表「当前」；失败/成功由 observeStatus 结算。
+    this.lastScanSucceeded = false;
+    this.refreshRescanBlockedReason();
+    hilog.info(LOG_DOMAIN, LOG_TAG, `scan config applied (${next.describe()})`);
+    return true;
   }
 
   private clearResults(): void {
     this.similarSeq++;
+    this.similarInFlight = false;
+    this.similarCancelledRetries = 0;
+    // 清空/重建列表由调用方决定后续查询；旧用户查询若需重放，由调用方以 doSearch(true) 重新发起。
+    this.userQueryReplayPending = false;
+    // P2-03：本地清空必须推进门禁，在途旧响应不得回填；同时取消所有待执行/合并中的搜索定时器。
+    this.searchGate.invalidate();
+    if (this.searchTimer >= 0) {
+      clearTimeout(this.searchTimer);
+      this.searchTimer = -1;
+    }
+    if (this.pendingBgRefreshTimer >= 0) {
+      clearTimeout(this.pendingBgRefreshTimer);
+      this.pendingBgRefreshTimer = -1;
+    }
+    this.bgRefreshPending = false;
     this.lastRawHits = [];
     this.hits = [];
     this.resultCount = 0;
@@ -1132,6 +1727,8 @@ export class SearchViewModel {
     this.similarHits = [];
     this.similarFocused = false;
     this.queryCalibratingHint = false;
+    this.searchError = '';
+    this.updateSearchPending();
   }
 
   private syncSelection(): void {
@@ -1143,15 +1740,71 @@ export class SearchViewModel {
     this.selectedCount = this.rootManager.getSelectedCount();
     this.scanRoots = sortScanRoots(this.rootManager.getScanRoots(), this.authorizedPath);
     if (this.activeRootPath.length > 0 && !this.scanRoots.includes(this.activeRootPath)) {
+      // 根过滤指向的目录已不在索引范围：静默清空，随后由 applyScanConfig 按新范围重放查询（P2-01）。
       this.activeRootPath = '';
     }
+    this.accessMode = this.rootManager.getAccessMode();
+    this.mirrorActivationNotice();
     if (!this.authorized || this.selectedCount === 0) {
       this.clearResults();
+      this.scanning = false;
+      this.calibrating = false;
+      this.metaDone = 0;
+      this.metaTotal = 0;
+      this.lastScanSucceeded = false;
+      this.statusFailureCount = 0;
+      this.stopProgressPolling();
+      if (this.rootWatcher !== null) {
+        this.rootWatcher.stopAll();
+      }
     }
+    this.refreshRescanBlockedReason();
+  }
+
+  /**
+   * 把 rootManager 的瞬时激活失败提示镜像到可观察字段（P2-33）。
+   *
+   * 去重约定（与 Index.onActivationNoticeChanged 配合）：
+   * - 同一来源提示只呈递一次（`lastMirroredActivationNotice` 记住已呈递值）；
+   * - 字段在约 120ms 后自动清空，UI 的 @Monitor 收到「非空 → 空」后重置其本地去重状态；
+   * - 来源本身清空（授权成功/撤销/下次激活成功）后，相同文案的新故障才会再次提示。
+   */
+  private mirrorActivationNotice(): void {
+    if (this.rootManager === null) {
+      return;
+    }
+    const source: string = this.rootManager.getActivationNotice();
+    if (source.length === 0) {
+      this.lastMirroredActivationNotice = '';
+      if (this.activationNoticeClearTimer >= 0) {
+        clearTimeout(this.activationNoticeClearTimer);
+        this.activationNoticeClearTimer = -1;
+      }
+      if (this.activationNotice.length > 0) {
+        this.activationNotice = '';
+      }
+      return;
+    }
+    if (source === this.lastMirroredActivationNotice) {
+      return;
+    }
+    this.lastMirroredActivationNotice = source;
+    this.activationNotice = source;
+    if (this.activationNoticeClearTimer >= 0) {
+      clearTimeout(this.activationNoticeClearTimer);
+    }
+    const shown: string = source;
+    this.activationNoticeClearTimer = setTimeout(() => {
+      this.activationNoticeClearTimer = -1;
+      if (!this.destroyed && this.activationNotice === shown) {
+        // UI 的 @Monitor 在非空时已安排轻提示；这里清空以允许同一文案在后续新故障中再次提示。
+        this.activationNotice = '';
+      }
+    }, 120) as number;
   }
 
   private startProgressPolling(): void {
-    if (this.progressTimer >= 0) {
+    if (this.progressTimer >= 0 || this.pageHidden || this.destroyed) {
       return;
     }
     this.progressTimer = setInterval(() => {
@@ -1171,22 +1824,95 @@ export class SearchViewModel {
   }
 
   /**
+   * 页面重新可见（P3-06）：恢复 500ms 状态轮询与根目录监听，做一次状态对账、浅刷新与后台重查。
+   * 由 Index 的 onPageShow 调用；后台/隐藏期间不轮询、不挂 watcher，避免持续跨 NAPI 唤醒。
+   */
+  onPageShow(): void {
+    if (this.destroyed) {
+      return;
+    }
+    this.pageHidden = false;
+    const appliedCfg: ScanConfig | null = this.appliedConfig;
+    if (this.rootWatcher !== null && appliedCfg !== null && !appliedCfg.isEmpty()) {
+      this.rootWatcher.syncRoots(sortScanRoots(appliedCfg.roots, this.authorizedPath));
+    }
+    if (this.engineStarted) {
+      // 隐藏期间可能已扫完/校准结束/出错：先对账一次；observeStatus 会按需转发 Treemap 并重查。
+      const status: EngineStatus = SearchRepository.status();
+      if (status.revision >= 0) {
+        this.observeStatus(status);
+      }
+      if (this.scanning || this.calibrating || this.configCommitPending) {
+        // 若状态暂时读不到（revision<0），轮询会重试，连续失败阈值兜底进入错误态。
+        this.startProgressPolling();
+      }
+    }
+    // 回前台兜底浅刷新高频目录（hmdfs 跨进程复制可能丢 inotify 事件）。
+    this.refreshWatchedRoots();
+    if (this.bgRefreshPending || this.userQueryReplayPending) {
+      this.flushPendingBackgroundRefresh();
+    } else if (this.engineStarted && this.authorized && this.selectedCount > 0
+      && !this.configCommitPending && !this.searchInFlight && !this.userSearchInFlight
+      && this.searchTimer < 0) {
+      // 后台刷新：不失效当前选中、不抢用户待防抖查询（P3-05）。
+      this.doSearch(false);
+    }
+    this.refreshRescanBlockedReason();
+  }
+
+  /** 页面隐藏/退后台（P3-06）：暂停 500ms 轮询与 watcher；恢复时由 onPageShow 补状态与刷新。 */
+  onPageHide(): void {
+    if (this.destroyed) {
+      return;
+    }
+    this.pageHidden = true;
+    this.stopProgressPolling();
+    if (this.rootWatcher !== null) {
+      this.rootWatcher.stopAll();
+    }
+  }
+
+  /**
    * 搜索并刷新列表。
    *
-   * `userInitiated` 只控制一件事：要不要把列表滚回顶部。
-   * 用户主动改条件（输入、改筛选、改排序）→ 回顶；
-   * 引擎推进（扫描增量、校准完成）→ 保持在原位。
+   * `userInitiated` 区分用户主动改条件（输入、筛选、排序、根过滤、handoff）与引擎推进
+   * （扫描增量、校准完成、watcher 刷新、删除/水合校正）：
+   * - 用户主动：立即失效旧选中/旧相似态（P1-09），清掉防抖与合并定时器，结果到达后回顶并收起相似区；
+   * - 后台推进：不失效选中、不清用户防抖、不抢在用户请求之前；若用户查询待防抖/在途、动画保护期、
+   *   配置变更窗口或页面隐藏，则只登记 `bgRefreshPending` 合并，等条件满足后再执行（P3-05）。
    */
   private doSearch(userInitiated: boolean = false): void {
-    if (this.searchTimer >= 0) {
-      clearTimeout(this.searchTimer);
-      this.searchTimer = -1;
+    if (this.destroyed) {
+      return;
     }
-    if (userInitiated && this.pendingBgRefreshTimer >= 0) {
-      clearTimeout(this.pendingBgRefreshTimer);
-      this.pendingBgRefreshTimer = -1;
+    if (userInitiated) {
+      if (this.searchTimer >= 0) {
+        clearTimeout(this.searchTimer);
+        this.searchTimer = -1;
+      }
+      if (this.pendingBgRefreshTimer >= 0) {
+        clearTimeout(this.pendingBgRefreshTimer);
+        this.pendingBgRefreshTimer = -1;
+      }
+      this.bgRefreshPending = false;
+      // 显式用户搜索即为被作废用户查询的重放（或全新查询）：清掉重放待定态。
+      this.userQueryReplayPending = false;
+      // P1-09：用户主动改条件/直接搜索时同步失效旧选中与旧相似区（输入路径已在 onQueryChanged 提前做过）。
+      this.invalidateForUserSearch();
+    } else {
+      if (this.pageHidden || this.configCommitPending || this.searchTimer >= 0
+        || this.userSearchInFlight || this.searchInFlight || this.similarInFlight
+        || this.userQueryReplayPending) {
+        // 后台刷新合并：绝不抢占/清掉用户防抖，不覆盖在途用户查询，
+        // 也不在相似结果加载在途时发起新主查询取消它（T9），或在被作废用户查询待重放时抢跑（T14）。
+        this.bgRefreshPending = true;
+        return;
+      }
     }
     if (!this.engineStarted) {
+      this.searchInFlight = false;
+      this.userSearchInFlight = false;
+      this.updateSearchPending();
       return;
     }
     if (this.selectedCount === 0) {
@@ -1203,6 +1929,7 @@ export class SearchViewModel {
           this.pendingBgRefreshTimer = setTimeout(() => {
             this.pendingBgRefreshTimer = -1;
             if (!this.destroyed) {
+              // 重新走 doSearch(false)：若期间用户开始输入/查询在途，会再次合并而非抢占。
               this.doSearch(false);
             }
           }, guardMs - elapsed + 20) as number;
@@ -1212,6 +1939,10 @@ export class SearchViewModel {
     }
     const startedAt: number = Date.now();
     const seq: number = this.searchGate.nextSeq();
+    this.activeSearchSeq = seq;
+    this.searchInFlight = true;
+    this.userSearchInFlight = userInitiated;
+    this.updateSearchPending();
     const exts: string[] = this.extFilter.length > 0 ? this.extFilter.slice() : [];
     const fullQuery: string = this.fullComposedQuery();
     const querySnapshot: string = this.query;
@@ -1226,52 +1957,169 @@ export class SearchViewModel {
       sortSnapshot,
       exts,
       SEARCH_MODE_PRIMARY,
-      seq
-    ).then((result) => {
-      if (this.destroyed || !this.searchGate.shouldApply(result.seq ?? seq, Boolean(result.cancelled))) {
+      seq,
+      0
+    ).then((result: SearchResult) => {
+      if (this.destroyed) {
         return;
       }
-      this.searchCostMs = Math.max(0, Date.now() - startedAt);
-      this.totalMatched = result.totalMatched;
-      const hasMetaFilter: boolean = this.activeSizeRaw().length > 0
-        || this.activeDmRaw().length > 0
-        || fullQuery.toLowerCase().includes('size:')
-        || fullQuery.toLowerCase().includes('dm:');
-      this.queryCalibratingHint = Boolean(result.calibrating) && hasMetaFilter;
-      this.lastRawHits = result.hits;
-      const wasEmpty: boolean = this.hits.length === 0;
-      const visible: SearchHit[] = result.hits.slice(0, this.displayCount);
-      const now: number = Date.now();
-      if (visible.length > 0 && (wasEmpty || (userInitiated && now - this.animBatchAt >= 260))) {
-        this.animBatchAt = now;
-        this.animBatch++;
+      const isActive: boolean = seq === this.activeSearchSeq;
+      if (isActive) {
+        this.searchInFlight = false;
+        this.userSearchInFlight = false;
+        this.updateSearchPending();
       }
-      this.applyHits(visible);
-
-      const strictLiteral: boolean = hasStrictLiteralToken(querySnapshot);
-      const hasPlainTerm: boolean = hasPlainNameTerm(querySnapshot);
-      if (hasPlainTerm && SimilarListModel.canOfferSimilar(querySnapshot, strictLiteral)) {
-        if (result.totalMatched === 0) {
-          this.fetchSimilarHits(true);
-        } else if (userInitiated) {
-          this.similarSeq++;
-          this.similarState = 'collapsed';
-          this.similarHits = [];
-        } else if (this.similarState === 'expanded') {
-          this.fetchSimilarHits(false);
-        } else {
-          this.similarState = 'collapsed';
+      // P2-04 / P2-02：只接受门禁当前 seq 且未被取消的响应；旧请求不得覆盖新状态。
+      if (!this.searchGate.shouldApply(result.seq, Boolean(result.cancelled))) {
+        if (isActive) {
+          this.flushPendingBackgroundRefresh();
         }
-      } else {
+        return;
+      }
+      if (this.configCommitPending) {
+        // P2-01：配置变更后新 store 尚未提交，旧索引结果不得上屏；提交后由 observeStatus 重放。
+        if (userInitiated) {
+          this.deferredUserSearch = true;
+        }
+        if (isActive) {
+          this.flushPendingBackgroundRefresh();
+        }
+        return;
+      }
+      this.searchError = '';
+      this.applyPrimaryResult(result, fullQuery, querySnapshot, userInitiated, startedAt);
+      if (isActive) {
+        this.flushPendingBackgroundRefresh();
+      }
+    }).catch((err: BusinessError) => {
+      if (this.destroyed) {
+        return;
+      }
+      const isActive: boolean = seq === this.activeSearchSeq;
+      if (isActive) {
+        this.searchInFlight = false;
+        this.userSearchInFlight = false;
+        this.updateSearchPending();
+      }
+      if (!isActive) {
+        return;
+      }
+      const e = err as BusinessError;
+      hilog.error(LOG_DOMAIN, LOG_TAG, `searchAsync failed: ${e.code ?? 0} ${e.message ?? ''}`);
+      if (this.searchGate.currentSeq() === seq) {
+        // P2-04：失败保持失败 —— 保留旧 hits 不清空列表，但立即结束 loading 并给出可观察错误。
+        // 保持既有字段契约文案；Index toast 的「搜索失败：」前缀去重由 UI 侧避免拼成重复措辞（P3）。
+        this.searchError = '搜索失败，请稍后重试';
+        this.searchErrorAt = Date.now();
+        this.searchCostMs = Math.max(0, Date.now() - startedAt);
+        this.queryCalibratingHint = false;
+      }
+      this.flushPendingBackgroundRefresh();
+    });
+  }
+
+  /** 执行一次待合并的后台刷新：仅在无用户查询/配置提交/页面隐藏等阻塞时启动。 */
+  private flushPendingBackgroundRefresh(): void {
+    if (this.destroyed) {
+      return;
+    }
+    if (this.pageHidden || this.configCommitPending || this.searchTimer >= 0
+      || this.userSearchInFlight || this.searchInFlight || this.similarInFlight) {
+      return;
+    }
+    if (this.userQueryReplayPending) {
+      // T14：被本地删除作废的用户查询以用户语义重放（保持 pending 直到本次结果落定）。
+      this.bgRefreshPending = false;
+      this.doSearch(true);
+      return;
+    }
+    if (!this.bgRefreshPending) {
+      return;
+    }
+    this.bgRefreshPending = false;
+    this.doSearch(false);
+  }
+
+  /**
+   * 把通过门禁的主搜索结果落到状态（P1-08 / P3-04）：
+   * 先落定相似区状态（清掉不再成立的旧相似命中），再 applyHits 对账选中，最后按需拉相似命中。
+   * 这样 `applyHits`/`reconcileSelectionWithVisible` 的可见集永远不含旧相似态，selectedItem 不会停留在旧相似项。
+   */
+  private applyPrimaryResult(
+    result: SearchResult,
+    fullQuery: string,
+    querySnapshot: string,
+    userInitiated: boolean,
+    startedAt: number
+  ): void {
+    this.searchCostMs = Math.max(0, Date.now() - startedAt);
+    this.totalMatched = result.totalMatched;
+    const lowerQuery: string = fullQuery.toLowerCase();
+    const hasMetaFilter: boolean = this.activeSizeRaw().length > 0
+      || this.activeDmRaw().length > 0
+      || lowerQuery.includes('size:')
+      || lowerQuery.includes('dm:');
+    // P3-04：即使 totalMatched === 0 也必须计算校准提示（空态由 ResultList 渲染）。
+    this.queryCalibratingHint = Boolean(result.calibrating) && hasMetaFilter;
+    this.lastRawHits = result.hits;
+    const wasEmpty: boolean = this.hits.length === 0;
+    const visible: SearchHit[] = result.hits.slice(0, this.displayCount);
+    const now: number = Date.now();
+    if (visible.length > 0 && (wasEmpty || (userInitiated && now - this.animBatchAt >= 260))) {
+      this.animBatchAt = now;
+      this.animBatch++;
+    }
+
+    // 1) 先推进相似区状态（P1-08）：旧 similarHits/similarState 不得参与随后的选中对账。
+    const strictLiteral: boolean = hasStrictLiteralToken(querySnapshot);
+    const hasPlainTerm: boolean = hasPlainNameTerm(querySnapshot);
+    const canOfferSimilar: boolean = hasPlainTerm
+      && SimilarListModel.canOfferSimilar(querySnapshot, strictLiteral);
+    const prevSimilarState: SimilarSectionState = this.similarState;
+    const nextSimilarState: SimilarSectionState = SimilarListModel.resolveAfterPrimary(
+      prevSimilarState, canOfferSimilar, result.totalMatched, userInitiated
+    );
+    let needSimilarFetch: boolean = false;
+    let autoFallback: boolean = false;
+    if (nextSimilarState === 'hidden' || nextSimilarState === 'collapsed') {
+      this.similarSeq++;
+      this.similarInFlight = false;
+      this.similarCancelledRetries = 0;
+      this.similarHits = [];
+      if (nextSimilarState === 'hidden') {
+        this.similarFocused = false;
+      }
+    } else if (nextSimilarState === 'auto_fallback') {
+      autoFallback = true;
+      needSimilarFetch = true;
+      // auto_fallback 只读兜底头不可交互：键盘光标不得停在其上。
+      this.similarFocused = false;
+      if (prevSimilarState !== 'expanded' && prevSimilarState !== 'auto_fallback') {
+        // 新查询进入兜底：先清空旧相似命中；auto_fallback 乐观占位避免先闪通用空态（P3-03）。
         this.similarSeq++;
-        this.similarState = 'hidden';
+        this.similarInFlight = false;
+        this.similarCancelledRetries = 0;
         this.similarHits = [];
       }
-      if (userInitiated) {
-        this.similarFocused = false;
-        this.scrollResetToken++;
-      }
-    });
+    } else {
+      // expanded：后台刷新保持展开，稍后重新拉取相似命中。
+      needSimilarFetch = true;
+    }
+    this.similarState = nextSimilarState;
+
+    // 2) 再合并主命中并对账选中（可见集 = 新主结果 + 已落定的可见相似结果）。
+    this.applyHits(visible);
+    this.reconcileSelectionWithVisible();
+    if (userInitiated) {
+      this.similarFocused = false;
+      this.scrollResetToken++;
+    }
+
+    // 3) 相似命中加载：auto_fallback 或 expanded 的后台刷新。
+    if (needSimilarFetch) {
+      this.similarCancelledRetries = 0;
+      this.fetchSimilarHits(autoFallback);
+    }
   }
 
   /**
@@ -1300,18 +2148,20 @@ export class SearchViewModel {
   }
 
   toggleFrecencyEnabled(): void {
+    this.userSetFrecency = true;
     this.frecencyEnabled = !this.frecencyEnabled;
     SearchRepository.setFrecencyEnabled(this.frecencyEnabled);
     this.persistPrefs();
     if (this.sortOrder.field === SORT_RELEVANCE && this.query.trim().length > 0) {
-      this.doSearch(false);
+      // 常用度加权改变排序结果：按用户主动改排序处理（失效旧选中、回顶）。
+      this.doSearch(true);
     }
   }
 
   clearFrecencyHistory(): void {
     SearchRepository.clearFrecency();
     if (this.sortOrder.field === SORT_RELEVANCE && this.query.trim().length > 0) {
-      this.doSearch(false);
+      this.doSearch(true);
     }
   }
 
@@ -1334,11 +2184,28 @@ export class SearchViewModel {
     this.hydrateItems(slice);
   }
 
+  /**
+   * 相似结果独立列表的视口水合（P2-19）：与 hydrateVisible 同语义，作用在 `similarHits` 上。
+   * 供 ResultList 的相似列表 onScrollIndex/onAppear 调用；只更新 size/mtime，不重排、不回顶。
+   */
+  hydrateSimilarVisible(start: number, end: number): void {
+    if (this.similarHits.length === 0) {
+      return;
+    }
+    const from: number = Math.max(0, start - HYDRATE_BUFFER);
+    const to: number = Math.min(this.similarHits.length - 1, end + HYDRATE_BUFFER);
+    const slice: ResultItem[] = [];
+    for (let i = from; i <= to && slice.length < HYDRATE_MAX; i++) {
+      slice.push(this.similarHits[i]);
+    }
+    this.hydrateItems(slice);
+  }
+
   private hydrateItems(targets: ResultItem[]): void {
     const paths: string[] = [];
     for (const item of targets) {
       // 已确认的不用再问：省掉一次跨语言往返。
-      if (!item.verified && paths.length < HYDRATE_MAX) {
+      if (!item.verified && paths.length < HYDRATE_MAX && paths.indexOf(item.path) < 0) {
         paths.push(item.path);
       }
     }
@@ -1351,22 +2218,50 @@ export class SearchViewModel {
     }
     // 按 path 写回：列表可能在请求与写回之间重排或换过 query，按下标必错。
     const byPath: Map<string, FileMeta> = new Map<string, FileMeta>();
+    const missing: FileMeta[] = [];
     for (const m of metas) {
       byPath.set(m.path, m);
+      // P2-05：ENOENT（notFound）不能只显示为 `--`，必须本地摘除幽灵行。
+      if (m.notFound) {
+        missing.push(m);
+      }
     }
     let touched: number = 0;
     for (const item of targets) {
       const m: FileMeta | undefined = byPath.get(item.path);
+      if (m === undefined || m.notFound) {
+        continue;
+      }
       // 失败条目也要写回：否则它保留旧值（若旧值是 0 就显示「0 B」）。
       // updateMeta 会按 failed 渲染成占位符。
-      if (m !== undefined && (m.verified || m.failed)) {
+      if (m.verified || m.failed) {
         item.updateMeta(m);
         touched++;
       }
     }
+    if (missing.length > 0) {
+      this.removeMissingRows(missing);
+    }
     if (touched > 0) {
       hilog.info(LOG_DOMAIN, LOG_TAG, `hydrated ${touched}/${paths.length} visible rows`);
     }
+  }
+
+  /**
+   * 水合发现 ENOENT（P2-05）：Rust 已在 hydrate 中把路径记入 Overlay 移除并同步推进 revision；
+   * 这里按 kind 本地摘除（目录摘除整棵前缀）、失效在途门禁、刷新 Treemap 状态并合并一次后台重查。
+   */
+  private removeMissingRows(missing: FileMeta[]): void {
+    for (const m of missing) {
+      const item: ResultItem | null = this.findItemByPath(m.path);
+      const isDir: boolean = item !== null ? item.isFolder : false;
+      this.applyLocalDeletion(m.path, isDir);
+    }
+    hilog.info(LOG_DOMAIN, LOG_TAG, `removed ${missing.length} missing row(s) after hydrate`);
+    // 通知 Treemap/其它状态观察者：Rust hydrate 已同步推进 revision 并失效缓存（即使本地无行可摘）。
+    this.notifyStatusListenersWithLatestStatus();
+    // 后台重查修正 totalMatched/indexedCount（不抢用户防抖/在途查询）。
+    this.doSearch(false);
   }
 
   /**
@@ -1411,22 +2306,22 @@ export class SearchViewModel {
 
     this.hits = next;
     this.resultCount = next.length;
-    // 同步右侧预览选中项：优先保持当前路径，不在结果里则自动落在第一条。
-    if (next.length === 0) {
+    // 同步右侧预览选中项（P1-08）：
+    // - 优先保持当前选中路径，只要它仍可见（主结果；或相似区仍可见时的相似结果）；
+    // - 否则主结果存在时落到第一条，完全不可见时交由对账清空 —— 绝不保留已不可见的旧对象。
+    const kept: ResultItem | null = this.findVisibleItemByPath(this.selectedPath);
+    if (kept !== null) {
+      this.selectedItem = kept;
+    } else if (next.length > 0 && !this.shouldKeepSelectionEmpty()) {
+      // T14：用户查询待定/被作废重放期间不得自动挑旧行（新结果到达前选中保持为空）。
+      this.selectedItem = next[0];
+      this.selectedPath = next[0].path;
+    } else {
       this.selectedItem = null;
       this.selectedPath = '';
-      this.selectedPaths = [];
-      this.multiSelectAnchor = '';
-    } else {
-      const kept: ResultItem | undefined = next.find((it: ResultItem): boolean => it.path === this.selectedPath);
-      if (kept !== undefined) {
-        this.selectedItem = kept;
-      } else {
-        this.selectedItem = next[0];
-        this.selectedPath = next[0].path;
-      }
-      this.syncMultiSelectWithList();
     }
+    // 对账 selectedPaths/selectedItem：旧相似选中若已不在可见集会被剔除（reconcileSelectionWithVisible）。
+    this.syncMultiSelectWithList();
     // 复用率是这条通路的验收指标：扫描期轮询应当全部 reuse、created=0。
     hilog.debug(LOG_DOMAIN, LOG_TAG,
       `results new=${created} reuse=${reused} drop=${dropped} = ${next.length}`);
@@ -1439,21 +2334,113 @@ export class SearchViewModel {
     this.calibrationStartedAt = 0;
   }
 
+  /** 把一份有效状态快照转发给所有观察者（Treemap 等）；单个观察者异常不影响状态机。 */
+  private forwardStatus(status: EngineStatus): void {
+    for (const listener of this.statusListeners) {
+      try {
+        listener(status);
+      } catch (_err) {
+        // 观察者异常隔离
+      }
+    }
+  }
+
   /**
-   * 扫描状态的唯一观察入口（轮询驱动）。
+   * 主动读取最新引擎状态并转发给观察者（Treemap）—— 用于删除/水合 ENOENT/空范围等
+   * 不经过轮询的变更（P2-05 / P2-07 / P2-14）。revision < 0 的异常帧不转发。
+   * 空闲时同时刷新本 VM 的 revision 基线，避免下一次轮询把同一变化再当新变化重查。
+   */
+  private notifyStatusListenersWithLatestStatus(): void {
+    if (this.destroyed || this.statusListeners.length === 0) {
+      return;
+    }
+    const status: EngineStatus = SearchRepository.status();
+    if (status.revision < 0) {
+      return;
+    }
+    if (!status.scanning && !status.calibrating && status.revision !== this.lastRevision) {
+      this.lastRevision = status.revision;
+      this.lastIndexedCount = status.count;
+    }
+    this.forwardStatus(status);
+  }
+
+  /**
+   * watcher 浅刷新回调（P2-07 / P3-05）：先对账一次最新状态，转发 Treemap 并在 revision 变化时
+   * 触发一次后台重查；status 暂时读不到时仍合并一次后台重查。
+   * 注意：observeStatus 在 namesChanged 时已触发 doSearch(false)，不要重复触发。
+   */
+  private handleExternalRefresh(): void {
+    if (this.destroyed) {
+      return;
+    }
+    const status: EngineStatus = SearchRepository.status();
+    if (status.revision >= 0) {
+      const beforeRevision: number = this.lastRevision;
+      const beforeCount: number = this.lastIndexedCount;
+      this.observeStatus(status);
+      const observedChange: boolean = beforeRevision >= 0
+        && (status.revision !== beforeRevision || status.count !== beforeCount);
+      if (!observedChange && !this.searchInFlight && !this.userSearchInFlight) {
+        // revision 未变化/尚无基线（例如仅 Overlay 内容变化）：仍补一次合并式后台重查。
+        this.doSearch(false);
+      }
+    } else {
+      this.doSearch(false);
+    }
+  }
+
+  /**
+   * 状态读取连续异常（SearchRepository.status() 捕获异常返回 revision=-1）达到阈值：
+   * 进入错误态并停止卡死的「扫描中」轮询（P2-13），保留可读错误供 UI 提示与重试。
+   */
+  private enterStatusFailureState(): void {
+    this.statusFailureCount = 0;
+    const wasBusy: boolean = this.scanning || this.calibrating || this.configCommitPending;
+    this.scanning = false;
+    this.calibrating = false;
+    this.configCommitPending = false;
+    this.deferredUserSearch = false;
+    // 状态连续失败兜底进入错误态：结束「被作废用户查询待重放」的 pending 态（列表已空、选中为空）。
+    this.userQueryReplayPending = false;
+    this.lastScanSucceeded = false;
+    this.failedCount = 0;
+    if (this.scanError.length === 0) {
+      this.scanError = '读取索引状态失败，请重试';
+    }
+    this.stopProgressPolling();
+    this.refreshRescanBlockedReason();
+    this.updateSearchPending();
+    if (wasBusy) {
+      hilog.warn(LOG_DOMAIN, LOG_TAG, 'status polling failed repeatedly; scan state marked failed');
+    }
+  }
+
+  /**
+   * 扫描状态的唯一观察入口（轮询/页面恢复/watcher 驱动）。
    *
-   * 三件事在这里汇合：
-   * 1. 名字变化：revision 或 count 变了就重查（否则新增/删除的文件不出现）；
-   * 2. 命名空间结束：结算耗时、记下完成时刻（状态栏显示）；
-   * 3. 元数据校准结束：再重查一次，让按大小/时间排序的结果用上真值。
+   * 在这里汇合：
+   * 1. 连续异常帧（revision < 0）达到阈值 → 失败态并停止轮询（P2-13）；
+   * 2. 名字变化（revision/count）→ 后台重查；扫描中同样转发状态给 Treemap；
+   * 3. 命名空间结束 → 结算耗时/时间、结算 `lastScanSucceeded`/`scanError`/`failedCount`，
+   *    并处理配置变更窗口的提交后重放（P2-01 / P2-13 / P3-02）；
+   * 4. 元数据校准结束 → 再重查一次，让按大小/时间排序用上真值。
    *
    * 刷新时**不传 userInitiated** —— 引擎推进不是用户操作，列表要保持原地。
    */
   private observeStatus(status: EngineStatus): void {
-    // 原生层异常降级返回 EMPTY_STATUS（revision = -1），直接跳过，避免清零计数并破坏 lastRevision 基线。
-    if (status.revision < 0) {
+    if (this.destroyed) {
       return;
     }
+    // 原生层异常降级返回 revision = -1：累计连续失败帧，达到阈值进入错误态（不再永久卡「扫描中」）。
+    if (status.revision < 0) {
+      this.statusFailureCount += 1;
+      if (this.statusFailureCount >= STATUS_FAILURE_THRESHOLD) {
+        this.enterStatusFailureState();
+      }
+      return;
+    }
+    this.statusFailureCount = 0;
     const scanning: boolean = status.scanning;
     const calibrating: boolean = status.calibrating;
     const count: number = status.count;
@@ -1464,51 +2451,73 @@ export class SearchViewModel {
     this.metaDone = status.metaDone;
     this.metaTotal = status.metaTotal;
     this.indexedCount = count;
+    this.failedCount = status.failedCount;
+    const engineError: string = status.error;
 
     // 名字集合变了（新增/删除/改名）→ 必须重查，否则列表显示的是旧文件列表。
     // revision 是主判据（条目数不变也能发现改名），count 兜底。
-    // 这里只用传入的这份快照，不再二次读取 —— 否则 count 与 revision
-    // 来自不同时刻，会拼出自相矛盾的状态。
+    // 这里只用传入的这份快照，不再二次读取 —— 否则 count 与 revision 来自不同时刻。
     const namesChanged: boolean =
       this.lastRevision >= 0 &&
       (status.revision !== this.lastRevision || count !== this.lastIndexedCount);
     this.lastRevision = status.revision;
     this.lastIndexedCount = count;
+    const scanFinished: boolean = wasScanning && !scanning;
+    // 配置变更窗口在 !scanning 到达时即视为本轮扫描结束（成功/部分失败/全部失败）。
+    const scanCompleted: boolean = scanFinished || (this.configCommitPending && !scanning);
+    const calibrationDone: boolean = wasCalibrating && !calibrating;
+    const allRootsFailed: boolean = engineError.indexOf('all roots failed') === 0;
+
+    // P2-13：错误/部分失败可观察；正常扫描结束且无错误时清除旧错误。
+    if (engineError.length > 0) {
+      this.scanError = engineError;
+    } else if (scanCompleted || calibrationDone) {
+      this.scanError = '';
+    }
+    if (scanCompleted || calibrationDone) {
+      // 正常成功 = 无错误且无失败条目；部分失败（failedCount>0 / partial scan）不算成功。
+      this.lastScanSucceeded = engineError.length === 0 && status.failedCount === 0;
+      if (!this.lastScanSucceeded && engineError.length === 0) {
+        this.scanError = `部分文件读取失败（${status.failedCount} 项）`;
+      }
+    }
 
     if (scanning) {
       if (this.scanStartedAt === 0) {
         this.scanStartedAt = Date.now();
       }
-      // 名字变了就刷新，但这是「引擎推进」不是用户操作 → 不回顶。
+      // 名字变了就后台刷新，但这是「引擎推进」不是用户操作 → 不回顶、不失效选中（P3-05 合并）。
       if (namesChanged) {
-        this.doSearch();
+        this.doSearch(false);
       }
+      // 扫描中同样转发状态（含 revision/校准进度）给 Treemap 等观察者（P2-07）。
+      this.forwardStatus(status);
       return;
     }
 
     // 命名空间结束：结算耗时，并记下完成时刻给状态栏用。
-    //
-    // 判定用 `wasScanning` 而不是「count > 0」：名字阶段结束才是「扫描用时」这个
-    // 数字的语义终点。元数据校准还要再跑 18~38 秒，但那不是用户等待的时间。
+    // 判定用 `wasScanning`：名字阶段结束才是「扫描用时」的语义终点；元数据校准还要再跑 18~38 秒。
     if (this.scanStartedAt > 0 && !this.scanCostRecorded && wasScanning) {
       this.scanCostMs = Math.max(1, Date.now() - this.scanStartedAt);
       this.scanCostRecorded = true;
       this.scanStartedAt = 0;
-      this.lastScanAtMs = Date.now();
+      if (!allRootsFailed) {
+        // 全部根读取失败不算「扫描完成」，不更新完成时刻。
+        this.lastScanAtMs = Date.now();
+      }
       if (calibrating) {
         this.calibrationStartedAt = Date.now();
       }
       hilog.info(LOG_DOMAIN, LOG_TAG,
         `phase1 namespace scan finished in ${this.scanCostMs}ms, files=${count}`);
-      if (this.pendingOnboardingGuide && !this.onboardingGuideShown) {
+      if (!allRootsFailed && this.pendingOnboardingGuide && !this.onboardingGuideShown) {
         this.onboardingGuideTrigger += 1;
       }
     } else if (!wasCalibrating && calibrating && this.calibrationStartedAt === 0) {
       this.calibrationStartedAt = Date.now();
     }
 
-    // 校准刚结束：结算校准耗时、播放轻柔完成提示音，并再查一次让按大小/时间排序换成本轮真值。
-    const calibrationDone: boolean = wasCalibrating && !calibrating;
+    // 校准刚结束：结算校准耗时，并再查一次让按大小/时间排序换成本轮真值。
     if (calibrationDone) {
       this.calibrationCostMs = this.calibrationStartedAt > 0
         ? Math.max(1, Date.now() - this.calibrationStartedAt)
@@ -1518,18 +2527,41 @@ export class SearchViewModel {
         `phase2 meta calibration finished in ${this.calibrationCostMs}ms (phase1=${this.scanCostMs}ms, verified=${status.metaDone}/${status.metaTotal})`);
     }
 
-    if (wasScanning || namesChanged || calibrationDone) {
+    // 扫描/配置提交后的重查决策：
+    // - 配置变更窗口（configCommitPending）：扫描结束即窗口结束；部分失败（新 store 已提交）按延迟的
+    //   用户查询语义重查；全部根失败（旧 store 被保留）绝不重查，保持已清空状态并展示 scanError。
+    // - 普通扫描/后台增量：仅当不是全部根失败时重查（全部失败时旧 store 未变，无需重查）。
+    let triggerSearch: boolean = false;
+    let triggerUserInitiated: boolean = false;
+    if (this.configCommitPending) {
+      this.configCommitPending = false;
+      const deferredUser: boolean = this.deferredUserSearch;
+      this.deferredUserSearch = false;
+      if (!allRootsFailed) {
+        triggerSearch = true;
+        // T14：配置提交后既重放被丢弃的用户查询，也重放被本地删除作废的用户查询。
+        triggerUserInitiated = deferredUser || this.userQueryReplayPending;
+      } else {
+        // 全部根失败：旧 store 被保留、不重查；被作废的用户查询重放一并结束，保持空选中/空列表。
+        this.userQueryReplayPending = false;
+        this.updateSearchPending();
+      }
+    } else if ((wasScanning || namesChanged || calibrationDone) && !allRootsFailed) {
       // 关键：不传 userInitiated，列表保持在用户当前滚动位置，只是数据变新。
-      this.doSearch();
+      triggerSearch = true;
+      // 若此前有被本地删除作废、尚未重放的用户查询，本轮扫描/增量刷新以用户语义重放它（T14）。
+      triggerUserInitiated = this.userQueryReplayPending;
+    }
+    if (triggerSearch) {
+      this.doSearch(triggerUserInitiated);
     }
     // 转发给空间分布视图：校准进度的自动重算挂在列表已有的轮询上，零额外定时器。
-    for (const listener of this.statusListeners) {
-      listener(status);
-    }
+    this.forwardStatus(status);
     // 扫描与元数据校准均结束后停止 500ms 轮询，避免空闲或后台期持续跨 NAPI 唤醒。
     if (!scanning && !calibrating) {
       this.stopProgressPolling();
     }
+    this.refreshRescanBlockedReason();
   }
 
   private scheduleSearch(): void {
@@ -1545,5 +2577,6 @@ export class SearchViewModel {
       }
       this.doSearch(true);
     }, SEARCH_DEBOUNCE_MS) as number;
+    this.updateSearchPending();
   }
 }

@@ -1,9 +1,13 @@
 import { AbilityConstant, UIAbility, Want } from '@kit.AbilityKit';
 import { BusinessError } from '@kit.BasicServicesKit';
-import { window } from '@kit.ArkUI';
+import { display, window } from '@kit.ArkUI';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { LOG_DOMAIN } from '../common/constants/AppConfig';
-import { QUICK_HEIGHT_ZERO_VP } from '../domain/QuickSessionState';
+import {
+  QUICK_HEIGHT_ZERO_VP,
+  QUICK_WINDOW_WIDTH_VP,
+  computeQuickMaxHeightVp
+} from '../domain/QuickSessionState';
 import { QuickLauncherCoordinator } from '../data/service/QuickLauncherCoordinator';
 
 const TAG: string = 'QuickSearchAbility';
@@ -18,6 +22,13 @@ export default class QuickSearchAbility extends UIAbility {
   private mainWin: window.Window | null = null;
   private windowEventBound: boolean = false;
   private windowCloseBound: boolean = false;
+  private displayChangeBound: boolean = false;
+
+  /** 窗口跨屏移动时按新显示器重算限制并重新居中（活跃显示器跟随，而非固定默认屏）。 */
+  private readonly displayChangeListener: (displayId: number) => void = (_displayId: number): void => {
+    hilog.info(LOG_DOMAIN, TAG, 'window displayIdChange: %{public}d', _displayId);
+    this.applyWindowLimits(true);
+  };
 
   onCreate(_want: Want, _launchParam: AbilityConstant.LaunchParam): void {
     hilog.info(LOG_DOMAIN, TAG, 'QuickSearchAbility onCreate');
@@ -79,7 +90,18 @@ export default class QuickSearchAbility extends UIAbility {
         hilog.warn(LOG_DOMAIN, TAG, 'setWindowTopmost failed: code=%{public}d', err.code);
       });
 
-      QuickLauncherCoordinator.resizeQuickWindow(QUICK_HEIGHT_ZERO_VP, true);
+      // 通过 isForcible=true（px 单位，API 15+）突破 2in1 自由窗默认最小高度，解锁至 56vp 单行搜索条。
+      this.applyWindowLimits(true);
+
+      if (!this.displayChangeBound) {
+        try {
+          win.on('displayIdChange', this.displayChangeListener);
+          this.displayChangeBound = true;
+        } catch (err) {
+          const e = err as BusinessError;
+          hilog.warn(LOG_DOMAIN, TAG, 'on displayIdChange failed: %{public}d', e.code);
+        }
+      }
 
       if (!this.windowCloseBound) {
         win.on('windowWillClose', async (): Promise<boolean> => {
@@ -107,6 +129,47 @@ export default class QuickSearchAbility extends UIAbility {
     }
   }
 
+  /**
+   * 按窗口当前所在显示器计算宽高限制，并在限制生效后套用**当前期望高度**（而非硬编码 56vp）再居中。
+   * 这样用户快速输入已展开到目标高度后，不会被 setWindowLimits 的异步回调压回单行。
+   */
+  private applyWindowLimits(recenter: boolean): void {
+    const win = this.mainWin;
+    if (!win) {
+      return;
+    }
+    const applyCurrentGeometry = (): void => {
+      QuickLauncherCoordinator.resizeQuickWindow(
+        QuickLauncherCoordinator.getDesiredQuickHeightVp(),
+        recenter
+      );
+    };
+    try {
+      const disp: display.Display | null = QuickLauncherCoordinator.resolveDisplayForWindow(win);
+      const density = disp !== null && disp.densityPixels > 0 ? disp.densityPixels : 2;
+      const displayHeightVp = disp !== null ? QuickLauncherCoordinator.getDisplayHeightVp(disp) : 900;
+      const widthPx = Math.round(QUICK_WINDOW_WIDTH_VP * density);
+      const minHeightPx = Math.round(QUICK_HEIGHT_ZERO_VP * density);
+      const maxHeightVp = computeQuickMaxHeightVp(displayHeightVp);
+      const maxHeightPx = Math.round(maxHeightVp * density);
+      win.setWindowLimits({
+        minWidth: widthPx,
+        maxWidth: widthPx,
+        minHeight: minHeightPx,
+        maxHeight: maxHeightPx
+      }, true).then(() => {
+        applyCurrentGeometry();
+      }).catch((err: BusinessError) => {
+        hilog.warn(LOG_DOMAIN, TAG, 'setWindowLimits failed: code=%{public}d', err.code);
+        applyCurrentGeometry();
+      });
+    } catch (err) {
+      const e = err as BusinessError;
+      hilog.warn(LOG_DOMAIN, TAG, 'setWindowLimits threw: code=%{public}d', e.code);
+      applyCurrentGeometry();
+    }
+  }
+
   onWindowStageDestroy(): void {
     if (this.mainWin) {
       if (this.windowEventBound) {
@@ -124,6 +187,14 @@ export default class QuickSearchAbility extends UIAbility {
           // ignore
         }
         this.windowCloseBound = false;
+      }
+      if (this.displayChangeBound) {
+        try {
+          this.mainWin.off('displayIdChange', this.displayChangeListener);
+        } catch (_err) {
+          // ignore
+        }
+        this.displayChangeBound = false;
       }
       this.mainWin = null;
     }

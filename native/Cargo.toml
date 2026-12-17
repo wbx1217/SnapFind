@@ -17,8 +17,11 @@ napi-derive-ohos = "1.2.0"
 jwalk = "0.9.0"
 memchr = "2.8.3"
 parking_lot = "0.13.0"
-crc32fast = "1.5.5"
 rustc-hash = "2"
+
+[dev-dependencies]
+# 仅 snapshot 测试中的 crc32_for_bench 使用；避免 OHOS release 构建出现未使用依赖告警。
+crc32fast = "1.5.5"
 
 [target.'cfg(unix)'.dependencies]
 # 生产路径在 Unix/OHOS 上用 `fstatat(dir_fd, rel_name)` 跳过祖先路径解析（实测比全路径 lstat 快 3.4x）。

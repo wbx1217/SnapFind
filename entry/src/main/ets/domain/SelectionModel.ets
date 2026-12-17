@@ -2,6 +2,8 @@
  * 目录勾选状态：包含集合 + 排除集合，最深匹配优先。
  * 不记录用户点过的每个节点，只保留能表达结果的最小集合。
  */
+import { asciiLowerCase } from './ExcludePolicy';
+
 export class SelectionModel {
   private includes: string[] = [];
   private excludes: string[] = [];
@@ -98,9 +100,16 @@ export class SelectionModel {
       this.excludes = this.excludes.filter(
         (item: string) => !SelectionModel.isStrictlyUnder(item, path));
       this.includes.push(path);
-    } else if (this.coveredByIncludeAncestor(path)) {
-      // 只有本来在包含范围内，取消才有意义，才需要记一条排除项。
-      this.excludes.push(path);
+    } else {
+      // 取消一个节点 = 取消其整个子树：连同「挖洞后再勾回来」的更深 include 一并移除。
+      // 只删自身会留下 includes=['/u/docs/a'] + excludes=['/u'] 这种「取消父级却还在扫子孙」
+      // 的残留（normalize 会把它当成显式回选保留下来）。
+      this.includes = this.includes.filter(
+        (item: string) => !SelectionModel.isStrictlyUnder(item, path));
+      if (this.coveredByIncludeAncestor(path)) {
+        // 只有本来在包含范围内，取消才有意义，才需要记一条排除项。
+        this.excludes.push(path);
+      }
     }
     this.normalize();
   }
@@ -114,31 +123,49 @@ export class SelectionModel {
     return false;
   }
 
-  /** 去掉重复项、被同类祖先覆盖的项；去掉与任何包含项都无关系的排除项。 */
+  /**
+   * 归一化为最小、无矛盾的三态表达：
+   * - 同一路径既包含又排除时显式包含胜出（旧数据/根展开可能带进这种记录）；
+   * - include 去掉被祖先 include 覆盖的冗余项；但「排除祖先之下再显式回选更深目录」必须保留
+   *   （P1-06/P2-31 的挖洞回选语义：`includes=[/u,/u/docs/a] + excludes=[/u/docs]`）；
+   * - exclude 去掉被祖先 exclude 覆盖的项，以及和任何 include 都无关系的项。
+   */
   normalize(): void {
     const rawIncludes: string[] = Array.from(new Set<string>(this.includes));
     const rawExcludes: string[] = Array.from(new Set<string>(this.excludes));
 
+    // 同一路径不能既在包含集合又在排除集合：显式勾选优先，排除项先剔除。
+    const effectiveExcludes: string[] = rawExcludes.filter(
+      (item: string) => rawIncludes.indexOf(item) < 0);
+
+    // include：没有祖先 include → 根；被祖先覆盖时，仅当最近祖先与自身之间存在「生效排除项」
+    // 才是有意义的回选。判断「最近祖先」而非「任意祖先」，避免把「已回选目录内部更高一层的
+    // 子孙 include」误当成新的回选（那是冗余项，应被吸收）。
     const keptIncludes: string[] = rawIncludes.filter((item: string, index: number) => {
-      const coveredByAncestor: boolean = rawIncludes.some((other: string, otherIndex: number) =>
-        otherIndex !== index && SelectionModel.isStrictlyUnder(item, other));
-      if (!coveredByAncestor) {
+      let nearestAncestor: string = '';
+      for (let i: number = 0; i < rawIncludes.length; i++) {
+        if (i === index) {
+          continue;
+        }
+        const other: string = rawIncludes[i];
+        if (SelectionModel.isStrictlyUnder(item, other) && other.length > nearestAncestor.length) {
+          nearestAncestor = other;
+        }
+      }
+      if (nearestAncestor.length === 0) {
         return true;
       }
-      // 被祖先覆盖，但仍需保留的唯一情形：它落在某个排除项之下。
-      // 那是「从已排除的目录里要回一个子目录」，删掉会让用户的勾选无声消失。
-      return rawExcludes.some((blocked: string) =>
-        SelectionModel.isStrictlyUnder(item, blocked));
+      return effectiveExcludes.some((blocked: string) =>
+        SelectionModel.isStrictlyUnder(blocked, nearestAncestor) && SelectionModel.isUnder(item, blocked));
     });
 
-    const keptExcludes: string[] = rawExcludes
-      // 同一路径不能既在包含集合又在排除集合：显式勾选优先。
-      // toggle 天然满足这条，但 load 不满足——旧数据、根展开等路径都会带进
-      // 这种自相矛盾的记录，表现为「已选范围」和「已排除」同时列出同一行。
-      .filter((item: string) => keptIncludes.indexOf(item) < 0)
-      .filter((item: string, index: number) =>
-        !rawExcludes.some((other: string, otherIndex: number) =>
-          otherIndex !== index && SelectionModel.isStrictlyUnder(item, other)))
+    // 被祖先 exclude 覆盖的更细排除项是冗余的（最深匹配结果相同），只保留最浅的那条，
+    // 避免「排除 docs」后继续保留 docs/a、docs/b 让排除列表越滚越长。
+    const dedupedExcludes: string[] = effectiveExcludes.filter((item: string, index: number) =>
+      !effectiveExcludes.some((other: string, otherIndex: number) =>
+        otherIndex !== index && SelectionModel.isStrictlyUnder(item, other)));
+
+    const keptExcludes: string[] = dedupedExcludes
       .filter((item: string) => {
         for (const includePath of keptIncludes) {
           // 排除项要么落在某个包含根内，要么内部又包含了更深的根（挖洞），否则无意义。
@@ -175,7 +202,7 @@ export class SelectionModel {
     const out: string[] = [];
     for (const inc of this.includes) {
       for (const seg of SelectionModel.relativeSegments(inc, rootPath)) {
-        const lower: string = seg.toLowerCase();
+        const lower: string = asciiLowerCase(seg);
         if (!seen.has(lower)) {
           seen.add(lower);
           out.push(seg);
@@ -196,7 +223,7 @@ export class SelectionModel {
     const blockedLower: Set<string> = new Set<string>();
     for (const name of excludedNames) {
       if (name.length > 0) {
-        blockedLower.add(name.toLowerCase());
+        blockedLower.add(asciiLowerCase(name));
       }
     }
     if (blockedLower.size === 0) {
@@ -204,7 +231,7 @@ export class SelectionModel {
     }
     const hitsBlocked = (p: string): boolean => {
       const segs: string[] = SelectionModel.relativeSegments(p, rootPath);
-      return segs.some((s: string): boolean => blockedLower.has(s.toLowerCase()));
+      return segs.some((s: string): boolean => blockedLower.has(asciiLowerCase(s)));
     };
     this.includes = this.includes.filter((p: string): boolean => !hitsBlocked(p));
     this.excludes = this.excludes.filter((p: string): boolean => !hitsBlocked(p));

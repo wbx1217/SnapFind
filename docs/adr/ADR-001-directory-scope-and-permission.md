@@ -31,19 +31,21 @@ V1 只扫桌面/文档/下载三个公共目录，启动时需分别申请三个
 
 ## 落地实现
 
-- 授权层：`data/service/RootAuthService`（Picker + persistPermission + activatePermission + URI→path）
+- 授权层：`data/service/RootAuthService`（Picker + persistPermission + activatePermission + URI→path；优先申请 `READ_MODE | WRITE_MODE`，失败降级 `READ_MODE`，冷启动 `activate` 同样先 RW 后 RO；写权限用于「移入回收站」等用户主动文件操作）
 - 持久化：`data/repository/RootAuthStore`（Preferences 存 uri/path/label，不存任何文件内容）
 - 目录派生：`data/repository/ScanRootRepository`（授权根 + `Desktop`/`Documents`/`Download`）
-- 领域编排：`domain/ScanRootManager`（冷启动激活、授权、撤销、勾选状态）
+- 服务编排：`data/service/ScanRootManager`（冷启动激活、授权、勾选状态与扫描配置；2026-12-17 从 `domain/` 迁至 `data/service/`，因为其依赖 `@kit.*` 与 data 层，不放纯逻辑目录；纯规则留在 `domain/` 的 `SelectionModel` / `ExcludePolicy` / `RootExpansion` / `ScanConfig`）
 - 已删除：`PermissionService`、三权限声明与对应 reason 资源、诊断探针页与 `probeReaddir`
 
 ## 后果
 
-- 正面：启动一次授权即可，上架权限面从 3 个目录权限 + 1 个持久化权限缩到**只有 `FILE_ACCESS_PERSIST`**；目录范围不再受三个公共目录限制。
-- 负面 / 演进状态（2026-12-06 更新）：
+- 正面：启动一次授权即可，上架权限面从 3 个目录权限 + 1 个持久化权限缩到**只有 `FILE_ACCESS_PERSIST` + `WINDOW_TOPMOST`**（后者为全局快搜悬浮窗置顶所需，`normal` 级别，见 `docs/SPEC-QUICK-LAUNCHER.md`）；目录范围不再受三个公共目录限制。
+- 负面 / 演进状态（2026-12-17 复核更新）：
   - 任意层级子目录树勾选**已落地**（见 ADR-002 与 `DirectoryScopeSheet.ets`）。
-  - 授权失效（用户删除目录/系统清理）尚无 UI 提示，当前 Rust 静默跳过。
-  - 撤销授权入口暂未暴露到 UI，`ScanRootManager.revoke()` 已精简移除（底层 `RootAuthService.release()` 保留备选）。
+  - **撤销授权入口已落地**：`DirectoryScopeSheet` 顶栏提供低存在感「撤销目录授权」文字操作 + 二次确认（提示将清空索引范围与本地授权记录）；确认后调用 `SearchViewModel.revokeAuthorization() → ScanRootManager.revoke()`。撤销语义（2026-12-17 复审修正）：`RootAuthService.release()` 对 **RW 与 RO 两条策略都调用 `fileShare.revokePermission`**（任一失败也继续处理另一条；`deactivatePermission` 两条仅作 best-effort），随后用 `checkPersistentPermission([rw, ro])` 核实系统持久化状态；只有两条都确认撤销/不存在才返回 `true`（查询不可用时退回「两条 `revokePermission` 都成功」的保守判据，否则 `false`）。`RootAuthStore.clear(): Promise<boolean>` 在 delete/flush 失败时返回 `false`，不再静默 resolve。`ScanRootManager.revoke(): Promise<boolean>`：① OS 撤销未确认/失败 → **保持全部本地状态（授权、勾选范围、排除规则与本地记录）不变**，返回 `false` 供 UI 提示重试；② OS 已确认撤销但本地记录清空失败 → 立即清空内存授权/范围（OS 授权已不存在，不能继续显示可用），返回 `false` 让 UI 明确警告，下次启动不会恢复授权；③ OS 撤销成功且本地记录清空成功 → 清空内存并返回 `true`。`SearchViewModel.revokeAuthorization()` 无论返回值如何都会 `syncSelection()` + `applyScanConfig(false)`，清空结果并提交空索引，让 UI/引擎/Treemap 同步到未授权状态；之后可随时重新授权个人目录（`ScanRootManager.authorize()`）。
+  - **授权失效区分两类**：`RootAuthService.activate()` 返回 `active`（含 `rw`/`ro` 模式）/ `revoked`（永久错误码：清陈旧授权记录并提示重新授权）/ `transient_error`（系统服务瞬时失败：**保留**原授权与范围，只提示稍后重试，绝不误清）。目录读取/保存失败在范围抽屉展示错误条；Rust 对不可读根/目录不再当作空目录，而是保留旧子树或报错并在 `EngineStatus.error/failedCount` 暴露。
+  - **只读回退与重新授权**：首次/冷启动优先申请 RW，失败降级 RO；主工作台在只读模式下删除返回 `no_permission` 后会引导重新走 Picker 获取写权限（`SearchViewModel.reauthorizeForWrite() → ScanRootManager.authorize()`，以实际授权模式提示；仍为 RO 时如实提示失败）；全局快搜遇到只读授权仅 toast「缺少写入权限」，不拉起 Picker（需回主工作台重新授权）；实际是否 RW 由 `RootAuthService` 记录的授权模式判定，移入回收站失败时如实提示。
+  - 权限适用性边界：`FILE_ACCESS_PERSIST` 仅持久化用户通过 Picker 授权的个人目录子树；应用不申请公共目录 READ_WRITE 三权限。
 - 追问结论：架构底座（rkyv/双缓冲/分页）本轮不动；本 ADR 只解决目录范围与授权。
 
 ## 关联

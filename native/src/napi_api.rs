@@ -6,6 +6,7 @@ use crate::treemap::{self, Metric, TopItem, TreemapResult};
 use napi_derive_ohos::napi;
 use napi_ohos::bindgen_prelude::*;
 use std::path::{Component, Path};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, OnceLock};
 
 const MAX_ROOTS: usize = 256;
@@ -32,18 +33,65 @@ fn sanitize_abs_paths(paths: Vec<String>, max_count: usize) -> Vec<String> {
         .collect()
 }
 
-fn sanitize_exclude_names(names: Vec<String>) -> Vec<String> {
-    names
-        .into_iter()
-        .filter(|n| {
-            !n.is_empty()
-                && n.len() <= MAX_NAME_LEN
-                && !n.contains('\0')
-                && !n.contains('/')
-                && !n.contains('\\')
-        })
-        .take(MAX_EXCLUDES)
-        .collect()
+/// 校验排除名单（P3-13）：超过上限或非法名字必须显式抛错，绝不静默丢弃后让 UI 误以为“已生效”。
+///
+/// 选择与前端对齐的限制：最多 `MAX_EXCLUDES` = 1024 个名字；单个名字 UTF-8 字节数
+/// <= `MAX_NAME_LEN` = 512；名字必须是非空单段目录名（不含 `/`、`\`、NUL）。
+fn validate_exclude_names(names: Vec<String>) -> Result<Vec<String>> {
+    if names.len() > MAX_EXCLUDES {
+        return Err(Error::from_reason(format!(
+            "exclude names limit exceeded: {} names (max {})",
+            names.len(),
+            MAX_EXCLUDES
+        )));
+    }
+    let mut out = Vec::with_capacity(names.len());
+    for name in names {
+        if name.is_empty() {
+            return Err(Error::from_reason(
+                "exclude name must not be empty",
+            ));
+        }
+        if name.len() > MAX_NAME_LEN {
+            return Err(Error::from_reason(format!(
+                "exclude name too long: {} bytes (max {} bytes)",
+                name.len(),
+                MAX_NAME_LEN
+            )));
+        }
+        if name.contains('\0') || name.contains('/') || name.contains('\\') {
+            return Err(Error::from_reason(
+                "exclude name must be a single directory name without path separators",
+            ));
+        }
+        out.push(name);
+    }
+    Ok(out)
+}
+
+/// 把 panic 负载转成可读文本（用于 JS 错误消息，不让 unwind 跨 FFI）。
+fn panic_payload_text(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unknown panic".to_string()
+    }
+}
+
+/// Task::compute / resolve 的 panic 边界：panic 转成 napi Error（Promise 拒绝 / JS 异常）。
+/// 同步 `#[napi]` 导出使用宏提供的 `#[napi(catch_unwind)]`。
+fn guard_panic<T>(f: impl FnOnce() -> T) -> Result<T> {
+    match catch_unwind(AssertUnwindSafe(f)) {
+        Ok(v) => Ok(v),
+        Err(payload) => {
+            let detail = panic_payload_text(payload.as_ref());
+            // 不记录可能含用户路径的 panic 细节；只记录事件与本机日志脱敏。
+            crate::log_warn!("native task panicked");
+            Err(Error::from_reason(format!("native panic: {detail}")))
+        }
+    }
 }
 
 fn truncate_str_utf8(s: &str, max_bytes: usize) -> &str {
@@ -130,6 +178,11 @@ pub struct JsEngineStatus {
     /// Rust 侧就是 u32，与 JS number 一一对应，不做跨语言截断。
     pub revision: u32,
     pub roots: Vec<String>,
+    /// 最近一次扫描的错误摘要：成功为空串；部分失败以 `partial scan: ` 开头；
+    /// 全部根不可读（旧 store 保留、revision 不推进）以 `all roots failed: ` 开头。
+    pub error: String,
+    /// 最近一次扫描的失败计数（目录读取失败 + 根不可读 + 文件 stat 失败）；成功为 0。
+    pub failed_count: u32,
 }
 
 /// 目录树节点：命中黑名单的目录由界面置灰，不可勾选。
@@ -150,6 +203,8 @@ pub struct JsFileMeta {
     pub verified: bool,
     /// 本代尝试过但失败（与 `verified` 互斥）；UI 据此显示占位符而非旧值。
     pub failed: bool,
+    /// 条目在磁盘上已不存在（ENOENT）。文件：摘除该行；目录：整棵子树应本地移除。
+    pub not_found: bool,
 }
 
 /// 画布逻辑尺寸上限：防止异常入参造成超大分配。
@@ -305,7 +360,7 @@ fn to_js_treemap(result: TreemapResult) -> JsTreemapResult {
 }
 
 /// 空间分布：单次同步调用返回可见瓦片与摘要。所有 u64 字节数走十进制字符串。
-#[napi(js_name = "computeTreemap")]
+#[napi(js_name = "computeTreemap", catch_unwind)]
 pub fn compute_treemap(
     root_path: String,
     width: f64,
@@ -343,7 +398,7 @@ fn start_scan(
         None => None,
     };
     let roots = sanitize_abs_paths(roots, MAX_ROOTS);
-    let exclude_names = sanitize_exclude_names(exclude_names);
+    let exclude_names = validate_exclude_names(exclude_names)?;
     let exclude_paths = sanitize_abs_paths(exclude_paths, MAX_EXCLUDES);
 
     let engine = engine();
@@ -365,7 +420,7 @@ fn start_scan(
 /// `cache_dir` 是应用沙箱的缓存目录（**不能是 hmdfs 路径**）：
 /// 快照读写放在这里，冷启动能从 6.4s 降到约 200ms。
 /// 传空串等价于不启用快照，功能不受影响，只是每次都要重新遍历。
-#[napi(js_name = "initEngine")]
+#[napi(js_name = "initEngine", catch_unwind)]
 pub fn init_engine(
     roots: Vec<String>,
     exclude_names: Vec<String>,
@@ -386,25 +441,25 @@ pub fn init_engine(
     )
 }
 
-#[napi(js_name = "recordVisit")]
+#[napi(js_name = "recordVisit", catch_unwind)]
 pub fn record_visit(path: String, is_dir: bool) {
     if is_valid_abs_path(&path) {
         engine().clone().record_visit(&path, is_dir);
     }
 }
 
-#[napi(js_name = "setFrecencyEnabled")]
+#[napi(js_name = "setFrecencyEnabled", catch_unwind)]
 pub fn set_frecency_enabled(enabled: bool) {
     engine().clone().set_frecency_enabled(enabled);
 }
 
-#[napi(js_name = "clearFrecency")]
+#[napi(js_name = "clearFrecency", catch_unwind)]
 pub fn clear_frecency() {
     engine().clone().clear_frecency();
 }
 
 /// 主动通知索引层某文件或目录已被移至回收站/删除，立即从搜索与空间分布中隐藏。
-#[napi(js_name = "removeIndexedPath")]
+#[napi(js_name = "removeIndexedPath", catch_unwind)]
 pub fn remove_indexed_path(path: String, is_dir: bool) {
     if is_valid_abs_path(&path) {
         engine().remove_indexed_path(&path, is_dir);
@@ -412,12 +467,12 @@ pub fn remove_indexed_path(path: String, is_dir: bool) {
 }
 
 /// 后台常驻托盘闲置时触发：通知 OS 回收只读 `mmap` 干净页，显著降低后台 RSS。
-#[napi(js_name = "trimMemory")]
+#[napi(js_name = "trimMemory", catch_unwind)]
 pub fn trim_memory() {
     engine().trim_memory();
 }
 
-#[napi(js_name = "updateScanRoots")]
+#[napi(js_name = "updateScanRoots", catch_unwind)]
 pub fn update_scan_roots(
     roots: Vec<String>,
     exclude_names: Vec<String>,
@@ -436,26 +491,37 @@ pub fn update_scan_roots(
 /// 应用退到后台时调用：把索引落盘，保证下次冷启动能秒开。
 ///
 /// 尽力而为：失败只记日志，不向上抛错 —— 存不下来不影响任何功能。
-#[napi(js_name = "flushSnapshot")]
+#[napi(js_name = "flushSnapshot", catch_unwind)]
 pub fn flush_snapshot() {
     engine().flush_snapshot_sync();
 }
 
 /// 懒加载目录树：只列一层子目录，blocked 已合并内置名单与用户名单。
-#[napi(js_name = "listSubdirs")]
-pub fn list_subdirs(path: String, limit: u32, exclude_names: Vec<String>) -> Vec<JsDirNode> {
+///
+/// 读目录失败（权限/IO/路径不存在）会抛出 JS 错误，让 UI 能区分“读取失败”与“空目录”。
+#[napi(js_name = "listSubdirs", catch_unwind)]
+pub fn list_subdirs(
+    path: String,
+    limit: u32,
+    exclude_names: Vec<String>,
+) -> Result<Vec<JsDirNode>> {
     if !is_valid_abs_path(&path) {
-        return Vec::new();
+        return Err(Error::from_reason("invalid path"));
     }
     let limit = (limit as usize).min(crate::tree::MAX_TREE_LIMIT);
-    let exclude_names = sanitize_exclude_names(exclude_names);
-    crate::tree::list_subdirs(&path, limit, &exclude_names)
+    let exclude_names = validate_exclude_names(exclude_names)?;
+    // 先真实探测可读性（tree::list_subdirs 为兼容旧调用仍把读失败当空）；
+    // 在 N-API 边界把失败显式抛出，避免 UI 把错误目录显示为“空目录”。
+    std::fs::read_dir(&path).map_err(|e| {
+        Error::from_reason(format!("listSubdirs failed: {:?}", e.kind()))
+    })?;
+    Ok(crate::tree::list_subdirs(&path, limit, &exclude_names)
         .into_iter()
         .map(|node| JsDirNode {
             name: node.name,
             blocked: node.blocked,
         })
-        .collect()
+        .collect())
 }
 
 /// 后缀白名单归一化。**放在跨语言边界上，不依赖调用方守约。**
@@ -540,7 +606,7 @@ fn build_js_search_result(
     }
 }
 
-#[napi(js_name = "search")]
+#[napi(js_name = "search", catch_unwind)]
 pub fn search(
     query: String,
     type_mask: u32,
@@ -578,6 +644,8 @@ pub struct SearchTask {
     mode: SearchMode,
     utc_offset_sec: i64,
     seq: u32,
+    /// 取消泳道：0 = 主窗，1 = 快搜。
+    lane: u32,
 }
 
 #[napi]
@@ -586,25 +654,28 @@ impl Task for SearchTask {
     type JsValue = JsSearchResult;
 
     fn compute(&mut self) -> Result<Self::Output> {
-        let query_str = truncate_str_utf8(&self.query, MAX_QUERY_LEN);
-        Ok(engine().search_with_seq(
-            query_str,
-            self.type_mask,
-            self.limit,
-            self.spec,
-            &self.exts,
-            self.mode,
-            self.utc_offset_sec,
-            (self.seq > 0).then_some(u64::from(self.seq)),
-        ))
+        guard_panic(|| {
+            let query_str = truncate_str_utf8(&self.query, MAX_QUERY_LEN);
+            engine().search_with_seq_lane(
+                query_str,
+                self.type_mask,
+                self.limit,
+                self.spec,
+                &self.exts,
+                self.mode,
+                self.utc_offset_sec,
+                (self.seq > 0).then_some(u64::from(self.seq)),
+                self.lane,
+            )
+        })
     }
 
     fn resolve(&mut self, _env: Env, output: Self::Output) -> Result<Self::JsValue> {
-        Ok(build_js_search_result(output.0, output.1, self.seq))
+        guard_panic(|| build_js_search_result(output.0, output.1, self.seq))
     }
 }
 
-#[napi(js_name = "searchAsync")]
+#[napi(js_name = "searchAsync", catch_unwind)]
 #[allow(clippy::too_many_arguments)]
 pub fn search_async(
     query: String,
@@ -616,10 +687,12 @@ pub fn search_async(
     mode: Option<u32>,
     utc_offset_sec: Option<i32>,
     search_seq: Option<u32>,
-) -> AsyncTask<SearchTask> {
+    search_lane: Option<u32>,
+) -> Result<AsyncTask<SearchTask>> {
     let seq = search_seq.unwrap_or(0);
+    let lane = crate::engine::normalize_search_lane(search_lane.unwrap_or(0)) as u32;
     if seq > 0 {
-        engine().bump_search_seq(u64::from(seq));
+        engine().bump_search_seq(lane, u64::from(seq));
     }
     let task = SearchTask {
         query,
@@ -630,8 +703,9 @@ pub fn search_async(
         mode: SearchMode::from_u32(mode.unwrap_or(0)),
         utc_offset_sec: i64::from(utc_offset_sec.unwrap_or(0)),
         seq,
+        lane,
     };
-    AsyncTask::new(task)
+    Ok(AsyncTask::new(task))
 }
 
 pub struct RefreshDirTask {
@@ -644,27 +718,29 @@ impl Task for RefreshDirTask {
     type JsValue = bool;
 
     fn compute(&mut self) -> Result<Self::Output> {
-        if !is_valid_abs_path(&self.dir_path) {
-            return Ok(false);
-        }
-        Ok(engine().refresh_dir(&self.dir_path))
+        guard_panic(|| {
+            if !is_valid_abs_path(&self.dir_path) {
+                return false;
+            }
+            engine().refresh_dir(&self.dir_path)
+        })
     }
 
     fn resolve(&mut self, _env: Env, output: Self::Output) -> Result<Self::JsValue> {
-        Ok(output)
+        guard_panic(|| output)
     }
 }
 
-#[napi(js_name = "refreshDir")]
-pub fn refresh_dir(dir_path: String) -> AsyncTask<RefreshDirTask> {
-    AsyncTask::new(RefreshDirTask { dir_path })
+#[napi(js_name = "refreshDir", catch_unwind)]
+pub fn refresh_dir(dir_path: String) -> Result<AsyncTask<RefreshDirTask>> {
+    Ok(AsyncTask::new(RefreshDirTask { dir_path }))
 }
 
 /// 视口水合：同步为指定 path 补齐 size/mtime。上限 64 条。
 ///
 /// 同步而非回调：64 条 × 136µs ≈ 8.7ms，在帧预算内；且没有「回调回来时
 /// 列表已经变了」的竞态，UI 只需按 path 写回。
-#[napi(js_name = "hydratePaths")]
+#[napi(js_name = "hydratePaths", catch_unwind)]
 pub fn hydrate_paths(mut paths: Vec<String>) -> Vec<JsFileMeta> {
     paths.truncate(crate::hydrate::HYDRATE_LIMIT);
     engine()
@@ -676,14 +752,15 @@ pub fn hydrate_paths(mut paths: Vec<String>) -> Vec<JsFileMeta> {
             mtime: h.mtime,
             verified: h.verified,
             failed: h.failed,
+            not_found: h.not_found,
         })
         .collect()
 }
 
 /// 状态一次性取齐：scanning / calibrating / 进度 / count / revision 来自同一快照。
-#[napi(js_name = "getStatus")]
+#[napi(js_name = "getStatus", catch_unwind)]
 pub fn get_status() -> JsEngineStatus {
-    let (snapshot, roots) = engine().status();
+    let (snapshot, roots, error) = engine().status();
     JsEngineStatus {
         scanning: snapshot.scanning,
         calibrating: snapshot.calibrating,
@@ -692,6 +769,8 @@ pub fn get_status() -> JsEngineStatus {
         count: u32::try_from(snapshot.count).unwrap_or(u32::MAX),
         revision: snapshot.revision,
         roots,
+        error,
+        failed_count: snapshot.failed_count,
     }
 }
 
@@ -776,5 +855,53 @@ mod tests {
         assert_eq!(safe_dimensions(f64::INFINITY, 100.0), None);
         assert_eq!(safe_dimensions(20_000.0, 10.0), Some((16_384.0, 10.0)));
         assert_eq!(safe_dimensions(320.0, 240.0), Some((320.0, 240.0)));
+    }
+
+    /// P3-13：排除名单越界/非法必须显式报错（不再静默丢弃）；恰好上限必须通过。
+    #[test]
+    fn exclude_names_are_rejected_instead_of_silently_dropped() {
+        use super::{validate_exclude_names, MAX_EXCLUDES, MAX_NAME_LEN};
+
+        assert_eq!(
+            validate_exclude_names(vec!["node_modules".to_string(), "我的缓存".to_string()]).unwrap(),
+            vec!["node_modules".to_string(), "我的缓存".to_string()]
+        );
+        let too_many: Vec<String> = (0..=MAX_EXCLUDES).map(|i| format!("n{i}")).collect();
+        let err = validate_exclude_names(too_many).unwrap_err();
+        assert!(
+            err.reason.contains("exclude names limit exceeded"),
+            "unexpected: {}",
+            err.reason
+        );
+        let too_long = "a".repeat(MAX_NAME_LEN + 1);
+        let err = validate_exclude_names(vec![too_long]).unwrap_err();
+        assert!(err.reason.contains("exclude name too long"), "unexpected: {}", err.reason);
+        for bad in ["", "a/b", "a\\b", "a\0b"] {
+            assert!(validate_exclude_names(vec![bad.to_string()]).is_err(), "{bad:?} must be rejected");
+        }
+        let exact_max: Vec<String> = (0..MAX_EXCLUDES).map(|i| format!("n{i}")).collect();
+        assert_eq!(validate_exclude_names(exact_max).unwrap().len(), MAX_EXCLUDES);
+        let exact_len = "a".repeat(MAX_NAME_LEN);
+        assert!(validate_exclude_names(vec![exact_len]).is_ok());
+    }
+
+    #[test]
+    fn search_lane_normalization_maps_only_one_to_quick() {
+        use crate::engine::normalize_search_lane;
+        assert_eq!(normalize_search_lane(0), 0);
+        assert_eq!(normalize_search_lane(1), 1);
+        assert_eq!(normalize_search_lane(2), 0);
+        assert_eq!(normalize_search_lane(u32::MAX), 0);
+    }
+
+    /// P1-14：Task/导出边界把 panic 转成 napi Error，绝不 unwind 穿过 FFI。
+    #[test]
+    fn guard_panic_converts_panic_into_error() {
+        use super::guard_panic;
+        assert_eq!(guard_panic(|| 42u32).unwrap(), 42);
+        let err = guard_panic(|| -> u32 { panic!("boom-&str") }).unwrap_err();
+        assert!(err.reason.contains("native panic: boom-&str"), "{}", err.reason);
+        let err = guard_panic(|| -> u32 { panic!("boom-string {}", 7) }).unwrap_err();
+        assert!(err.reason.contains("native panic: boom-string 7"), "{}", err.reason);
     }
 }

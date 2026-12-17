@@ -1,7 +1,8 @@
 import {
-  buildBreadcrumbs, clampView, easeInOutCubic, easeOutCubic, findDeepestDirTile, hitTestTile,
-  lerpRect, lerpView, normalizeWheelSteps, parentPathOf, screenToBase, shouldDrillByCoverage,
-  shouldDrillThrough, shouldStepBack, tileMatchesQuery, viewFromRect, zoomAt
+  buildBreadcrumbs, chooseTreemapFallbackRoot, clampCameraForViewport, clampView, containingScanRoot,
+  easeInOutCubic, easeOutCubic, findDeepestDirTile, hitTestTile,
+  lerpRect, lerpView, normalizeWheelSteps, parentPathOf, pathWithinRoots, screenToBase,
+  shouldDrillByCoverage, shouldDrillThrough, shouldStepBack, tileMatchesQuery, viewFromRect, zoomAt
 } from '../.build/domain/TreemapViewport.ts';
 import type { TreemapTileView, ViewTransform } from '../.build/domain/TreemapViewport.ts';
 import { describe, it, expect } from '../harness.ts';
@@ -223,5 +224,87 @@ describe('TreemapViewport / M4 动效与滚轮', () => {
     expect(parentPathOf('/u/Documents/2026/报告', ['/u/Documents'])).assertEqual('/u/Documents/2026');
     expect(parentPathOf('/a', ['/a'])).assertEqual('');
     expect(parentPathOf('', [])).assertEqual('');
+  });
+});
+
+describe('TreemapViewport / 视口变化成对夹紧相机（P2-24）', () => {
+  it('窗口缩小后 view 与 target 的 origin 都被夹入新可见范围', () => {
+    const view: ViewTransform = { scale: 2, ox: 300, oy: 200 };
+    const target: ViewTransform = { scale: 1.5, ox: 150, oy: 120 };
+    const pair = clampCameraForViewport(view, target, 400, 300, 8);
+    expect(pair.view.scale).assertEqual(2);
+    expect(pair.view.ox).assertEqual(200); // 400 - 400/2
+    expect(pair.view.oy).assertEqual(150); // 300 - 300/2
+    expect(pair.target.scale).assertEqual(1.5);
+    // 400 - 400/1.5 = 133.333...
+    expect(Math.abs(pair.target.ox - 400 / 3) < 1e-9).assertTrue();
+    expect(pair.target.oy).assertEqual(100); // 300 - 300/1.5
+    // 不修改入参
+    expect(view.ox).assertEqual(300);
+    expect(view.oy).assertEqual(200);
+    expect(target.ox).assertEqual(150);
+    expect(target.oy).assertEqual(120);
+  });
+
+  it('scale 低于 1 或 origin 为负时归位到 1 / 0', () => {
+    const pair = clampCameraForViewport(
+      { scale: 0.4, ox: -5, oy: -9 },
+      { scale: 0.2, ox: 9, oy: 9 },
+      400, 300, 8
+    );
+    expect(pair.view.scale).assertEqual(1);
+    expect(pair.view.ox).assertEqual(0);
+    expect(pair.view.oy).assertEqual(0);
+    expect(pair.target.scale).assertEqual(1);
+    expect(pair.target.ox).assertEqual(0);
+    expect(pair.target.oy).assertEqual(0);
+  });
+
+  it('放大态 origin 不超过新视口的 maxOx / maxOy', () => {
+    const pair = clampCameraForViewport(
+      { scale: 4, ox: 9999, oy: 9999 },
+      { scale: 2, ox: 9999, oy: 9999 },
+      400, 300, 8
+    );
+    expect(pair.view.ox).assertEqual(300); // 400 - 400/4
+    expect(pair.view.oy).assertEqual(225); // 300 - 300/4
+    expect(pair.target.ox).assertEqual(200); // 400 - 400/2
+    expect(pair.target.oy).assertEqual(150); // 300 - 300/2
+  });
+});
+
+describe('TreemapViewport / 范围变化后的根回退（P2-07）', () => {
+  it('pathWithinRoots 按路径段边界判断归属，空路径恒为虚拟根', () => {
+    expect(pathWithinRoots('', [])).assertTrue();
+    expect(pathWithinRoots('', ['/u/Documents'])).assertTrue();
+    expect(pathWithinRoots('/u/Documents', ['/u/Documents'])).assertTrue();
+    expect(pathWithinRoots('/u/Documents/2026/报告', ['/u/Documents'])).assertTrue();
+    expect(pathWithinRoots('/u/Documents/', ['/u/Documents'])).assertTrue();
+    expect(pathWithinRoots('/u/DocumentsX', ['/u/Documents'])).assertFalse();
+    expect(pathWithinRoots('/u/Desktop', ['/u/Documents'])).assertFalse();
+    expect(pathWithinRoots('/u/Ärger', ['/u/Ärger'])).assertTrue();
+  });
+
+  it('containingScanRoot 取最长前缀根；无匹配返回空串', () => {
+    expect(containingScanRoot('/u/Documents/2026', ['/u', '/u/Documents'])).assertEqual('/u/Documents');
+    expect(containingScanRoot('/u/Documents', ['/u', '/u/Documents'])).assertEqual('/u/Documents');
+    expect(containingScanRoot('/u/DocumentsX', ['/u', '/u/Documents'])).assertEqual('/u');
+    expect(containingScanRoot('/u/Desktop', ['/u', '/u/Documents'])).assertEqual('/u');
+    expect(containingScanRoot('/other/file', ['/u'])).assertEqual('');
+    expect(containingScanRoot('', ['/u'])).assertEqual('');
+  });
+
+  it('chooseTreemapFallbackRoot：范围缩小回退全部目录，下钻目录被删回退所属扫描根', () => {
+    const roots = ['/u', '/u/Documents'];
+    expect(chooseTreemapFallbackRoot('', roots, false)).assertEqual('');
+    expect(chooseTreemapFallbackRoot('/u/Documents/2026', roots, false)).assertEqual('/u/Documents/2026');
+    // 下钻目录已不在扫描范围 / 范围被清空 → 回退「全部目录」
+    expect(chooseTreemapFallbackRoot('/u/Downloads', ['/u/Documents'], false)).assertEqual('');
+    expect(chooseTreemapFallbackRoot('/u/Documents', [], false)).assertEqual('');
+    // 下钻目录在范围内但结果为空（被删/清空）→ 回退所属扫描根
+    expect(chooseTreemapFallbackRoot('/u/Documents/2026', roots, true)).assertEqual('/u/Documents');
+    // 当前根本身就是扫描根且合法为空 → 保留，不反复回退
+    expect(chooseTreemapFallbackRoot('/u/Documents', roots, true)).assertEqual('/u/Documents');
+    expect(chooseTreemapFallbackRoot('/u', roots, true)).assertEqual('/u');
   });
 });

@@ -16,6 +16,17 @@ struct IndexData {
     scanning: bool,
     calibrating: bool,
     meta_total: usize,
+    /// 最近一次扫描的错误摘要（空串 = 无错误）；`all roots failed: ...` / `partial scan: ...`。
+    error: String,
+    /// 最近一次扫描的失败计数（目录读取失败 + root 不可读 + stat 失败）。
+    failed_count: u32,
+    /// 是否发生过非 NotFound 的目录读取失败（此状态下禁止写快照，避免不完整索引覆盖好快照）。
+    walk_degraded: bool,
+    /// 当前 `store` 所对应扫描配置的指纹（0 = 未知/测试手工提交）。
+    ///
+    /// 与 `store` 放在同一把写锁内，保证快照落盘时取到的 `(store, config_hash)`
+    /// 永远来自同一次提交/恢复；绝不能把旧 store 与待提交的新配置配对。
+    config_hash: u64,
 }
 
 /// 一批扫描的变更统计，用于日志与决定是否推进 revision。
@@ -42,6 +53,7 @@ pub struct IndexSnapshot {
     pub meta_total: usize,
     pub count: usize,
     pub revision: u32,
+    pub failed_count: u32,
 }
 
 /// 纯内存索引门面：持有不可变 `Arc<IndexStore>` 快照与代际门禁。
@@ -66,6 +78,10 @@ impl FileIndex {
                 scanning: false,
                 calibrating: false,
                 meta_total: 0,
+                error: String::new(),
+                failed_count: 0,
+                walk_degraded: false,
+                config_hash: 0,
             }),
             gen_atomic: AtomicU64::new(0),
             meta_done: AtomicUsize::new(0),
@@ -113,7 +129,18 @@ impl FileIndex {
             meta_total: data.meta_total,
             count: data.store.len(),
             revision: self.revision.load(Ordering::Relaxed),
+            failed_count: data.failed_count,
         }
+    }
+
+    /// 最近一次扫描的错误摘要（空串 = 无错误）。
+    pub fn error_text(&self) -> String {
+        self.data.read().error.clone()
+    }
+
+    /// 非 NotFound 的目录读取失败是否发生：发生时禁止落盘，避免用不完整快照覆盖好快照。
+    pub fn has_walk_degraded(&self) -> bool {
+        self.data.read().walk_degraded
     }
 
     /// O(1) 取当前不可变存储快照（只做 1 次 `Arc::clone`）。
@@ -131,6 +158,7 @@ impl FileIndex {
             meta_total: data.meta_total,
             count: data.store.len(),
             revision: self.revision.load(Ordering::Relaxed),
+            failed_count: data.failed_count,
         };
         (Arc::clone(&data.store), data.generation, snap)
     }
@@ -139,6 +167,18 @@ impl FileIndex {
     pub fn store_with_gen(&self) -> (Arc<IndexStore>, u64) {
         let data = self.data.read();
         (Arc::clone(&data.store), data.generation)
+    }
+
+    /// 同一次读锁内取当前 store 与其对应的配置指纹（0 = 未知/测试手工提交）。
+    pub fn store_with_config_hash(&self) -> (Arc<IndexStore>, u64) {
+        let data = self.data.read();
+        (Arc::clone(&data.store), data.config_hash)
+    }
+
+    /// 当前 store 对应的配置指纹（0 = 未知/测试手工提交）。
+    #[inline]
+    pub fn store_config_hash(&self) -> u64 {
+        self.data.read().config_hash
     }
 
     /// 开启新一代扫描：在写锁内同时推进代数、置位 `scanning`、复位 `calibrating`。
@@ -151,6 +191,10 @@ impl FileIndex {
         guard.scanning = true;
         guard.calibrating = false;
         guard.meta_total = 0;
+        // 新一代扫描开始时清空上一代的错误/失败计数，避免旧错误污染进行中的新扫描。
+        guard.error.clear();
+        guard.failed_count = 0;
+        guard.walk_degraded = false;
         self.meta_done.store(0, Ordering::Relaxed);
         self.gen_atomic.store(guard.generation, Ordering::Release);
         guard.generation
@@ -171,15 +215,43 @@ impl FileIndex {
         }
     }
 
+    /// 登记本代扫描的健康状态（仅当前代生效）。
+    ///
+    /// - `failed_count`: 失败计数（目录读取 + 根不可读 + stat 失败）
+    /// - `error`: 空串表示成功；`all roots failed: ...` 表示全部根不可读（旧 store 保留）；
+    ///   `partial scan: ...` 表示部分失败（新 store 已提交，或 stat 有失败）
+    /// - `walk_degraded`: 存在非 NotFound 的目录读取失败 → 禁止写快照
+    pub fn report_scan_health(&self, gen: u64, failed_count: u32, error: String, walk_degraded: bool) {
+        let mut guard = self.data.write();
+        if guard.generation == gen {
+            guard.failed_count = failed_count;
+            guard.error = error;
+            guard.walk_degraded = walk_degraded;
+        }
+    }
+
     /// 命名空间阶段提交：原子切换为新的紧凑 `IndexStore`，宣布「索引可搜」并进入后台校准。
     ///
     /// 返回 `Some(Arc<IndexStore>)` 交给阶段 2 直接锁外按目录 `fstatat`；
     /// 返回 `None` 表示已被更新的一代取代。
+    #[allow(dead_code)]
     pub fn commit_namespace(
         &self,
         gen: u64,
         new_store: IndexStore,
         changed: bool,
+    ) -> Option<Arc<IndexStore>> {
+        self.commit_namespace_with_config(gen, new_store, changed, 0)
+    }
+
+    /// 命名空间阶段提交（带配置指纹）：`store` 与 `config_hash` 在同一把写锁内原子发布。
+    /// 扫描/空范围提交必须走这里，保证后续快照落盘永远使用该 store 自己的配置指纹。
+    pub fn commit_namespace_with_config(
+        &self,
+        gen: u64,
+        new_store: IndexStore,
+        changed: bool,
+        config_hash: u64,
     ) -> Option<Arc<IndexStore>> {
         let mut guard = self.data.write();
         if gen != guard.generation {
@@ -188,6 +260,7 @@ impl FileIndex {
         let total = new_store.len();
         let arc = Arc::new(new_store);
         let old_store = std::mem::replace(&mut guard.store, Arc::clone(&arc));
+        guard.config_hash = config_hash;
         let was_empty = old_store.is_empty();
         guard.scanning = false;
         guard.calibrating = total > 0;
@@ -261,13 +334,20 @@ impl FileIndex {
     /// 冷启动从快照恢复条目。所有条目的 `state` 为 0（草稿态）。
     /// 仅当索引仍处于初始空态（未开始扫描/校准且未建立过索引）时才写入，
     /// 防止并发 `start_scan` 时慢速磁盘恢复覆盖已提交的新索引。
+    #[allow(dead_code)]
     pub fn restore(&self, store: IndexStore) -> bool {
+        self.restore_with_config(store, 0)
+    }
+
+    /// 从快照恢复条目并同时记录其对应的配置指纹（同一把写锁内原子发布）。
+    pub fn restore_with_config(&self, store: IndexStore, config_hash: u64) -> bool {
         let store = Arc::new(store);
         let mut guard = self.data.write();
         if !guard.store.is_empty() || guard.scanning || guard.calibrating || guard.generation != 0 {
             return false;
         }
         guard.meta_total = store.len();
+        guard.config_hash = config_hash;
         self.meta_done.store(0, Ordering::Relaxed);
         let old_store = std::mem::replace(&mut guard.store, store);
         self.bump_revision();
@@ -402,5 +482,46 @@ mod tests {
         assert!(index.snapshot().scanning);
         index.abort_generation(g2);
         assert!(!index.snapshot().scanning);
+    }
+
+    /// store 与配置指纹必须原子发布：换代/恢复各自携带自己的 hash，旧代提交不能污染新代。
+    #[test]
+    fn store_config_hash_is_published_atomically_with_store() {
+        let index = FileIndex::new();
+        assert_eq!(index.store_config_hash(), 0);
+
+        let g1 = index.begin_generation();
+        assert!(index
+            .commit_namespace_with_config(g1, make_store(&["/a"]), true, 111)
+            .is_some());
+        let (store, hash) = index.store_with_config_hash();
+        assert_eq!(hash, 111);
+        assert_eq!(store.len(), 1);
+
+        // 旧代提交被拒绝时不得改动当前 store 的 hash。
+        let g2 = index.begin_generation();
+        assert!(index
+            .commit_namespace_with_config(g1, make_store(&["/old"]), true, 999)
+            .is_none());
+        assert_eq!(index.store_config_hash(), 111);
+
+        // 新一代提交在同一把写锁内更新 store 与 hash。
+        assert!(index
+            .commit_namespace_with_config(g2, make_store(&["/b", "/c"]), true, 222)
+            .is_some());
+        let (store2, hash2) = index.store_with_config_hash();
+        assert_eq!(hash2, 222);
+        assert_eq!(store2.len(), 2);
+
+        // 恢复路径同样携带自己的配置指纹。
+        let restored = FileIndex::new();
+        assert!(restored.restore_with_config(make_store(&["/r"]), 333));
+        assert_eq!(restored.store_config_hash(), 333);
+
+        // 热切换为 Mapped 等价 store 时 hash 保持为同一配置。
+        let metas = Arc::clone(&restored.current_store().metas);
+        let mapped_like = make_store(&["/r"]);
+        assert!(restored.swap_mapped_store(&metas, mapped_like));
+        assert_eq!(restored.store_config_hash(), 333);
     }
 }

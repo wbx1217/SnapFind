@@ -255,7 +255,7 @@ export struct ResultRow {
       policy: BlurStyleActivePolicy.ALWAYS_ACTIVE,
     })
     .border({ width: 0.6, color: AppColor.glassBorder })
-    .shadow({ radius: 16, color: 'rgba(15, 23, 42, 0.14)', offsetY: 4 })
+    .shadow({ radius: 16, color: AppColor.sheetShadow, offsetY: 4 })
   }
 
   build() {
@@ -323,11 +323,11 @@ export struct ResultRow {
       })
       .shadow(this.contextMenuFocused ? {
         radius: 12,
-        color: 'rgba(15, 23, 42, 0.08)',
+        color: AppColor.sheetShadow,
         offsetY: 3,
       } : (this.selected ? {
         radius: 6,
-        color: 'rgba(15, 23, 42, 0.045)',
+        color: AppColor.cardShadow,
         offsetY: 1,
       } : {
         radius: 0,
@@ -407,9 +407,10 @@ export struct ResultRow {
       borderRadius: 12,
       aboutToAppear: () => {
         this.activeMenuPath = this.item.path;
-        if (!this.selected) {
-          this.onSelect(false, false);
-        }
+        // P2-21：右键目标一律先收敛为单选，再弹出菜单。此前在已多选行上右键会跳过 onSelect，
+        // 导致菜单“删除/复制路径”只作用于目标项而多选高亮仍保留，菜单与界面语义不一致。
+        // 统一收敛后：菜单动作、删除确认框目标与高亮选区始终是同一项。
+        this.onSelect(false, false);
         this.onContextMenuOpen(this.activeMenuPath);
       },
       aboutToDisappear: () => {

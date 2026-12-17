@@ -30,11 +30,20 @@ export default class EntryAbility extends UIAbility {
       mainWin.setWindowTitle('闪搜');
       QuickLauncherCoordinator.init(this.context, mainWin);
       mainWin.on('windowWillClose', async (): Promise<boolean> => {
-        if (!QuickLauncherCoordinator.isCloseToTrayEnabled()) {
-          return false;
+        // P1-13/P2-17：仅当「关闭主窗隐藏到托盘」开启且托盘真实就绪时才隐藏；
+        // 托盘图标解码失败/注册超时/报错时绝不允许把主窗隐藏成“无入口”的不可见进程，改为正常关闭。
+        if (QuickLauncherCoordinator.canHideMainToTray()) {
+          const hidden: boolean = QuickLauncherCoordinator.hideMainToTray();
+          if (hidden) {
+            return true;
+          }
         }
-        QuickLauncherCoordinator.hideMainToTray();
-        return true;
+        hilog.warn(LOG_DOMAIN, TAG,
+          'main window closes normally: closeToTray=%{public}s trayReady=%{public}s',
+          QuickLauncherCoordinator.isCloseToTrayEnabled() ? 'true' : 'false',
+          QuickLauncherCoordinator.isTrayReady() ? 'true' : 'false');
+        await QuickLauncherCoordinator.cleanupAsync();
+        return false;
       });
     } catch (err) {
       hilog.error(LOG_DOMAIN, TAG, 'mainWindow setup failed: %{public}s', JSON.stringify(err));

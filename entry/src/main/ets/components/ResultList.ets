@@ -4,6 +4,7 @@ import { LOG_DOMAIN, LOG_TAG } from '../common/constants/AppConfig';
 import { KIND_ALL } from '../common/constants/SearchKinds';
 import { AppColor, AppSpace, AppText } from '../common/theme/AppTheme';
 import { ResultItem } from '../data/model/ResultItem';
+import { SimilarListModel } from '../domain/SimilarListModel';
 import { SearchViewModel } from '../viewmodel/SearchViewModel';
 import { ResultRow } from './ResultRow';
 
@@ -19,6 +20,8 @@ const VISIBLE_GUESS: number = 18;
 export struct ResultList {
   @Require @Param vm: SearchViewModel;
   @Require @Param listScroller: Scroller;
+  /** 相似结果独立 List 的 Scroller：键盘选中相似项时只滚动它，避免主列表错位滚动。 */
+  @Require @Param similarScroller: Scroller;
   @Param scrollResetToken: number = 0;
   @Event onRequestAuth: () => void = (): void => {};
   @Event onRowInteract: () => void = (): void => {};
@@ -37,8 +40,28 @@ export struct ResultList {
       const e = err as BusinessError;
       hilog.debug(LOG_DOMAIN, LOG_TAG, `scroll reset skipped: ${e.code}`);
     }
+    try {
+      // 相似结果是独立 List：也回到顶部（未展开/未挂载时忽略异常）。
+      this.similarScroller.scrollToIndex(0);
+    } catch (err) {
+      const e = err as BusinessError;
+      hilog.debug(LOG_DOMAIN, LOG_TAG, `similar scroll reset skipped: ${e.code}`);
+    }
     // 列表已在 index 0 时 scrollToIndex(0) 不会触发 onScrollIndex，这里主动水合新首屏。
     this.vm.hydrateVisible(0, VISIBLE_GUESS);
+    this.vm.hydrateSimilarVisible(0, VISIBLE_GUESS);
+  }
+
+  /** 仅 collapsed/expanded 的「相似结果」折叠头可交互；auto_fallback 是系统自动兜底提示，不响应展开/收起。 */
+  private isSimilarHeaderInteractive(): boolean {
+    return SimilarListModel.isHeaderInteractive(this.vm.similarState);
+  }
+
+  /** 右键菜单关闭后把焦点交还工作台锚点（P1-10）：保证后续 ↑↓/Enter/Space 快捷键继续归属工作台。 */
+  private refocusWorkspaceAfterMenu(): void {
+    setTimeout((): void => {
+      this.onRowInteract();
+    }, 50) as number;
   }
 
   /** 判断第 index 行下方的分割线是否应隐藏：自身或下一行处于选中/悬停/右键聚光灯态时同时消隐。 */
@@ -68,6 +91,9 @@ export struct ResultList {
     if (this.vm.selectedCount === 0) {
       return '尚未选择搜索范围';
     }
+    if (this.vm.searchError.length > 0 && !this.vm.scanning) {
+      return '搜索失败';
+    }
     if (this.hasActiveFilter()) {
       return '没有找到匹配的文件';
     }
@@ -80,6 +106,9 @@ export struct ResultList {
   private emptySubtitle(): string {
     if (this.vm.selectedCount === 0) {
       return '请在右上角「范围」中勾选要索引的个人目录';
+    }
+    if (this.vm.searchError.length > 0 && !this.vm.scanning) {
+      return `搜索出错：${this.vm.searchError}`;
     }
     if (this.vm.hasNonQueryFilters()) {
       const labels = this.vm.activeFilterLabels();
@@ -285,6 +314,26 @@ export struct ResultList {
               this.vm.clearAllFiltersKeepQuery();
             })
           }
+
+          // P3-04：0 命中空态同样提示「元数据校准中」——带 size:/dm: 条件的查询在校准完成前可能暂时无结果。
+          if (this.vm.queryCalibratingHint) {
+            Row({ space: 6 }) {
+              SymbolGlyph($r('sys.symbol.info_circle'))
+                .fontSize(13)
+                .fontColor([AppColor.iconEmphasize])
+              Text('文件大小与修改时间正在后台校准，筛选结果将自动更新…')
+                .fontSize(AppText.caption)
+                .fontColor(AppColor.textSecondary)
+                .maxLines(2)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+            }
+            .constraintSize({ maxWidth: 380 })
+            .padding({ left: 12, right: 12, top: 6, bottom: 6 })
+            .margin({ top: AppSpace.xs })
+            .borderRadius(12)
+            .backgroundColor(AppColor.select)
+            .border({ width: 0.5, color: AppColor.selectBorder })
+          }
         }
         .width('100%')
         .layoutWeight(1)
@@ -351,6 +400,7 @@ export struct ResultList {
                       }, () => {
                         this.contextMenuPath = '';
                       });
+                      this.refocusWorkspaceAfterMenu();
                     },
                     onRequestDelete: (target: ResultItem) => {
                       this.onRequestDelete(target);
@@ -384,9 +434,11 @@ export struct ResultList {
             Divider().strokeWidth(0.5).color(AppColor.divider)
             Row({ space: 8 }) {
               SymbolGlyph(
-                this.vm.similarState === 'expanded' || this.vm.similarState === 'auto_fallback'
-                  ? $r('sys.symbol.chevron_down')
-                  : $r('sys.symbol.chevron_right')
+                !this.isSimilarHeaderInteractive()
+                  ? $r('sys.symbol.info_circle')
+                  : (this.vm.similarState === 'expanded'
+                    ? $r('sys.symbol.chevron_down')
+                    : $r('sys.symbol.chevron_right'))
               )
                 .fontSize(13)
                 .fontColor([AppColor.iconSecondary])
@@ -403,14 +455,27 @@ export struct ResultList {
             .width('100%')
             .height(36)
             .padding({ left: AppSpace.lg, right: AppSpace.lg })
-            .backgroundColor(this.vm.similarFocused ? AppColor.select : Color.Transparent)
+            .backgroundColor(
+              this.vm.similarFocused && this.isSimilarHeaderInteractive() ? AppColor.select : Color.Transparent
+            )
+            .accessibilityText(
+              this.isSimilarHeaderInteractive()
+                ? (this.vm.similarState === 'expanded' ? '收起相似结果' : '展开相似结果')
+                : '相似结果提示，不提供展开或收起'
+            )
+            .hoverEffect(
+              this.isSimilarHeaderInteractive() ? HoverEffect.Highlight : HoverEffect.None
+            )
             .onClick(() => {
+              if (!this.isSimilarHeaderInteractive()) {
+                return;
+              }
               this.onRowInteract();
               this.vm.toggleSimilarSection();
             })
 
-            if (this.vm.similarState === 'expanded' || this.vm.similarState === 'auto_fallback') {
-              List() {
+            if (SimilarListModel.showsSimilarHits(this.vm.similarState, this.vm.similarHits.length)) {
+              List({ scroller: this.similarScroller }) {
                 ForEach(this.vm.similarHits, (simItem: ResultItem, simIdx: number) => {
                   ListItem() {
                     ResultRow({
@@ -434,6 +499,7 @@ export struct ResultList {
                       onContextMenuClose: (path: string) => {
                         if (this.contextMenuPath === path) {
                           this.contextMenuPath = '';
+                          this.refocusWorkspaceAfterMenu();
                         }
                       },
                       onRequestDelete: (target: ResultItem) => {
@@ -447,6 +513,12 @@ export struct ResultList {
               .layoutWeight(this.vm.hits.length === 0 ? 1 : 0)
               .constraintSize(this.vm.hits.length > 0 ? { maxHeight: 240 } : {})
               .padding({ bottom: 4 })
+              .onScrollIndex((start: number, end: number) => {
+                this.vm.hydrateSimilarVisible(start, end);
+              })
+              .onAppear(() => {
+                this.vm.hydrateSimilarVisible(0, VISIBLE_GUESS);
+              })
             }
           }
           .width('100%')

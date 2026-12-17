@@ -66,20 +66,27 @@ export class RootAuthStore {
     return next;
   }
 
-  clear(): Promise<void> {
-    const next: Promise<void> = this.writeChain.then(async (): Promise<void> => {
+  /**
+   * 清空本地授权记录并 flush。返回是否成功：
+   * 撤销授权必须确认本地记录也删除了才算完成（P2-33 复审 P1），
+   * 不能再像旧实现那样 catch 后静默 resolve，让上层误以为已清空、下次启动又读到旧记录。
+   */
+  clear(): Promise<boolean> {
+    const next: Promise<boolean> = this.writeChain.then(async (): Promise<boolean> => {
       try {
         const store: preferences.Preferences = await this.getStore();
         store.deleteSync(KEY_URI);
         store.deleteSync(KEY_PATH);
         store.deleteSync(KEY_LABEL);
         await store.flush();
+        return true;
       } catch (err) {
         const e = err as BusinessError;
         hilog.error(LOG_DOMAIN, LOG_TAG, `auth store clear failed: ${e.code}`);
+        return false;
       }
     });
-    this.writeChain = next;
+    this.writeChain = next.then((): void => {});
     return next;
   }
 }

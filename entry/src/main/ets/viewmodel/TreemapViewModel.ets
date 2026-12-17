@@ -5,8 +5,11 @@ import {
 } from '../common/constants/AppConfig';
 import { KIND_ALL } from '../common/constants/SearchKinds';
 import { TREEMAP_MAX_SCALE } from '../common/constants/AppConfig';
-import { TileRect } from '../domain/TreemapViewport';
+import {
+  chooseTreemapFallbackRoot, pathWithinRoots, TileRect
+} from '../domain/TreemapViewport';
 import { TreemapRepository } from '../data/repository/TreemapRepository';
+import { SearchRepository } from '../data/repository/SearchRepository';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { UIUtils } from '@kit.ArkUI';
 
@@ -60,6 +63,8 @@ export class TreemapViewModel {
   private lastCalibrating: boolean = false;
   /** 引擎索引代次：-1 表示尚未观察过，避免首次轮询误判成「索引刚变化」。 */
   private lastRevision: number = -1;
+  /** 上一次重算时的索引条目数：范围清空/删空时即使 revision 未变也能发现 count→0。 */
+  private lastCount: number = -1;
   private destroyed: boolean = false;
   private inspectorManual: boolean = false;
   private pendingFocusId: string = '';
@@ -77,6 +82,7 @@ export class TreemapViewModel {
     }
     // 重新进入时以当前引擎状态为基线，避免下一次轮询的旧 revision 触发重复重算。
     this.lastRevision = -1;
+    this.lastCount = -1;
     this.recompute(TREEMAP_ANIM_MORPH);
   }
 
@@ -91,6 +97,26 @@ export class TreemapViewModel {
     this.viewportWidth = width;
     this.viewportHeight = height;
     this.scheduleRecompute(TREEMAP_ANIM_MORPH);
+  }
+
+  /**
+   * 立即读取当前引擎状态并强制重算（P2-07 / P2-14）。
+   *
+   * watcher 浅刷新、快搜删除、范围保存/清空后调用；不依赖 500ms 轮询是否仍在运行。
+   * 会按最新 `status.roots` 校验当前下钻根：失效则回退到 `''` 或仍有效的所属扫描根，
+   * 不会停在空白瓦片 + 过期面包屑上。非激活态不跨 NAPI，仅重置基线，等 `setActive(true)` 重算。
+   */
+  refreshNow(): void {
+    if (this.destroyed) {
+      return;
+    }
+    if (!this.active) {
+      this.lastRevision = -1;
+      this.lastCount = -1;
+      return;
+    }
+    this.lastAutoRefreshAt = Date.now();
+    this.recompute(TREEMAP_ANIM_MORPH);
   }
 
   /** 窗口宽度变化只在用户未手动改过详情栏时自动收起/展开。 */
@@ -249,11 +275,14 @@ export class TreemapViewModel {
     }
     const firstObservation: boolean = this.lastRevision < 0;
     const revisionChanged: boolean = !firstObservation && status.revision !== this.lastRevision;
+    const countChanged: boolean = this.lastCount >= 0 && status.count !== this.lastCount;
     this.lastRevision = status.revision;
+    this.lastCount = status.count;
     const calibrating: boolean = status.calibrating;
     const calibrationEnded: boolean = this.lastCalibrating && !calibrating;
     this.lastCalibrating = calibrating;
-    if (revisionChanged || calibrationEnded) {
+    // 首次观察也重算：setActive 时可能视口尚未就绪/状态尚不可读，否则首轮结果可能一直停在旧索引。
+    if (firstObservation || revisionChanged || countChanged || calibrationEnded) {
       this.lastAutoRefreshAt = Date.now();
       this.recompute(TREEMAP_ANIM_MORPH);
       return;
@@ -312,14 +341,43 @@ export class TreemapViewModel {
       return;
     }
     const t0: number = Date.now();
-    const result: TreemapResult = TreemapRepository.computeTreemap(
-      this.currentRootPath,
+    // 重算前读一次同一时刻的引擎状态：既用于更新 revision/count 基线，也用于校验下钻根是否仍在范围内。
+    const status: EngineStatus = SearchRepository.status();
+    const reliable: boolean = status.revision >= 0;
+    const roots: string[] = reliable && status.roots !== undefined && status.roots !== null ? status.roots : [];
+    let targetRoot: string = this.currentRootPath;
+    if (reliable && !pathWithinRoots(targetRoot, roots)) {
+      // 范围缩小 / 当前根被移除 / 全部范围清空：退回「全部目录」，避免请求一个已不存在的节点返回空布局。
+      targetRoot = '';
+    }
+    let result: TreemapResult = TreemapRepository.computeTreemap(
+      targetRoot,
       this.viewportWidth,
       this.viewportHeight,
       this.maxDepth,
       this.metric
     );
+    if (reliable) {
+      // 下钻的子目录被删除/改名/清空：原生返回空布局且 rootPath 仍指向旧路径 → 回退所属扫描根或「全部目录」。
+      const empty: boolean = result.tiles.length === 0 && result.totalFiles === 0 && result.totalBytes === '0';
+      const fallback: string = chooseTreemapFallbackRoot(targetRoot, roots, empty);
+      if (fallback !== targetRoot) {
+        targetRoot = fallback;
+        result = TreemapRepository.computeTreemap(
+          targetRoot,
+          this.viewportWidth,
+          this.viewportHeight,
+          this.maxDepth,
+          this.metric
+        );
+      }
+    }
     const t1: number = Date.now();
+    if (reliable) {
+      this.lastRevision = status.revision;
+      this.lastCount = status.count;
+    }
+    this.lastCalibrating = status.calibrating;
     this.applyResult(result);
     const t2: number = Date.now();
     if (t2 - t0 >= 12) {

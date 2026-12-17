@@ -5,22 +5,30 @@ import { LOG_DOMAIN, LOG_TAG } from '../../common/constants/AppConfig';
 import { SortOrder } from '../../common/constants/SearchKinds';
 import { SearchEngineBridge } from '../native/SearchEngineBridge';
 
-/** 搜索失败时的空结果工厂：每次返回全新对象，防止调用方原地修改数组污染全局兜底值。 */
+/**
+ * 同步 `search` 失败时的兜底空结果工厂：每次返回全新对象，防止调用方原地修改数组污染全局兜底值。
+ *
+ * 注意：异步搜索（`searchAsync`，所有交互路径）失败时**不会**回退到这里 —— 失败必须保持失败，
+ * 交由调用方保留旧结果并提示错误（P2-04）。`calibrating/seq/cancelled` 是 `SearchResult` 的必填字段。
+ */
 function emptyResult(): SearchResult {
   return {
     hits: [],
     totalMatched: 0,
     truncated: false,
     count: 0,
-    scanning: false
+    scanning: false,
+    calibrating: false,
+    seq: 0,
+    cancelled: false
   };
 }
 
 /**
  * 状态读取失败时的兜底值工厂。
  *
- * `revision: -1` 是刻意的：`observeStatus` 识别 `< 0` 跳过异常帧，
- * 避免清零计数或破坏 `lastRevision` 基线。
+ * `revision: -1` 是刻意的：`observeStatus` 识别 `< 0` 为异常帧，累计连续失败后进入错误态并停止轮询，
+ * 避免清零计数或破坏 `lastRevision` 基线（P2-13）。`error/failedCount` 为必填字段。
  */
 function emptyStatus(): EngineStatus {
   return {
@@ -30,7 +38,9 @@ function emptyStatus(): EngineStatus {
     metaTotal: 0,
     count: 0,
     revision: -1,
-    roots: []
+    roots: [],
+    error: '',
+    failedCount: 0
   };
 }
 
@@ -152,10 +162,11 @@ export class SearchRepository {
     order: SortOrder,
     exts: string[],
     mode: number = 0,
-    searchSeq: number = 0
+    searchSeq: number = 0,
+    searchLane: number = 0
   ): Promise<SearchResult> {
+    const utcOffsetSec: number = -new Date().getTimezoneOffset() * 60;
     try {
-      const utcOffsetSec: number = -new Date().getTimezoneOffset() * 60;
       return await SearchEngineBridge.searchAsync(
         query,
         typeMask,
@@ -165,12 +176,19 @@ export class SearchRepository {
         exts,
         mode,
         utcOffsetSec,
-        searchSeq
+        searchSeq,
+        searchLane
       );
     } catch (err) {
       const e = err as BusinessError;
-      hilog.error(LOG_DOMAIN, LOG_TAG, `searchAsync failed: ${e.code}`);
-      return emptyResult();
+      hilog.error(LOG_DOMAIN, LOG_TAG, `searchAsync failed: ${e.code ?? 0} ${e.message ?? ''}`);
+      // P2-04：原生拒绝/异常必须保持失败，绝不伪造一个「成功的空结果」。
+      // 由 SearchViewModel / QuickSearchViewModel 各自 .catch 保留旧命中并提示错误。
+      // ArkTS 限制（arkts-limited-throw）：只能抛出 Error 实例，不能原样抛出 BusinessError/unknown。
+      if (err instanceof Error) {
+        throw err;
+      }
+      throw new Error(`searchAsync failed: ${e.message ?? 'native error'}`);
     }
   }
 

@@ -87,6 +87,8 @@ mod platform {
         eprintln!("[filesearch][WARN] {msg}");
     }
 
+    /// 保留 `error`/`log_error!` 供调用点使用；当前版本暂无调用点，显式豁免 dead_code。
+    #[allow(dead_code)]
     pub fn error(msg: &str) {
         eprintln!("[filesearch][ERROR] {msg}");
     }

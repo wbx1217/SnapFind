@@ -23,3 +23,32 @@ describe('SearchSeqGate / Stale-while-revalidate 序号门禁', () => {
     expect(m2 > m1).assertTrue();
   });
 });
+
+describe('SearchSeqGate / 本地失效推进门禁（P2-03）', () => {
+  it('invalidate 让所有在途响应立即过期，且不改变「未发出请求」的语义', () => {
+    const gate = new SearchSeqGate();
+    const inflight = gate.nextSeq();
+    const invalidated = gate.invalidate();
+    expect(invalidated > inflight).assertTrue();
+    expect(gate.currentSeq()).assertEqual(invalidated);
+    // 在途旧响应即使在 invalidate 之后返回，也不能回填已清空/已删除的数据
+    expect(gate.shouldApply(inflight, false)).assertEqual(false);
+    expect(gate.shouldApply(invalidated, false)).assertTrue();
+
+    const next = gate.nextSeq();
+    expect(next > invalidated).assertTrue();
+    expect(gate.shouldApply(next, false)).assertTrue();
+    expect(gate.shouldApply(invalidated, false)).assertEqual(false);
+  });
+
+  it('invalidate 不影响其他窗口自己的最新请求', () => {
+    const mainGate = new SearchSeqGate();
+    const quickGate = new SearchSeqGate();
+    const mainSeq = mainGate.nextSeq();
+    const quickSeq = quickGate.nextSeq();
+    // 主窗本地清空推进自己的门禁；快搜自己的在途请求仍可应用
+    mainGate.invalidate();
+    expect(mainGate.shouldApply(mainSeq, false)).assertEqual(false);
+    expect(quickGate.shouldApply(quickSeq, false)).assertTrue();
+  });
+});

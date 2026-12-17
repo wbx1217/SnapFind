@@ -4,6 +4,7 @@ import { KIND_FOLDER, SORT_MTIME, SORT_NAME, SORT_RELEVANCE, SORT_SIZE } from '.
 import { AppColor, AppRadius, AppSpace, AppText } from '../common/theme/AppTheme';
 import { KIND_CATEGORIES, KindCategorySpec } from '../common/util/FileKindIcon';
 import { extsMatchMask } from '../domain/ExtTable';
+import { SIZE_FILTER_OPTIONS, SizeFilterOption, sizeFilterLabel } from '../domain/QueryTokens';
 import { SearchViewModel } from '../viewmodel/SearchViewModel';
 
 const CUSTOM_EXT_INPUT_ID: string = 'custom_ext_input';
@@ -113,18 +114,8 @@ export struct SearchFilterBar {
   }
 
   private sizeChipText(): string {
-    const raw: string = this.vm.activeSizeRaw();
-    if (raw.length === 0) {
-      return '大小';
-    }
-    switch (raw) {
-      case '<1mb': return '1 MB';
-      case '<10mb': return '10 MB';
-      case '<100mb': return '100 MB';
-      case '<1gb': return '1 GB';
-      case '>1gb': return '更多';
-      default: return raw.toUpperCase();
-    }
+    // 与大小筛选菜单 / Token 胶囊共用同一套带比较符的文案，边界与解析器一致。
+    return sizeFilterLabel(this.vm.activeSizeRaw());
   }
 
   private dmChipText(): string {
@@ -203,60 +194,17 @@ export struct SearchFilterBar {
   @Builder
   private sizeFilterMenu() {
     Menu() {
-      MenuItem({
-        content: '不限',
-        symbolEndIcon: this.checkIcon(this.vm.activeSizeRaw().length === 0),
-      })
-        .contentFontColor(this.menuTextColor(this.vm.activeSizeRaw().length === 0))
-        .onClick(() => {
-          this.onInteract();
-          this.vm.setSizeToken(null);
+      ForEach(SIZE_FILTER_OPTIONS, (opt: SizeFilterOption) => {
+        MenuItem({
+          content: opt.label,
+          symbolEndIcon: this.checkIcon(this.vm.activeSizeRaw() === opt.raw),
         })
-      MenuItem({
-        content: '1 MB',
-        symbolEndIcon: this.checkIcon(this.vm.activeSizeRaw() === '<1mb'),
-      })
-        .contentFontColor(this.menuTextColor(this.vm.activeSizeRaw() === '<1mb'))
-        .onClick(() => {
-          this.onInteract();
-          this.vm.setSizeToken('<1mb');
-        })
-      MenuItem({
-        content: '10 MB',
-        symbolEndIcon: this.checkIcon(this.vm.activeSizeRaw() === '<10mb'),
-      })
-        .contentFontColor(this.menuTextColor(this.vm.activeSizeRaw() === '<10mb'))
-        .onClick(() => {
-          this.onInteract();
-          this.vm.setSizeToken('<10mb');
-        })
-      MenuItem({
-        content: '100 MB',
-        symbolEndIcon: this.checkIcon(this.vm.activeSizeRaw() === '<100mb'),
-      })
-        .contentFontColor(this.menuTextColor(this.vm.activeSizeRaw() === '<100mb'))
-        .onClick(() => {
-          this.onInteract();
-          this.vm.setSizeToken('<100mb');
-        })
-      MenuItem({
-        content: '1 GB',
-        symbolEndIcon: this.checkIcon(this.vm.activeSizeRaw() === '<1gb'),
-      })
-        .contentFontColor(this.menuTextColor(this.vm.activeSizeRaw() === '<1gb'))
-        .onClick(() => {
-          this.onInteract();
-          this.vm.setSizeToken('<1gb');
-        })
-      MenuItem({
-        content: '1 GB以上',
-        symbolEndIcon: this.checkIcon(this.vm.activeSizeRaw() === '>1gb'),
-      })
-        .contentFontColor(this.menuTextColor(this.vm.activeSizeRaw() === '>1gb'))
-        .onClick(() => {
-          this.onInteract();
-          this.vm.setSizeToken('>1gb');
-        })
+          .contentFontColor(this.menuTextColor(this.vm.activeSizeRaw() === opt.raw))
+          .onClick(() => {
+            this.onInteract();
+            this.vm.setSizeToken(opt.raw.length === 0 ? null : opt.raw);
+          })
+      }, (opt: SizeFilterOption): string => `size:${opt.raw}`)
     }
   }
 

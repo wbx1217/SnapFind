@@ -90,6 +90,46 @@ fn manifest_path_for(cache_dir: &Path) -> PathBuf {
     cache_dir.join(MANIFEST_FILE)
 }
 
+/// SnapFind 自有临时文件命名：`<owned target name>.tmp.<pid>.<token>`。
+/// 写出目标只可能是 `index.v4.<id>.ro` / `index.v4.meta` / `index.v4.manifest`，
+/// 临时文件始终与目标同目录，保证原子 rename。
+fn temp_path_for(target: &Path, token: u64) -> PathBuf {
+    let mut name = target
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_else(|| std::ffi::OsString::from(format!("{RO_PREFIX}tmp")));
+    name.push(format!(".tmp.{}.{}", std::process::id(), token));
+    target.with_file_name(name)
+}
+
+/// 是否属于 SnapFind 自有命名空间下的临时文件。
+///
+/// 所有权边界是 `index.v4.` 前缀（当前 writer 产出
+/// `index.v4.<id>.ro.tmp.<pid>.<token>` / `index.v4.meta.tmp...` / `index.v4.manifest.tmp...`，
+/// 旧版为 `index.v4.<id>.tmp...` / `index.v4.tmp...`）。只有同时带 `.tmp` 结尾或 `.tmp.`
+/// 中缀的文件才按残留临时文件清理；共享 cacheDir 中的任意 `other.tmp`、`x.tmp.bak`、
+/// `data.tmp.1.2` 等不含该命名空间前缀，因此绝不会被误删。
+fn is_owned_temp_name(name: &str) -> bool {
+    name.starts_with(RO_PREFIX) && (name.ends_with(".tmp") || name.contains(".tmp."))
+}
+
+/// 旧版 V3 快照的临时文件命名：`filesearch-index.snap.<pid>.<tid>.<nanos>.tmp`。
+///
+/// 只认 SnapFind 自有命名空间 `filesearch-index.snap.*.tmp`（且中段非空、不以点开头/结尾）；
+/// 共享 cacheDir 中的 `other.tmp`、`x.tmp.bak`、`filesearch-index.snap.bak` 等不匹配。
+fn is_legacy_v3_temp_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix(SNAPSHOT_FILE) else {
+        return false;
+    };
+    let Some(rest) = rest.strip_prefix('.') else {
+        return false;
+    };
+    let Some(stem) = rest.strip_suffix(".tmp") else {
+        return false;
+    };
+    !stem.is_empty() && !stem.starts_with('.') && !stem.ends_with('.')
+}
+
 fn write_atomic_file<F>(target: &Path, write_fn: F) -> io::Result<()>
 where
     F: FnOnce(&mut BufWriter<File>) -> io::Result<()>,
@@ -97,11 +137,7 @@ where
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent)?;
     }
-    let tmp = target.with_extension(format!(
-        "tmp.{}.{}",
-        std::process::id(),
-        alloc_ro_id()
-    ));
+    let tmp = temp_path_for(target, alloc_ro_id());
     let res = (|| -> io::Result<()> {
         let file = File::create(&tmp)?;
         let mut writer = BufWriter::with_capacity(256 * 1024, file);
@@ -331,6 +367,201 @@ struct ValidatedRo {
     entries: RoSlice<CompactEntry>,
 }
 
+/// 取条目的文件名字节（原始大小写优先，纯小写时共享 unique name）。
+fn entry_name_bytes<'a>(
+    e: &CompactEntry,
+    unique_names: &[UniqueName],
+    lower_arena: &'a [u8],
+    orig_arena: &'a [u8],
+) -> Option<&'a [u8]> {
+    if e.orig_off == u32::MAX {
+        let u = unique_names.get(e.name_id as usize)?;
+        let start = u.lower_off as usize;
+        let end = start.checked_add(u.name_len as usize)?;
+        lower_arena.get(start..end)
+    } else {
+        let start = e.orig_off as usize;
+        let end = start.checked_add(e.name_len as usize)?;
+        orig_arena.get(start..end)
+    }
+}
+
+/// O(N) 校验 V4 `.ro` 的全部内部引用与字符串合法性（不做全文件 CRC，冷启动成本线性）。
+///
+/// 覆盖：
+/// - 目录 arena：`dir_str_offsets` 单调不减、起点 0、终点等于 arena 长度、每段 UTF-8 合法；
+/// - 目录偏移：`dir_offsets` 单调不减、端点一致；
+/// - `dir_docs`：是 `0..entry_count` 的排列，每个 doc 的 `parent_id` 指向所属目录，且目录内
+///   按原始文件名严格升序（`find_in_dir` 二分查找前提）；
+/// - `dir_sorted_ids`：每项 `< dir_count`，按目录路径严格升序（`dir_id_of` 二分查找前提）；
+/// - `unique_names`：lower 区间在 `lower_arena` 内且 UTF-8 合法；拼音块结构完整、文本 UTF-8 合法、
+///   音节边界位图长度与起止边界合法；
+/// - `entries`：`parent_id`/`name_id` 在界内，`name_len` 与唯一名一致，原始名区间在
+///   `orig_arena` 内且 UTF-8 合法。
+///
+/// 任何一项不满足即返回 `None`（调用方丢弃整份 `.ro` 并回退重扫）；通过后所有只读访问器看到的
+/// 偏移都在界内、切片都是合法 UTF-8。
+#[allow(clippy::too_many_arguments)]
+fn validate_ro_sections(
+    entry_count: usize,
+    dir_count: usize,
+    dir_arena: &[u8],
+    dir_str_offsets: &[u32],
+    dir_sorted_ids: &[u32],
+    dir_offsets: &[u32],
+    dir_docs: &[u32],
+    unique_names: &[UniqueName],
+    lower_arena: &[u8],
+    orig_arena: &[u8],
+    pinyin_arena: &[u8],
+    entries: &[CompactEntry],
+) -> Option<()> {
+    let dir_offsets_len = dir_count.checked_add(1)?;
+    if dir_str_offsets.len() != dir_offsets_len
+        || dir_offsets.len() != dir_offsets_len
+        || dir_sorted_ids.len() != dir_count
+        || dir_docs.len() != entry_count
+        || entries.len() != entry_count
+    {
+        return None;
+    }
+
+    // 1. 唯一名表：lower 字符串边界 + UTF-8；拼音块结构与边界位图。
+    for u in unique_names {
+        if u.name_len == 0 {
+            return None;
+        }
+        let start = u.lower_off as usize;
+        let end = start.checked_add(u.name_len as usize)?;
+        let lower = lower_arena.get(start..end)?;
+        std::str::from_utf8(lower).ok()?;
+
+        if u.pinyin_off != u32::MAX {
+            let rest = pinyin_arena.get(u.pinyin_off as usize..)?;
+            if rest.len() < 5 {
+                return None;
+            }
+            let count = rest[4] as usize;
+            if count == 0 {
+                return None;
+            }
+            let mut cur = 5usize;
+            for _ in 0..count {
+                let len_bytes = rest.get(cur..cur.checked_add(2)?)?;
+                let len = u16::from_le_bytes([len_bytes[0], len_bytes[1]]) as usize;
+                cur = cur.checked_add(2)?;
+                let text = rest.get(cur..cur.checked_add(len)?)?;
+                std::str::from_utf8(text).ok()?;
+                cur = cur.checked_add(len)?;
+                let bmap_len = crate::pinyin::boundary_bitmap_len(len);
+                let bmap = rest.get(cur..cur.checked_add(bmap_len)?)?;
+                let bit = |off: usize| (bmap[off >> 3] & (1u8 << (off & 7))) != 0;
+                if bmap.is_empty() || !bit(0) || !bit(len) {
+                    return None;
+                }
+                cur = cur.checked_add(bmap_len)?;
+            }
+        }
+    }
+
+    // 2. 条目：parent_id/name_id 引用、name_len 一致性、原始名区间与 UTF-8。
+    for e in entries {
+        if e.parent_id as usize >= dir_count {
+            return None;
+        }
+        let u = unique_names.get(e.name_id as usize)?;
+        if e.name_len != u.name_len {
+            return None;
+        }
+        if e.orig_off != u32::MAX {
+            let start = e.orig_off as usize;
+            let end = start.checked_add(e.name_len as usize)?;
+            let orig = orig_arena.get(start..end)?;
+            std::str::from_utf8(orig).ok()?;
+        }
+    }
+
+    // 3. 目录字符串 arena：偏移单调不减、首 0、尾等于 arena 长度，每段 UTF-8 合法。
+    if *dir_str_offsets.first()? != 0 {
+        return None;
+    }
+    let mut prev = 0usize;
+    for i in 0..dir_count {
+        let cur = *dir_str_offsets.get(i + 1)? as usize;
+        if cur < prev || cur > dir_arena.len() {
+            return None;
+        }
+        std::str::from_utf8(dir_arena.get(prev..cur)?).ok()?;
+        prev = cur;
+    }
+    if prev != dir_arena.len() {
+        return None;
+    }
+
+    // 4. CSR 目录偏移：单调整、首 0、尾等于 entry_count。
+    if *dir_offsets.first()? != 0 {
+        return None;
+    }
+    let mut prev_off = 0usize;
+    for i in 0..dir_count {
+        let cur = *dir_offsets.get(i + 1)? as usize;
+        if cur < prev_off || cur > entry_count {
+            return None;
+        }
+        prev_off = cur;
+    }
+    if prev_off != entry_count {
+        return None;
+    }
+
+    // 5. dir_docs：覆盖全部条目且每个 doc 的 parent_id 与所属目录一致；目录内按名严格升序。
+    let mut seen = vec![false; entry_count];
+    for d in 0..dir_count {
+        let start = *dir_offsets.get(d)? as usize;
+        let end = *dir_offsets.get(d + 1)? as usize;
+        let docs = dir_docs.get(start..end)?;
+        let mut prev_name: Option<&[u8]> = None;
+        for &doc_id in docs {
+            let idx = doc_id as usize;
+            let e = entries.get(idx)?;
+            if e.parent_id as usize != d || seen[idx] {
+                return None;
+            }
+            seen[idx] = true;
+            let name = entry_name_bytes(e, unique_names, lower_arena, orig_arena)?;
+            if let Some(p) = prev_name {
+                if p >= name {
+                    return None;
+                }
+            }
+            prev_name = Some(name);
+        }
+    }
+    if !seen.into_iter().all(|s| s) {
+        return None;
+    }
+
+    // 6. dir_sorted_ids：id 在界内且按目录路径严格升序（dir_id_of 二分查找前提）。
+    let mut prev_dir: Option<&[u8]> = None;
+    for &id in dir_sorted_ids {
+        let idx = id as usize;
+        if idx >= dir_count {
+            return None;
+        }
+        let start = *dir_str_offsets.get(idx)? as usize;
+        let end = *dir_str_offsets.get(idx + 1)? as usize;
+        let path = dir_arena.get(start..end)?;
+        if let Some(p) = prev_dir {
+            if p >= path {
+                return None;
+            }
+        }
+        prev_dir = Some(path);
+    }
+
+    Some(())
+}
+
 fn open_and_validate_ro(ro_path: PathBuf, expected_ro_id: u64) -> Option<ValidatedRo> {
     let guard = MmapGuard::open(ro_path).ok()?;
     let bytes = guard.as_bytes();
@@ -407,6 +638,22 @@ fn open_and_validate_ro(ro_path: PathBuf, expected_ro_id: u64) -> Option<Validat
     if dir_offsets[0] != 0 || dir_offsets[dir_count] as usize != entry_count {
         return None;
     }
+
+    // O(N) 全量结构 / 引用 / UTF-8 校验：损坏的中间字节必须整份拒绝，绝不进入只读映射访问路径。
+    validate_ro_sections(
+        entry_count,
+        dir_count,
+        dir_arena.as_slice(),
+        dir_str_offsets.as_slice(),
+        dir_sorted_ids.as_slice(),
+        dir_offsets.as_slice(),
+        dir_docs.as_slice(),
+        unique_names.as_slice(),
+        lower_arena.as_slice(),
+        orig_arena.as_slice(),
+        pinyin_arena.as_slice(),
+        entries.as_slice(),
+    )?;
 
     Some(ValidatedRo {
         guard,
@@ -523,6 +770,11 @@ fn read_meta_sidecar(
 }
 
 /// 清理历史 V3 快照、残留临时文件及非当前 `keep_ro_id` 的孤儿 `.ro` 文件。
+///
+/// 仅清理 SnapFind 自有命名空间：精确的旧版 `filesearch-index.snap`、`index.v4.*.ro`
+/// 孤儿文件、[`is_owned_temp_name`] 识别的 `index.v4.*` 临时文件，以及
+/// [`is_legacy_v3_temp_name`] 识别的 V3 残留临时文件 `filesearch-index.snap.*.tmp`。
+/// 共享 cacheDir 中任何无关的 `.tmp` 文件（如 `other.tmp`、`x.tmp.bak`）都保持不动。
 pub fn cleanup_stale_files(cache_dir: &Path, keep_ro_id: u64) {
     let dir = cache_dir_from(cache_dir);
     let _ = fs::remove_file(dir.join(SNAPSHOT_FILE));
@@ -535,16 +787,22 @@ pub fn cleanup_stale_files(cache_dir: &Path, keep_ro_id: u64) {
         return;
     };
     for entry in entries.flatten() {
+        // 只处理普通文件：不跟随符号链接，也不对目录误调用 remove_file。
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_file() {
+            continue;
+        }
         let name = entry.file_name();
         let Some(name_str) = name.to_str() else {
             continue;
         };
-        if name_str.contains(".tmp.")
-            || name_str.ends_with(".tmp")
-            || (name_str.starts_with(RO_PREFIX)
-                && name_str.ends_with(RO_SUFFIX)
-                && keep_name.as_deref() != Some(name_str))
-        {
+        let orphan_ro = name_str.starts_with(RO_PREFIX)
+            && name_str.ends_with(RO_SUFFIX)
+            && name_str.len() > RO_PREFIX.len() + RO_SUFFIX.len()
+            && keep_name.as_deref() != Some(name_str);
+        if orphan_ro || is_owned_temp_name(name_str) || is_legacy_v3_temp_name(name_str) {
             let _ = fs::remove_file(entry.path());
         }
     }
@@ -826,6 +1084,415 @@ mod tests {
         assert_eq!(loaded.store.len(), 1);
         assert_eq!(loaded.store.name(0), "a.txt");
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn read_u32_le(bytes: &[u8], pos: usize) -> u32 {
+        u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap())
+    }
+
+    fn write_u32_le(bytes: &mut [u8], pos: usize, v: u32) {
+        bytes[pos..pos + 4].copy_from_slice(&v.to_le_bytes());
+    }
+
+    /// 解析 `.ro` 头部 10 段 `(offset, len)` 表。
+    fn ro_table(bytes: &[u8]) -> [(usize, usize); SECTION_COUNT] {
+        let mut table = [(0usize, 0usize); SECTION_COUNT];
+        for (i, slot) in table.iter_mut().enumerate() {
+            let base = 48 + i * 16;
+            let off = u64::from_le_bytes(bytes[base..base + 8].try_into().unwrap()) as usize;
+            let len =
+                u64::from_le_bytes(bytes[base + 8..base + 16].try_into().unwrap()) as usize;
+            *slot = (off, len);
+        }
+        table
+    }
+
+    /// 含中文（拼音/边界位图）、大写原名（orig_arena）、多目录与文件夹的测试索引。
+    fn rich_store() -> IndexStore {
+        let mut b = IndexBuilder::with_capacity(32);
+        let d1 = b.intern_dir("/rootA/Documents");
+        b.set_dir_meta(d1, 1700_000_100, 1700_000_200);
+        b.push_in_dir_restored(d1, "年度报告.pdf", KIND_DOCUMENT, 4096, 1700_000_050, true);
+        b.push_in_dir_restored(d1, "AnnualReport.pdf", KIND_DOCUMENT, 2048, 1700_000_060, false);
+        b.push_in_dir_restored(d1, "lower.txt", KIND_DOCUMENT, 128, 1700_000_070, true);
+        let d2 = b.intern_dir("/rootA/Desktop");
+        b.push_in_dir_restored(d2, "银行流水.png", KIND_IMAGE, 8192, 1700_000_080, true);
+        let d3 = b.intern_dir("/rootA/Desktop/Projects");
+        b.push_in_dir_restored(d3, "SubFolder", KIND_FOLDER, 0, 1700_000_090, true);
+        b.finish()
+    }
+
+    fn save_rich(dir: &Path, cfg: u64) -> (Vec<u8>, PathBuf, u64) {
+        let store = rich_store();
+        let mapped = save_v4_ro_and_meta(dir, &store, cfg, 1700_000_999)
+            .unwrap()
+            .expect("首次落盘返回 Mapped");
+        let ro_id = mapped.ro_id();
+        drop(mapped);
+        let ro_path = ro_path_for(dir, ro_id);
+        let bytes = fs::read(&ro_path).unwrap();
+        (bytes, ro_path, ro_id)
+    }
+
+    #[test]
+    fn v4_rejects_corrupted_internal_references_and_non_utf8() {
+        let dir = tmp_dir("validate_refs");
+        let cfg = config_hash(&["/rootA".into()], &[], &[]);
+        let (orig, ro_path, _) = save_rich(&dir, cfg);
+        let table = ro_table(&orig);
+        assert!(load(&dir, cfg).is_some(), "unmodified fixture must load");
+
+        // 布局常量：10 段顺序见 `write_ro_file`。
+        const DIR_ARENA: usize = 0;
+        const DIR_STR_OFFSETS: usize = 1;
+        const DIR_SORTED_IDS: usize = 2;
+        const DIR_OFFSETS: usize = 3;
+        const DIR_DOCS: usize = 4;
+        const UNIQUE_NAMES: usize = 5;
+        const LOWER_ARENA: usize = 6;
+        const ORIG_ARENA: usize = 7;
+        const PINYIN_ARENA: usize = 8;
+        const ENTRIES: usize = 9;
+        let (dir_count, entry_count, unique_count) = (3usize, 5usize, 5usize);
+
+        let assert_rejected = |tag: &str, mutate: &dyn Fn(&mut Vec<u8>)| {
+            let mut bytes = orig.clone();
+            mutate(&mut bytes);
+            fs::write(&ro_path, &bytes).unwrap();
+            assert!(
+                load(&dir, cfg).is_none(),
+                "corruption case '{tag}' must be rejected (no panic / no invalid &str)"
+            );
+        };
+
+        // 1. 目录字符串偏移：越界 / 非单调 / 未覆盖 arena 尾部。
+        let dir_offs: Vec<u32> = (0..=dir_count)
+            .map(|i| read_u32_le(&orig, table[DIR_STR_OFFSETS].0 + i * 4))
+            .collect();
+        assert_rejected("dir_str_offsets out of arena", &|b| {
+            write_u32_le(b, table[DIR_STR_OFFSETS].0 + 4, 0xFFFF_FFF0);
+        });
+        assert_rejected("dir_str_offsets non-monotonic (swap)", &|b| {
+            write_u32_le(b, table[DIR_STR_OFFSETS].0 + 4, dir_offs[2]);
+            write_u32_le(b, table[DIR_STR_OFFSETS].0 + 8, dir_offs[1]);
+        });
+        assert_rejected("dir_str_offsets last != arena len", &|b| {
+            write_u32_le(
+                b,
+                table[DIR_STR_OFFSETS].0 + dir_count * 4,
+                dir_offs[dir_count].saturating_sub(1),
+            );
+        });
+
+        // 2. dir_offsets：越界、非单调、尾不等于 entry_count。
+        let doc_offs: Vec<u32> = (0..=dir_count)
+            .map(|i| read_u32_le(&orig, table[DIR_OFFSETS].0 + i * 4))
+            .collect();
+        assert_rejected("dir_offsets out of range", &|b| {
+            write_u32_le(b, table[DIR_OFFSETS].0 + 4, entry_count as u32 + 7);
+        });
+        assert_rejected("dir_offsets non-monotonic (swap)", &|b| {
+            write_u32_le(b, table[DIR_OFFSETS].0 + 4, doc_offs[2]);
+            write_u32_le(b, table[DIR_OFFSETS].0 + 8, doc_offs[1]);
+        });
+        assert_rejected("dir_offsets last != entry_count", &|b| {
+            write_u32_le(
+                b,
+                table[DIR_OFFSETS].0 + dir_count * 4,
+                entry_count as u32 - 1,
+            );
+        });
+
+        // 3. dir_docs：doc_id 越界 / 重复（非排列）/ parent 不匹配 / 目录内未排序。
+        let docs_base = table[DIR_DOCS].0;
+        assert_rejected("dir_docs doc_id out of range", &|b| {
+            write_u32_le(b, docs_base, entry_count as u32 + 3);
+        });
+        assert_rejected("dir_docs duplicate doc id", &|b| {
+            let first = read_u32_le(b, docs_base);
+            write_u32_le(b, docs_base + 4, first);
+        });
+        assert_rejected("dir_docs parent mismatch", &|b| {
+            // 把 dir0 的首个 doc 换成属于 dir1 的 doc。
+            let other = read_u32_le(b, docs_base + doc_offs[1] as usize * 4);
+            write_u32_le(b, docs_base, other);
+        });
+        assert_rejected("dir_docs unsorted within dir", &|b| {
+            let a = read_u32_le(b, docs_base);
+            let c = read_u32_le(b, docs_base + 4);
+            write_u32_le(b, docs_base, c);
+            write_u32_le(b, docs_base + 4, a);
+        });
+
+        // 4. dir_sorted_ids：越界 id / 未按路径升序 / 重复。
+        let sorted_base = table[DIR_SORTED_IDS].0;
+        assert_rejected("dir_sorted_ids id out of range", &|b| {
+            write_u32_le(b, sorted_base, dir_count as u32 + 1);
+        });
+        assert_rejected("dir_sorted_ids unsorted", &|b| {
+            let a = read_u32_le(b, sorted_base);
+            let c = read_u32_le(b, sorted_base + 4);
+            write_u32_le(b, sorted_base, c);
+            write_u32_le(b, sorted_base + 4, a);
+        });
+        assert_rejected("dir_sorted_ids duplicate", &|b| {
+            let a = read_u32_le(b, sorted_base);
+            write_u32_le(b, sorted_base + 4, a);
+        });
+
+        // 5. unique_names：lower 区间越界 / 拼音块越界 / 拼音文本非法 UTF-8 / 边界位图损坏。
+        let uniq_base = table[UNIQUE_NAMES].0;
+        assert_rejected("unique lower_off out of arena", &|b| {
+            write_u32_le(b, uniq_base, 0xFFFF_FFF0);
+        });
+        assert_rejected("unique name_len exceeds arena", &|b| {
+            b[uniq_base + 12..uniq_base + 14].copy_from_slice(&u16::MAX.to_le_bytes());
+        });
+        let pinyin_off = read_u32_le(&orig, uniq_base + 8);
+        assert!(pinyin_off != u32::MAX, "fixture 年度报告 must have pinyin");
+        assert_rejected("unique pinyin_off out of arena", &|b| {
+            write_u32_le(b, uniq_base + 8, table[PINYIN_ARENA].1 as u32 + 2);
+        });
+        let py_base = table[PINYIN_ARENA].0 + pinyin_off as usize;
+        assert_rejected("pinyin text invalid utf8", &|b| {
+            b[py_base + 7] = 0xFF;
+        });
+        assert_rejected("pinyin length exceeds block", &|b| {
+            b[py_base + 5..py_base + 7].copy_from_slice(&u16::MAX.to_le_bytes());
+        });
+        assert_rejected("pinyin boundary bitmap corrupted (start lost)", &|b| {
+            // 第一组拼写：text 起点 +7，位图紧跟 text 之后。
+            let first_len =
+                u16::from_le_bytes([orig[py_base + 5], orig[py_base + 6]]) as usize;
+            let bmap_at = py_base + 7 + first_len;
+            b[bmap_at] = 0;
+        });
+
+        // 6. entries：name_id / parent_id 越界、orig_off 越界、name_len 不一致。
+        let entries_base = table[ENTRIES].0;
+        assert_rejected("entry name_id out of range", &|b| {
+            write_u32_le(b, entries_base + 4, unique_count as u32 + 1);
+        });
+        assert_rejected("entry parent_id out of range", &|b| {
+            write_u32_le(b, entries_base, dir_count as u32 + 2);
+        });
+        assert_rejected("entry name_len mismatch", &|b| {
+            b[entries_base + 12..entries_base + 14].copy_from_slice(&u16::MAX.to_le_bytes());
+        });
+        // entries[1] = AnnualReport.pdf（orig_off != u32::MAX）
+        let entry_stride = 16usize;
+        let orig_off = read_u32_le(&orig, entries_base + entry_stride + 8);
+        assert!(orig_off != u32::MAX, "fixture AnnualReport must live in orig_arena");
+        assert_rejected("entry orig_off out of arena", &|b| {
+            write_u32_le(
+                b,
+                entries_base + entry_stride + 8,
+                table[ORIG_ARENA].1 as u32 + 4,
+            );
+        });
+
+        // 7. 三大字节 arena 的非法 UTF-8（中间字节损坏）。
+        assert_rejected("dir_arena invalid utf8", &|b| {
+            b[table[DIR_ARENA].0] = 0xFF;
+        });
+        let lower_off_of_first = read_u32_le(&orig, uniq_base);
+        assert_rejected("lower_arena invalid utf8", &|b| {
+            b[table[LOWER_ARENA].0 + lower_off_of_first as usize] = 0xFF;
+        });
+        assert_rejected("orig_arena invalid utf8", &|b| {
+            b[table[ORIG_ARENA].0 + orig_off as usize] = 0xFF;
+        });
+
+        // 原始数据未被永久破坏时仍可正常加载（确保上述拒绝来自变异而非保存本身）。
+        fs::write(&ro_path, &orig).unwrap();
+        assert!(load(&dir, cfg).is_some());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v4_middle_byte_sweep_never_panics_or_exposes_invalid_utf8() {
+        let dir = tmp_dir("fuzz_mid");
+        let cfg = config_hash(&["/rootA".into()], &[], &[]);
+        let (orig, ro_path, _) = save_rich(&dir, cfg);
+
+        // 遍历三段数据区与各结构段：把采样字节取反后尝试加载。要么被结构校验拒绝，
+        // 要么仍是自洽可安全访问的索引；任何越界/panic/非法 &str 都会使测试失败。
+        let table = ro_table(&orig);
+        let mut positions: Vec<usize> = Vec::new();
+        for (off, len) in table {
+            let mut p = off;
+            while p < off + len {
+                positions.push(p);
+                p += 1;
+            }
+        }
+        let mut accepted = 0usize;
+        for pos in positions {
+            let mut bytes = orig.clone();
+            bytes[pos] ^= 0xFF;
+            fs::write(&ro_path, &bytes).unwrap();
+            if let Some(loaded) = load(&dir, cfg) {
+                accepted += 1;
+                let s = &loaded.store;
+                for d in 0..s.dir_count() {
+                    let _ = s.dir_path(d as u32);
+                    let _ = s.docs_in_dir(d as u32);
+                }
+                for i in 0..s.len() {
+                    let _ = s.name(i);
+                    let _ = s.name_lower(i);
+                    let _ = s.kind(i);
+                    let _ = s.full_path(i);
+                    if let Some(e) = s.entries.get(i) {
+                        for sp in s.unique_name_spellings(e.name_id) {
+                            assert!(std::str::from_utf8(sp.text.as_bytes()).is_ok());
+                        }
+                    }
+                }
+                let _ = s.find_by_path("/rootA/Documents/AnnualReport.pdf");
+                // 通过校验的索引必须仍可跑完一次查询。
+                let _ = crate::query::search(
+                    s,
+                    0,
+                    "report",
+                    crate::file_kind::KIND_ALL,
+                    10,
+                    crate::query::SortSpec::new(crate::query::SortField::Name, true),
+                    &[],
+                );
+            }
+        }
+        // 只读映射中被校验的语义字段（counts/offsets/引用/UTF-8）几乎全部不可任意变异；
+        // 允许极少数无安全影响的字节（如 padding/char_mask/unused arena 尾部）通过。
+        assert!(
+            accepted < positions_len(table),
+            "expected corruption to be rejected, accepted={accepted}"
+        );
+        fs::write(&ro_path, &orig).unwrap();
+        assert!(load(&dir, cfg).is_some());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn positions_len(table: [(usize, usize); SECTION_COUNT]) -> usize {
+        table.iter().map(|(_, len)| *len).sum()
+    }
+
+    #[test]
+    fn v4_pinyin_boundaries_survive_mmap_roundtrip() {
+        let dir = tmp_dir("pinyin_roundtrip");
+        let mut b = IndexBuilder::with_capacity(8);
+        b.push_path("/docs/年度报告.docx", KIND_DOCUMENT, 10, 100);
+        b.push_path("/docs/着陆.txt", KIND_DOCUMENT, 10, 100);
+        b.push_path("/docs/长沙.txt", KIND_DOCUMENT, 10, 100);
+        let s = b.finish();
+        let cfg = config_hash(&["/docs".into()], &[], &[]);
+        let mapped = save_v4_ro_and_meta(&dir, &s, cfg, 100).unwrap().unwrap();
+        let ro_id = mapped.ro_id();
+        drop(mapped);
+        let _ = ro_id;
+        let loaded = load(&dir, cfg).expect("valid pinyin arena must load");
+        let spec = crate::query::SortSpec::new(crate::query::SortField::Relevance, false);
+        let r = crate::query::search(
+            &loaded.store,
+            0,
+            "zhuolu",
+            crate::file_kind::KIND_ALL,
+            10,
+            spec,
+            &[],
+        );
+        assert_eq!(r.hits.len(), 1);
+        assert_eq!(r.hits[0].name, "着陆.txt");
+        assert!(!r.hits[0].ranges.is_empty(), "mmap 重载后 zhuolu 仍须高亮");
+        let r_neg = crate::query::search(
+            &loaded.store,
+            0,
+            "hang",
+            crate::file_kind::KIND_ALL,
+            10,
+            spec,
+            &[],
+        );
+        assert!(
+            !r_neg.hits.iter().any(|h| h.name == "长沙.txt"),
+            "音节边界位图必须随 .ro 持久化，hang 不得命中长沙"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cleanup_only_removes_snapfind_owned_files() {
+        let dir = tmp_dir("cleanup");
+        let unrelated = [
+            "other.tmp",
+            "x.tmp.bak",
+            "data.tmp.1.2",
+            "notes.txt",
+            "other.index.v4.tmp",
+            "filesearch-index.snap.bak",
+            "filesearch-index.snap.tmp",
+            "other-filesearch-index.snap.1.2.3.tmp",
+        ];
+        for name in unrelated {
+            fs::write(dir.join(name), b"keep").unwrap();
+        }
+        // 名字像临时文件的目录及其内部文件也绝不能被清理误删。
+        fs::create_dir_all(dir.join("other.tmp.dir")).unwrap();
+        fs::write(dir.join("other.tmp.dir/inner.tmp"), b"keep").unwrap();
+        // 旧版 V3 临时名形态的目录同样受“仅普通文件”守卫保护，绝不递归删除。
+        fs::create_dir_all(dir.join("filesearch-index.snap.123.456.789.tmp")).unwrap();
+        fs::write(dir.join("filesearch-index.snap.123.456.789.tmp/inner.tmp"), b"keep").unwrap();
+
+        fs::write(dir.join("index.v4.42.ro"), b"keep").unwrap();
+        fs::write(dir.join("index.v4.7.ro"), b"orphan").unwrap();
+        let owned = [
+            "index.v4.meta.tmp.1.2",
+            "index.v4.manifest.tmp.1.2",
+            "index.v4.99.ro.tmp.1.2",
+            "index.v4.tmp.1.2",
+            "index.v4.99.tmp.1.2",
+            "index.v4.999.tmp",
+            "index.v4.notes.tmp.bak",
+            "index.v4.foo.tmp.1.2",
+            "filesearch-index.snap.1234.5678.123456789.tmp",
+            "filesearch-index.snap.1.2.3.tmp",
+            SNAPSHOT_FILE,
+        ];
+        for name in owned {
+            fs::write(dir.join(name), b"owned").unwrap();
+        }
+
+        cleanup_stale_files(&dir, 42);
+        assert!(dir.join("index.v4.42.ro").exists(), "current ro must be kept");
+        assert!(!dir.join("index.v4.7.ro").exists(), "orphan ro removed");
+        for name in owned {
+            assert!(!dir.join(name).exists(), "{name} should be cleaned");
+        }
+        for name in unrelated {
+            assert!(dir.join(name).exists(), "unrelated {name} must survive cleanup");
+        }
+        assert!(dir.join("other.tmp.dir/inner.tmp").exists());
+        assert!(dir.join("filesearch-index.snap.123.456.789.tmp/inner.tmp").exists());
+
+        // 清理不应触碰共享 cacheDir 中其它模块的任意 .tmp 文件（保存后再次清理亦同）。
+        let cfg = config_hash(&["/rootA".into()], &[], &[]);
+        let mapped = save_v4_ro_and_meta(&dir, &rich_store(), cfg, 100).unwrap().unwrap();
+        let keep_id = mapped.ro_id();
+        drop(mapped);
+        cleanup_stale_temps(&dir.join(SNAPSHOT_FILE));
+        for name in unrelated {
+            assert!(dir.join(name).exists(), "unrelated {name} must survive write+cleanup");
+        }
+        assert!(dir.join(format!("index.v4.{keep_id}.ro")).exists());
+        assert!(load(&dir, cfg).is_some());
+
+        cleanup_stale_files(&dir, 0);
+        assert!(!dir.join(format!("index.v4.{keep_id}.ro")).exists());
+        for name in unrelated {
+            assert!(dir.join(name).exists(), "unrelated {name} must survive cleanup(0)");
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }

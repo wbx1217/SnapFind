@@ -5,7 +5,7 @@ import { UIUtils } from '@kit.ArkUI';
 import { TreemapTile } from 'libfilesearch.so';
 import {
   LOG_DOMAIN, LOG_TAG, TREEMAP_ANIM_MORPH, TREEMAP_ANIM_NONE, TREEMAP_ANIM_ZOOM_IN,
-  TREEMAP_ANIM_ZOOM_OUT, TREEMAP_DRILL_COOLDOWN_MS
+  TREEMAP_ANIM_ZOOM_OUT, TREEMAP_DRILL_COOLDOWN_MS, TREEMAP_MAX_SCALE
 } from '../common/constants/AppConfig';
 import { KIND_ALL } from '../common/constants/SearchKinds';
 import { AppColor, AppSpace, AppText } from '../common/theme/AppTheme';
@@ -63,6 +63,8 @@ export struct TreemapCanvas {
   private lastClickAt: number = 0;
   private lastClickId: string = '';
   private localHoveredId: string = '';
+  /** 上一次从 ViewModel 同步过来的悬停 id（区分「VM 驱动的 Top 子项悬停」与「画布本地悬停」）。 */
+  private lastVmHoveredId: string = '';
   private tileMap: Map<string, TreemapTile> = new Map<string, TreemapTile>();
   /**
    * 原始瓦片数组（脱离 V2 响应式代理）。
@@ -156,7 +158,10 @@ export struct TreemapCanvas {
         this.syncGpuCamera(Date.now());
       }
     } else {
+      // 无 VSync 的降级路径：无法逐帧过渡，直接把 glow 落到目标值并补画覆盖层，避免悬停高亮永远不出现。
+      this.animator.hoverGlow = this.animator.targetGlow;
       this.syncGpuCamera(Date.now());
+      this.drawOverlayLayer();
     }
   }
 
@@ -267,9 +272,16 @@ export struct TreemapCanvas {
   onPaintChanged(_monitor: IMonitor): void {
     this.cachedDark = this.readDarkMode();
     this.rebuildTileMap();
-    if (this.vm.hoveredId !== this.localHoveredId) {
-      this.localHoveredId = this.vm.hoveredId;
-      this.animator.targetGlow = this.localHoveredId.length > 0 ? 1 : 0;
+    // Top 子项悬停由 TreemapInspector 只改 vm.hoveredId（附带 paintToken）：这里同步本地悬停，
+    // 并启动帧循环让 hoverGlow 过渡到 1 后真正画出高亮框；移出时同理淡出，避免残留旧 glow（P2-23）。
+    const vmHoverId: string = this.vm.hoveredId;
+    if (vmHoverId !== this.lastVmHoveredId) {
+      this.lastVmHoveredId = vmHoverId;
+      if (vmHoverId !== this.localHoveredId) {
+        this.localHoveredId = vmHoverId;
+        this.animator.targetGlow = vmHoverId.length > 0 ? 1 : 0;
+      }
+      this.ensureFrames();
     }
     // 如果本轮同步伴随了 animationToken 递增（穿层/切换指标），把静态绘制交给 onAnimationChanged
     // 在 resetBakedView() 之后只画 1 次，彻底消灭每次穿层白画 2 遍的 90ms 卡顿！
@@ -791,6 +803,11 @@ export struct TreemapCanvas {
   }
 
   private tileAt(x: number, y: number): TreemapTile | null {
+    // 形变期间画面按 rectFor 的插值矩形绘制，而 rawTiles 仍是目标布局：按目标矩形命中会点错/点到空白（P3-12）。
+    // 形变仅 180ms，直接禁用命中比用插值矩形做命中更安全（点击/悬停/右键都在此期间忽略）。
+    if (this.animator.morphing) {
+      return null;
+    }
     const base: ViewPoint = screenToBase(this.animator.renderView(Date.now()), x, y);
     return this.hitTileDirect(base.x, base.y);
   }
@@ -826,6 +843,9 @@ export struct TreemapCanvas {
   }
 
   private hoverAt(x: number, y: number): void {
+    if (this.animator.morphing) {
+      return;
+    }
     const hit: TreemapTile | null = this.tileAt(x, y);
     this.updateTooltip(hit, x, y);
     const nextId: string = hit === null ? '' : hit.id;
@@ -834,10 +854,14 @@ export struct TreemapCanvas {
     }
     const prevWasTop: boolean = this.localHoveredId.length > 0 && this.isInTopChildren(this.localHoveredId);
     const nextIsTop: boolean = nextId.length > 0 && this.isInTopChildren(nextId);
-    this.localHoveredId = nextId;
     if (prevWasTop || nextIsTop) {
-      this.vm.onHover(nextIsTop ? nextId : '');
+      const targetVmHover: string = nextIsTop ? nextId : '';
+      this.vm.onHover(targetVmHover);
+      this.lastVmHoveredId = targetVmHover;
     }
+    // 无论 @Monitor 同步还是异步触发，都以本次真实指针命中为准：
+    // 从 Top 子项移回普通瓦片时，vm.onHover('') 不能让刚命中的本地瓦片悬停被清掉。
+    this.localHoveredId = nextId;
     this.animator.targetGlow = hit === null ? 0 : 1;
     this.ensureFrames();
   }
@@ -909,6 +933,46 @@ export struct TreemapCanvas {
     } else if (steps < 0) {
       this.animator.downSteps = 0;
     }
+  }
+
+  /**
+   * 视口尺寸变化（P2-24）：通知 VM 重排，并同步把相机夹回新视口范围、让 bakedView 失效。
+   *
+   * 缩窗时旧 origin 可能超出新宽高，绘制阶段的可见矩形裁剪会跳过全部瓦片导致整屏空白，
+   * zoomScale 胶囊也还停在旧倍率。这里在重算（80ms 防抖）回来之前先按夹紧后的相机重画一帧：
+   * - 相机本来就在 1× 全览且无动画：无需重画，等 vm.onViewportChanged 触发的重算帧即可；
+   * - 放大/平移动画中：丢弃按旧尺寸计算的动画，夹紧 view/target，重置 bakedView 并按新视口重画，
+   *   同时回写 zoomScale（若被夹回 1× 则胶囊同步消失）。
+   */
+  private handleViewportChange(oldWidth: number, oldHeight: number, newWidth: number, newHeight: number): void {
+    this.vm.onViewportChanged(newWidth, newHeight);
+    if (!Number.isFinite(newWidth) || !Number.isFinite(newHeight) || newWidth <= 0 || newHeight <= 0) {
+      return;
+    }
+    if (Math.abs(oldWidth - newWidth) < 0.5 && Math.abs(oldHeight - newHeight) < 0.5) {
+      return;
+    }
+    const prevView: ViewTransform = this.animator.renderView(Date.now());
+    const wasAnimating: boolean = this.animator.animating;
+    const wasTransformed: boolean = Math.abs(prevView.scale - 1) > 0.001
+      || Math.abs(prevView.ox) > 0.5
+      || Math.abs(prevView.oy) > 0.5
+      || this.bakedView.scale > 1.001
+      || Math.abs(this.bakedView.ox) > 0.5
+      || Math.abs(this.bakedView.oy) > 0.5;
+    const clamped: ViewTransform = this.animator.onViewportChanged(
+      this.vm.viewportWidth, this.vm.viewportHeight, TREEMAP_MAX_SCALE);
+    if (!wasAnimating && !wasTransformed) {
+      this.syncGpuCamera(Date.now());
+      return;
+    }
+    this.resetBakedView();
+    this.vm.onZoomChanged(clamped.scale);
+    this.lastStaticKey = '';
+    this.lastOverlayKey = '';
+    this.syncGpuCamera(Date.now());
+    this.drawStaticLayer(true);
+    this.drawOverlayLayer();
   }
 
   /* ---------------- 文件动作与右键菜单 ---------------- */
@@ -985,6 +1049,9 @@ export struct TreemapCanvas {
   private tileMenuFor(tile: TreemapTile) {
     ResultContextMenu({
       isFolder: tile.isDir,
+      // SPEC-TREEMAP-VIEW：空间分布是只读分析视图，不提供删除；「复制」是复制文件动作，也不适用。
+      allowFileCopy: false,
+      allowDelete: false,
       onOpen: () => {
         this.openTile(tile);
       },
@@ -1090,14 +1157,16 @@ export struct TreemapCanvas {
     .height('100%')
     .clip(true)
     .backgroundColor(AppColor.surface)
-    .onAreaChange((_oldVal: Area, newVal: Area) => {
-      this.vm.onViewportChanged(Number(newVal.width), Number(newVal.height));
+    .onAreaChange((oldVal: Area, newVal: Area) => {
+      this.handleViewportChange(
+        Number(oldVal.width), Number(oldVal.height), Number(newVal.width), Number(newVal.height));
     })
     .onHover((isHover: boolean) => {
       if (!isHover) {
         this.tipVisible = false;
         if (this.localHoveredId.length > 0 && this.isInTopChildren(this.localHoveredId)) {
           this.vm.onHover('');
+          this.lastVmHoveredId = '';
         }
         this.localHoveredId = '';
         this.animator.targetGlow = 0;
@@ -1105,6 +1174,14 @@ export struct TreemapCanvas {
       }
     })
     .onMouse((event: MouseEvent) => {
+      // 形变期间按目标布局命中会点错：整段交互忽略，等待动画结束。
+      if (this.animator.morphing) {
+        if (event.action === MouseAction.Press && event.button === MouseButton.Right) {
+          // 系统右键菜单仍会弹出：清空目标，避免展示上一块瓦片的陈旧菜单。
+          this.menuTarget = null;
+        }
+        return;
+      }
       if (event.action === MouseAction.Move || event.action === MouseAction.Hover) {
         this.hoverAt(event.x, event.y);
         return;

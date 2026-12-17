@@ -4,15 +4,15 @@ import { sameSelection } from '../domain/SelectionDiff';
 import { AuthorizedRoot } from '../data/model/AuthorizedRoot';
 import { DirNode } from '../data/model/DirNode';
 import { TreeNode } from '../data/model/TreeNode';
-import { DirectoryTreeRepository } from '../data/repository/DirectoryTreeRepository';
+import { DirListResult, DirectoryTreeRepository } from '../data/repository/DirectoryTreeRepository';
 import { RootAuthStore } from '../data/repository/RootAuthStore';
 import { ScanRootRepository } from '../data/repository/ScanRootRepository';
 import { SelectionSnapshot, SelectionStore } from '../data/repository/SelectionStore';
 import {
-  AddExcludeCheck, BLOCK_SOURCE_CUSTOM, BLOCK_SOURCE_DEFAULT, BLOCK_SOURCE_SYSTEM, ExcludePolicy,
+  AddExcludeCheck, asciiLowerCase, BLOCK_SOURCE_CUSTOM, BLOCK_SOURCE_DEFAULT, BLOCK_SOURCE_SYSTEM, ExcludePolicy,
 } from '../domain/ExcludePolicy';
 import { SelectionModel } from '../domain/SelectionModel';
-import { expandRootInclude } from '../domain/RootExpansion';
+import { migrateRootInclude, RootExpansionResult } from '../domain/RootExpansion';
 import { rowState, STATE_CHECKED } from '../domain/TreeState';
 
 // 三态常量归 domain 层，这里透出给页面，保持页面既有 import 不变。
@@ -48,6 +48,11 @@ export class DirectoryTreeViewModel {
   @Trace dirty: boolean = false;
   /** 已展开的排除名单分组 id；默认为空，即全部分组收起。 */
   @Trace expandedGroups: string[] = [];
+  /** 正在读取子目录的节点路径（用于行内/顶部加载态）。 */
+  @Trace loadingPaths: string[] = [];
+  /** 最近一次读取失败的节点路径与可读提示；成功后自动清除。 */
+  @Trace loadErrorPath: string = '';
+  @Trace loadErrorText: string = '';
 
   private model: SelectionModel = new SelectionModel();
   private root: TreeNode | null = null;
@@ -56,8 +61,10 @@ export class DirectoryTreeViewModel {
   private readonly defaultRepository: ScanRootRepository = new ScanRootRepository();
   /** 进入页面时的配置基线，用于判断是否真的有修改。 */
   private baseline: SelectionSnapshot | null = null;
+  private disposed: boolean = false;
 
   async initialize(context: common.UIAbilityContext): Promise<void> {
+    this.disposed = false;
     this.authStore = new RootAuthStore(context);
     this.selectionStore = new SelectionStore(context);
 
@@ -73,32 +80,52 @@ export class DirectoryTreeViewModel {
     this.rootLabel = authorized.label;
 
     const snapshot: SelectionSnapshot = await this.selectionStore.load();
-    this.customExcludeNames = snapshot.customExcludeNames;
     this.disabledDefaults = snapshot.disabledDefaults;
+    // 历史偏好里的非法排除名（超长/命中授权根上级段/重复/超量）先清理，避免冷启动整棵索引被误排除。
+    this.customExcludeNames = ExcludePolicy.sanitizeCustomNames(
+      snapshot.customExcludeNames, authorized.path, snapshot.disabledDefaults);
+    if (this.customExcludeNames.length !== snapshot.customExcludeNames.length) {
+      // 不静默吞掉历史无效项：提示用户已被清理，其余编辑与勾选保持原样。
+      this.message = '已自动清理历史排除名单中不合法或超出上限的条目，请检查后保存。';
+    }
     // 与主页同一判据：提交过就尊重原有选择（哪怕是空），只有从未提交过才用默认目录。
     // 同时按当前授权根过滤，避免用户重新授权到其他目录后残留越界路径。
+    const defaults: string[] = this.defaultRepository.defaultIncludes(authorized.path);
+    let validIncludes: string[] = [];
+    let validExcludes: string[] = [];
     if (snapshot.saved) {
-      const validIncludes: string[] = snapshot.includes.filter(
+      validIncludes = snapshot.includes.filter(
         (p: string): boolean => SelectionModel.isUnder(p, authorized.path)
       );
-      const validExcludes: string[] = snapshot.excludes.filter(
+      validExcludes = snapshot.excludes.filter(
         (p: string): boolean => SelectionModel.isUnder(p, authorized.path)
       );
-      this.model.load(validIncludes, validExcludes);
     } else {
-      this.model.load(this.defaultRepository.defaultIncludes(authorized.path), []);
+      validIncludes = defaults;
     }
+    // 旧数据迁移：根被勾选 → 成对展开默认子目录并保留 root 级排除（P2-31）。
+    const migrated: RootExpansionResult = migrateRootInclude(
+      validIncludes, validExcludes, authorized.path, defaults);
+    this.model.load(migrated.includes, migrated.excludes);
 
     this.root = new TreeNode(authorized.path, authorized.label, 0, false, null);
     this.root.expanded = true;
-    this.loadChildren(this.root);
-    this.expandRootSelection(authorized.path);
+    await this.loadChildren(this.root);
+    if (this.disposed) {
+      return;
+    }
     this.model.pruneByExcludedNames(authorized.path, this.effectiveNames());
     this.syncStatesAndSummary();
     this.rebuildVisible();
     // 记录基线：之后的 dirty 一律由「当前状态 vs 这份基线」算出。
     this.baseline = this.snapshotOf();
     this.ready = true;
+  }
+
+  /** 页面关闭时释放异步加载：迟到结果不再写回界面。 */
+  dispose(): void {
+    this.disposed = true;
+    this.loadingPaths = [];
   }
 
   // —— 展开与勾选 ——
@@ -110,15 +137,25 @@ export class DirectoryTreeViewModel {
       return;
     }
     if (node.expanded) {
+      if (!node.loaded) {
+        if (this.isNodeLoading(node.path)) {
+          return;
+        }
+        if (this.loadErrorPath === node.path) {
+          // 读取失败后再点一次行 = 重试，而不是先折叠掉失败提示。
+          this.loadChildren(node);
+          return;
+        }
+      }
       node.expanded = false;
       this.rebuildVisible();
       return;
     }
     node.expanded = true;
-    if (!node.loaded) {
+    this.rebuildVisible();
+    if (!node.loaded && !this.isNodeLoading(node.path)) {
       this.loadChildren(node);
     }
-    this.rebuildVisible();
   }
 
   /**
@@ -137,24 +174,6 @@ export class DirectoryTreeViewModel {
     this.model.toggle(node.path, next);
     this.syncStatesAndSummary();
     this.refreshDirty();
-  }
-
-  /**
-   * 把「根被勾选」的历史数据展开成默认三个子目录。
-   *
-   * 根不再参与勾选，但旧版本保存过 includes=[根]（等价于"整个目录都要"）。
-   * 直接忽略会丢掉用户的设置，所以按默认范围展开；原本针对根做的挖洞
-   * 在归一化时会被自动清理（它们不再落在任何包含项之下）。
-   */
-  private expandRootSelection(rootPath: string): void {
-    const includes: string[] = this.model.getIncludes();
-    if (includes.indexOf(rootPath) < 0) {
-      return;
-    }
-    this.model.load(
-      expandRootInclude(includes, rootPath, this.defaultRepository.defaultIncludes(rootPath)),
-      this.model.getExcludes()
-    );
   }
 
   // —— 名字级排除与勾选的冲突 ——
@@ -203,7 +222,7 @@ export class DirectoryTreeViewModel {
       }
     } else if (source === BLOCK_SOURCE_CUSTOM) {
       this.customExcludeNames = this.customExcludeNames.filter(
-        (item: string) => item.toLowerCase() !== targetName.toLowerCase());
+        (item: string) => asciiLowerCase(item) !== asciiLowerCase(targetName));
     } else {
       return;
     }
@@ -256,7 +275,7 @@ export class DirectoryTreeViewModel {
    */
   toggleDefault(name: string, enabled: boolean): void {
     const next: string[] = this.disabledDefaults.filter(
-      (item: string) => item.toLowerCase() !== name.toLowerCase());
+      (item: string) => asciiLowerCase(item) !== asciiLowerCase(name));
     if (!enabled) {
       next.push(name);
     } else {
@@ -278,7 +297,11 @@ export class DirectoryTreeViewModel {
 
   addCustomName(): void {
     const check: AddExcludeCheck = ExcludePolicy.checkAddCustom(
-      this.customExcludeNames, this.model.includedSegmentNames(this.authorizedPath), this.newExcludeName);
+      this.customExcludeNames,
+      this.model.includedSegmentNames(this.authorizedPath),
+      this.newExcludeName,
+      ExcludePolicy.ancestorSegmentsOf(this.authorizedPath),
+      this.disabledDefaults);
     if (!check.ok) {
       this.customExcludeError = check.reason;
       return;
@@ -302,15 +325,86 @@ export class DirectoryTreeViewModel {
 
   /** 当前真正传给引擎的名字集合，用于在界面上显示"生效 N 项"。 */
   effectiveNames(): string[] {
-    return ExcludePolicy.effectiveNames(this.disabledDefaults, this.customExcludeNames);
+    const safeCustom: string[] = ExcludePolicy.sanitizeCustomNames(
+      this.customExcludeNames, this.authorizedPath, this.disabledDefaults);
+    return ExcludePolicy.effectiveNames(this.disabledDefaults, safeCustom);
   }
 
   // —— 内部 ——
 
-  /** 单目录超过一页时提示，避免用户以为目录是空的。 */
-  private loadChildren(node: TreeNode): void {
+  isNodeLoading(path: string): boolean {
+    return this.loadingPaths.indexOf(path) >= 0;
+  }
+
+  /** 重试最近一次读取失败的目录（行内/顶部错误条的「重试」入口）。 */
+  retryLoad(): void {
+    if (this.disposed || this.loadErrorPath.length === 0 || this.root === null) {
+      return;
+    }
+    const node: TreeNode | null = this.findNode(this.root, this.loadErrorPath);
+    if (node === null) {
+      this.loadErrorPath = '';
+      this.loadErrorText = '';
+      return;
+    }
+    node.expanded = true;
+    this.rebuildVisible();
+    this.loadChildren(node);
+  }
+
+  private findNode(node: TreeNode, path: string): TreeNode | null {
+    if (node.path === path) {
+      return node;
+    }
+    for (const child of node.children) {
+      const found: TreeNode | null = this.findNode(child, path);
+      if (found !== null) {
+        return found;
+      }
+    }
+    return null;
+  }
+
+  /**
+   * 读取一层子目录。
+   *
+   * 先让出一帧让「读取中」状态上屏，再调用同步 N-API `listSubdirs`（当前原生未提供异步导出，
+   * 真正读盘期间仍会占用 UI 线程——这是已知接口限制）；失败时不再伪装成空目录，
+   * 而是保留展开态、记录 loadErrorPath 供行内与顶部错误条显示并支持重试（P2-35）。
+   */
+  private async loadChildren(node: TreeNode): Promise<void> {
+    if (this.disposed || this.isNodeLoading(node.path)) {
+      return;
+    }
     const names: string[] = this.effectiveNames();
-    const rawDirs: DirNode[] = DirectoryTreeRepository.listDirs(node.path, names);
+    this.loadingPaths = this.loadingPaths.concat([node.path]);
+    // 替换 visible 数组以强制复用行重建：行内「读取中…」依赖路径数组变化及时上屏。
+    this.rebuildVisible();
+    if (this.loadErrorPath === node.path) {
+      this.loadErrorPath = '';
+      this.loadErrorText = '';
+    }
+    // 让出宏任务：先绘制展开箭头与“读取中”提示，不在点击当帧同步阻塞首帧。
+    await new Promise<void>((resolve: () => void) => {
+      setTimeout((): void => {
+        resolve();
+      }, 0);
+    });
+    if (this.disposed) {
+      return;
+    }
+    const result: DirListResult = DirectoryTreeRepository.listDirs(node.path, names);
+    this.loadingPaths = this.loadingPaths.filter((p: string) => p !== node.path);
+    if (this.disposed) {
+      return;
+    }
+    if (!result.ok) {
+      this.loadErrorPath = node.path;
+      this.loadErrorText = '子目录读取失败，请点击重试。';
+      this.rebuildVisible();
+      return;
+    }
+    const rawDirs: DirNode[] = result.dirs;
     const truncated: boolean = rawDirs.length > DirectoryTreeRepository.PAGE_LIMIT;
     const dirs: DirNode[] = truncated ? rawDirs.slice(0, DirectoryTreeRepository.PAGE_LIMIT) : rawDirs;
     // 系统固定排除目录（appdata / Trash / Recent）不可选，直接从目录树中隐藏，避免无意义的禁选提示。
@@ -318,7 +412,11 @@ export class DirectoryTreeViewModel {
       ExcludePolicy.blockSource(dir.name, this.disabledDefaults, this.customExcludeNames) !== BLOCK_SOURCE_SYSTEM);
     const prefix: string = node.path.endsWith('/') ? node.path : `${node.path}/`;
     node.children = visibleDirs.map((dir: DirNode): TreeNode => {
-      const effectiveBlocked: boolean = node.blocked || dir.blocked;
+      // blocked 统一由 ExcludePolicy（与 Rust 对齐的 ASCII 忽略大小写）重算，不直接信任原生 dir.blocked，
+      // 避免非 ASCII 名（如 Ärger）在树上被误置灰而引擎实际仍会扫描（P2-32）。
+      const ownBlocked: boolean = ExcludePolicy.blockSource(
+        dir.name, this.disabledDefaults, this.customExcludeNames).length > 0;
+      const effectiveBlocked: boolean = node.blocked || ownBlocked;
       const child: TreeNode = new TreeNode(`${prefix}${dir.name}`, dir.name, node.depth + 1, effectiveBlocked, node);
       child.checkState = rowState(this.model, child.path, child.blocked);
       return child;
@@ -328,6 +426,7 @@ export class DirectoryTreeViewModel {
     if (truncated) {
       this.message = `目录较多，每层仅显示前 ${DirectoryTreeRepository.PAGE_LIMIT} 项。`;
     }
+    this.rebuildVisible();
   }
 
   /**
@@ -461,6 +560,15 @@ export class DirectoryTreeViewModel {
    */
   async save(): Promise<boolean> {
     if (!this.ready || !this.hasAuthorizedRoot || this.selectionStore === null) {
+      return false;
+    }
+    // 保存前整表校验：与 Rust 的 512 字节/1024 项上限及授权根上级段冲突校验保持一致，
+    // 不合法时给出明确原因并保留全部编辑，绝不静默截断/丢弃（P3-13）。
+    const validation: AddExcludeCheck = ExcludePolicy.validateCustomNames(
+      this.customExcludeNames, this.disabledDefaults, this.authorizedPath);
+    if (!validation.ok) {
+      this.message = validation.reason;
+      this.customExcludeError = validation.reason;
       return false;
     }
     const snapshot: SelectionSnapshot = this.snapshotOf();

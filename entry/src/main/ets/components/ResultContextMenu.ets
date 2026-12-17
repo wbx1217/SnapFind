@@ -22,6 +22,13 @@ const DIVIDER_BLOCK_HEIGHT: number = 7;
 @ComponentV2
 export struct ResultContextMenu {
   @Param isFolder: boolean = false;
+  /**
+   * 能力开关（P2-22）：Treemap 是只读分析视图，不提供「复制文件」与「删除」，
+   * 由调用方显式关掉当项而不是渲染一个点击无动作的死菜单项；默认 true 保持列表菜单行为不变。
+   */
+  @Param allowFileCopy: boolean = true;
+  @Param allowDelete: boolean = true;
+  @Param allowShare: boolean = true;
   @Event onOpen: () => void = (): void => {};
   @Event onPreview: () => void = (): void => {};
   @Event onLocate: () => void = (): void => {};
@@ -36,41 +43,55 @@ export struct ResultContextMenu {
 
   private triggered: boolean = false;
 
-  /** 根据菜单项布局精确计算各选项的纵向坐标，避免运行时测量抖动。 */
+  /** 菜单按「主操作 / 定位与复制 / 分享与删除」三组排布，空组整组省略；组间有分隔线与间距。 */
+  private hasDangerGroup(): boolean {
+    return (!this.isFolder && this.allowShare) || this.allowDelete;
+  }
+
+  /**
+   * 根据能力开关动态计算各选项的纵向坐标，避免运行时测量抖动。
+   * 必须与 build() 中的渲染顺序严格一致（隐藏项不占位、空组不画分隔线）。
+   */
   private offsetYOf(key: string): number {
+    const groups: string[][] = [];
+    const primary: string[] = [KEY_OPEN];
+    if (!this.isFolder) {
+      primary.push(KEY_PREVIEW);
+    }
+    groups.push(primary);
+    const secondary: string[] = [];
+    if (!this.isFolder) {
+      secondary.push(KEY_LOCATE);
+    }
+    if (this.allowFileCopy) {
+      secondary.push(KEY_COPY_FILE);
+    }
+    secondary.push(KEY_COPY_PATH);
+    groups.push(secondary);
+    if (this.hasDangerGroup()) {
+      const danger: string[] = [];
+      if (!this.isFolder && this.allowShare) {
+        danger.push(KEY_SHARE);
+      }
+      if (this.allowDelete) {
+        danger.push(KEY_DELETE);
+      }
+      groups.push(danger);
+    }
     const step: number = ITEM_HEIGHT + ITEM_GAP;
-    const afterDivider: number = DIVIDER_BLOCK_HEIGHT + ITEM_GAP;
-    if (this.isFolder) {
-      if (key === KEY_OPEN) {
-        return 0;
+    let y: number = 0;
+    for (let g: number = 0; g < groups.length; g++) {
+      for (const groupKey of groups[g]) {
+        if (groupKey === key) {
+          return y;
+        }
+        y += step;
       }
-      if (key === KEY_COPY_FILE) {
-        return step + afterDivider;
+      if (g < groups.length - 1) {
+        y += DIVIDER_BLOCK_HEIGHT + ITEM_GAP;
       }
-      if (key === KEY_COPY_PATH) {
-        return step * 2 + afterDivider;
-      }
-      return step * 3 + afterDivider * 2;
     }
-    if (key === KEY_OPEN) {
-      return 0;
-    }
-    if (key === KEY_PREVIEW) {
-      return step;
-    }
-    if (key === KEY_LOCATE) {
-      return step * 2 + afterDivider;
-    }
-    if (key === KEY_COPY_FILE) {
-      return step * 3 + afterDivider;
-    }
-    if (key === KEY_COPY_PATH) {
-      return step * 4 + afterDivider;
-    }
-    if (key === KEY_SHARE) {
-      return step * 5 + afterDivider * 2;
-    }
-    return step * 6 + afterDivider * 2;
+    return 0;
   }
 
   private movePillTo(key: string): void {
@@ -227,14 +248,16 @@ export struct ResultContextMenu {
           )
         }
 
-        this.menuActionRow(
-          KEY_COPY_FILE,
-          '复制',
-          $r('sys.symbol.doc_text_on_doc_text'),
-          () => {
-            this.onCopyFile();
-          }
-        )
+        if (this.allowFileCopy) {
+          this.menuActionRow(
+            KEY_COPY_FILE,
+            '复制',
+            $r('sys.symbol.doc_text_on_doc_text'),
+            () => {
+              this.onCopyFile();
+            }
+          )
+        }
 
         this.menuActionRow(
           KEY_COPY_PATH,
@@ -245,28 +268,32 @@ export struct ResultContextMenu {
           }
         )
 
-        this.menuDivider()
+        if (this.hasDangerGroup()) {
+          this.menuDivider()
 
-        if (!this.isFolder) {
-          this.menuActionRow(
-            KEY_SHARE,
-            '分享',
-            $r('sys.symbol.share'),
-            () => {
-              this.onShare();
-            }
-          )
+          if (!this.isFolder && this.allowShare) {
+            this.menuActionRow(
+              KEY_SHARE,
+              '分享',
+              $r('sys.symbol.share'),
+              () => {
+                this.onShare();
+              }
+            )
+          }
+
+          if (this.allowDelete) {
+            this.menuActionRow(
+              KEY_DELETE,
+              '删除',
+              $r('sys.symbol.trash'),
+              () => {
+                this.onDelete();
+              },
+              true
+            )
+          }
         }
-
-        this.menuActionRow(
-          KEY_DELETE,
-          '删除',
-          $r('sys.symbol.trash'),
-          () => {
-            this.onDelete();
-          },
-          true
-        )
       }
       .width('100%')
     }

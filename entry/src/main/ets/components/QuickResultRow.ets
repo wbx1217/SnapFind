@@ -85,7 +85,7 @@ export struct QuickResultRow {
               .fontSize(13.5)
               .fontWeight(seg.highlight ? FontWeight.Bold : FontWeight.Medium)
               .fontColor(seg.highlight ? AppColor.textEmphasize : AppColor.textPrimary)
-          }, (seg: HighlightSegment, idx: number) => `${idx}_${seg.text}`)
+          }, (seg: HighlightSegment, idx: number) => `${idx}_${seg.highlight ? 1 : 0}_${seg.text}`)
         }
         .maxLines(1)
         .textOverflow({ overflow: TextOverflow.Ellipsis })

@@ -3,8 +3,12 @@ import { promptAction } from '@kit.ArkUI';
 import { DefaultExclude, EXCLUDE_GROUPS, ExcludeGroup } from '../common/constants/DefaultExcludes';
 import { AppColor, AppRadius, AppSpace, AppText } from '../common/theme/AppTheme';
 import { TreeNode } from '../data/model/TreeNode';
+import { asciiLowerCase } from '../domain/ExcludePolicy';
 import { DirectoryTreeViewModel } from '../viewmodel/DirectoryTreeViewModel';
 import { DirectoryTreeRootRow, DirectoryTreeRow } from './DirectoryTreeRow';
+
+/** 面板宽度低于该值时改为上下单栏，避免 360~560vp 窄窗下双栏把目录名挤没。 */
+const COMPACT_BREAKPOINT: number = 560;
 
 /**
  * 右侧滑出式「索引范围」半模态面板：
@@ -12,24 +16,31 @@ import { DirectoryTreeRootRow, DirectoryTreeRow } from './DirectoryTreeRow';
  * - 统一温润底色（AppColor.surface），左右两大区块（「目录选择」与「排除规则」）不铺高亮底色，仅以柔和细边框划分层级；
  * - 右栏将「默认排除（依赖与包缓存）」与「自定义排除」收拢在同一「排除规则」大卡片内，内部以轻边框子块自然分隔，
  *   预设排除项采用紧凑流式胶囊（一排 3~5 个）。
+ * - 响应式（P2-20）：自身约束 `maxWidth: 100%` 不超出窗口；实测宽度 < 560vp 时切为上下单栏。
+ * - 保存态（P3-08）：`@Local saving` 驱动按钮 loading/禁用与取消反馈，不再静默忽略点击。
  */
 @ComponentV2
 export struct DirectoryScopeSheet {
   /** 首次授权自动打开时为 true，主按钮默认高亮方便一键确认开始扫描。 */
   @Param initialSetup: boolean = false;
-  /** 面板宽度（由父级按窗口断点响应式计算）。 */
+  /** 面板期望宽度（由父级按窗口断点响应式计算；本组件仍会自行约束不超过可用宽度）。 */
   @Param sheetWidth: number = 720;
   /** 外部请求关闭信号（遮罩点击 / Esc 键自增），触发与取消按钮一致的未保存确认。 */
   @Param closeRequestToken: number = 0;
   @Event onClose: () => void = (): void => {};
   @Event onSaved: () => void = (): void => {};
+  /** 确认撤销目录授权后的回调：由页面调用 SearchViewModel.revokeAuthorization()（清空授权/范围/索引）。 */
+  @Event onRevoke: () => void = (): void => {};
 
   @Local vm: DirectoryTreeViewModel = new DirectoryTreeViewModel();
   @Local hoveredGroupId: string = '';
   @Local hoveredExcludeName: string = '';
+  @Local saving: boolean = false;
+  /** 根节点 onAreaChange 实测宽度（vp），用于窄窗切单栏与顶栏精简。 */
+  @Local measuredWidth: number = 0;
   private closeDialogOpen: boolean = false;
   private blockedDialogOpen: boolean = false;
-  private saving: boolean = false;
+  private revokeDialogOpen: boolean = false;
   private disposed: boolean = false;
 
   @Monitor('closeRequestToken')
@@ -41,11 +52,14 @@ export struct DirectoryScopeSheet {
 
   aboutToAppear(): void {
     this.disposed = false;
+    this.saving = false;
+    this.revokeDialogOpen = false;
     this.vm.initialize(this.getUIContext().getHostContext() as common.UIAbilityContext);
   }
 
   aboutToDisappear(): void {
     this.disposed = true;
+    this.vm.dispose();
   }
 
   private canSave(): boolean {
@@ -54,6 +68,18 @@ export struct DirectoryScopeSheet {
 
   private canSaveHighlight(): boolean {
     return this.canSave() && (this.initialSetup || this.vm.dirty);
+  }
+
+  private isCompactLayout(): boolean {
+    return this.measuredWidth > 0 && this.measuredWidth < COMPACT_BREAKPOINT;
+  }
+
+  private showToast(message: string): void {
+    try {
+      this.getUIContext().getPromptAction().showToast({ message: message, duration: 1600 });
+    } catch (_err) {
+      // ignore
+    }
   }
 
   build() {
@@ -69,24 +95,34 @@ export struct DirectoryScopeSheet {
           .fontSize(AppText.section)
           .fontWeight(FontWeight.Bold)
           .fontColor(AppColor.textPrimary)
+          .maxLines(1)
+          .flexShrink(0)
 
         if (this.vm.ready) {
           Row({ space: 5 }) {
             Text(this.vm.countLabel())
               .fontSize(11)
               .fontColor(AppColor.textSecondary)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .flexShrink(1)
             if (this.vm.dirty) {
               Row()
                 .width(5)
                 .height(5)
                 .borderRadius(2.5)
                 .backgroundColor(AppColor.brand)
-              Text('未保存')
-                .fontSize(11)
-                .fontWeight(FontWeight.Medium)
-                .fontColor(AppColor.textEmphasize)
+                .flexShrink(0)
+              if (!this.isCompactLayout()) {
+                Text('未保存')
+                  .fontSize(11)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor(AppColor.textEmphasize)
+                  .maxLines(1)
+              }
             }
           }
+          .constraintSize({ maxWidth: this.isCompactLayout() ? 112 : 260 })
           .padding({ left: 8, right: 8, top: 2, bottom: 2 })
           .borderRadius(10)
           .backgroundColor(this.vm.dirty ? AppColor.select : AppColor.subtleSurface)
@@ -98,7 +134,7 @@ export struct DirectoryScopeSheet {
 
         Blank()
 
-        // 取消
+        // 取消：保存进行中禁用并给出反馈（不静默吞点击）
         Row() {
           Text('取消')
             .fontSize(AppText.caption)
@@ -111,7 +147,10 @@ export struct DirectoryScopeSheet {
         .justifyContent(FlexAlign.Center)
         .backgroundColor(AppColor.surface)
         .border({ width: 0.6, color: AppColor.cardBorder })
-        .hoverEffect(HoverEffect.Highlight)
+        .hoverEffect(this.saving ? HoverEffect.None : HoverEffect.Highlight)
+        .opacity(this.saving ? 0.45 : 1)
+        .enabled(!this.saving)
+        .flexShrink(0)
         .stateStyles({
           pressed: {
             .backgroundColor(AppColor.fill)
@@ -121,9 +160,17 @@ export struct DirectoryScopeSheet {
           this.requestClose();
         })
 
-        // 保存 / 开始扫描
-        Row() {
-          Text(this.initialSetup && this.vm.checkedCount > 0 ? '开始扫描' : '保存')
+        // 保存 / 开始扫描：saving 为响应式 @Local，按钮显示「保存中…」并禁用防重入
+        Row({ space: 5 }) {
+          if (this.saving) {
+            LoadingProgress()
+              .width(11)
+              .height(11)
+              .color(this.canSaveHighlight() ? Color.White : AppColor.textSecondary)
+          }
+          Text(this.saving
+            ? '保存中…'
+            : (this.initialSetup && this.vm.checkedCount > 0 ? '开始扫描' : '保存'))
             .fontSize(AppText.caption)
             .fontWeight(FontWeight.Medium)
             .fontColor(this.canSaveHighlight() ? Color.White : AppColor.textTertiary)
@@ -146,9 +193,10 @@ export struct DirectoryScopeSheet {
           color: 'rgba(37, 99, 235, 0.14)',
           offsetY: 2,
         } : undefined)
-        .opacity(this.canSave() ? 1.0 : 0.55)
-        .enabled(this.canSave())
-        .hoverEffect(this.canSaveHighlight() ? HoverEffect.Highlight : HoverEffect.None)
+        .opacity(this.saving ? 0.78 : (this.canSave() ? 1.0 : 0.55))
+        .enabled(this.canSave() && !this.saving)
+        .hoverEffect(this.canSaveHighlight() && !this.saving ? HoverEffect.Highlight : HoverEffect.None)
+        .flexShrink(0)
         .onClick(() => {
           this.onSaveAndClose();
         })
@@ -158,7 +206,42 @@ export struct DirectoryScopeSheet {
       .padding({ left: AppSpace.lg, right: AppSpace.lg })
       .border({ width: { bottom: 0.5 }, color: { bottom: AppColor.cardBorder } })
 
-      // 顶层状态提示条（保存失败、授权缺失、单层目录截断等始终可见，不会被右侧滚动折叠）
+      // 3. 撤销授权入口：低存在感的右对齐文字操作，仅已授权时显示；窄窗单栏下同样只占一行。
+      if (this.vm.hasAuthorizedRoot) {
+        Row() {
+          Blank()
+          Row({ space: 4 }) {
+            SymbolGlyph($r('sys.symbol.xmark_circle_fill'))
+              .fontSize(11)
+              .fontColor([AppColor.textTertiary])
+            Text('撤销目录授权')
+              .fontSize(11)
+              .fontColor(AppColor.textTertiary)
+              .maxLines(1)
+              .flexShrink(0)
+          }
+          .height(24)
+          .padding({ left: 7, right: 7 })
+          .borderRadius(6)
+          .opacity(this.saving ? 0.4 : 1)
+          .enabled(!this.saving)
+          .hoverEffect(this.saving ? HoverEffect.None : HoverEffect.Highlight)
+          .stateStyles({
+            pressed: {
+              .backgroundColor(AppColor.hover)
+            },
+          })
+          .onClick(() => {
+            this.confirmRevoke();
+          })
+        }
+        .width('100%')
+        .height(28)
+        .padding({ left: AppSpace.lg, right: AppSpace.lg })
+        .alignItems(VerticalAlign.Center)
+      }
+
+      // 顶层状态提示条（保存失败、名单校验失败、授权缺失、单层目录截断等始终可见，不会被右侧滚动折叠）
       if (this.vm.message.length > 0) {
         Row({ space: AppSpace.xs }) {
           SymbolGlyph($r('sys.symbol.info_circle'))
@@ -168,7 +251,7 @@ export struct DirectoryScopeSheet {
             .fontSize(12)
             .fontColor(AppColor.warning)
             .layoutWeight(1)
-            .maxLines(2)
+            .maxLines(3)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
         }
         .width('100%')
@@ -177,130 +260,45 @@ export struct DirectoryScopeSheet {
         .border({ width: { bottom: 0.5 }, color: { bottom: AppColor.cardBorder } })
       }
 
-      // 2. 主体等高双栏：统一极轻通透底，仅以柔和细边框分隔「目录选择」与「排除规则」
-      Row({ space: AppSpace.md }) {
-        // 左栏：目录选择
-        Column() {
-          Row() {
-            Text('目录选择')
-              .fontSize(AppText.caption)
-              .fontWeight(FontWeight.Medium)
-              .fontColor(AppColor.textSecondary)
-            Blank()
-            Text('点目录展开 · 勾选纳入')
-              .fontSize(11)
-              .fontColor(AppColor.textTertiary)
+      // 2. 主体：默认等高双栏；窄窗（< 560vp）自动切上下单栏
+      if (this.isCompactLayout()) {
+        Column({ space: AppSpace.md }) {
+          Column() {
+            this.treePane()
           }
           .width('100%')
-          .height(38)
-          .padding({ left: AppSpace.md, right: AppSpace.md })
+          .layoutWeight(3)
 
-          Divider()
-            .strokeWidth(0.5)
-            .color(AppColor.cardBorder)
-
-          if (!this.vm.ready) {
-            Column() {
-              Text('正在读取目录…')
-                .fontSize(AppText.caption)
-                .fontColor(AppColor.textTertiary)
-            }
-            .width('100%')
-            .layoutWeight(1)
-            .justifyContent(FlexAlign.Center)
-          } else {
-            List() {
-              Repeat<TreeNode>(this.vm.visible)
-                .each((ri: RepeatItem<TreeNode>) => {
-                  ListItem() {
-                    DirectoryTreeRow({
-                      node: ri.item,
-                      onExpandNode: (target: TreeNode) => {
-                        this.vm.onExpand(target);
-                      },
-                      onCheckboxNode: (target: TreeNode) => {
-                        this.onCheckboxClick(target);
-                      },
-                    })
-                  }
-                })
-                .template('root', (ri: RepeatItem<TreeNode>) => {
-                  ListItem() {
-                    DirectoryTreeRootRow({ name: ri.item.name })
-                  }
-                })
-                .templateId((node: TreeNode): string => node.depth === 0 ? 'root' : 'branch')
-                .key((node: TreeNode): string => node.path)
-                .virtualScroll()
-            }
-            .width('100%')
-            .layoutWeight(1)
-            .padding({ top: AppSpace.xs, bottom: AppSpace.sm })
-            .scrollBar(BarState.Auto)
+          Column() {
+            this.excludePane()
           }
+          .width('100%')
+          .layoutWeight(2)
         }
-        .layoutWeight(11)
-        .height('100%')
-        .backgroundColor(AppColor.subtleSurface)
-        .borderRadius(AppRadius.card)
-        .border({ width: 0.6, color: AppColor.cardBorder })
-        .clip(true)
-
-        // 右栏：排除规则大卡片（收拢「默认排除」与「自定义排除」，内部用细边框区分）
-        Column() {
-          Row() {
-            Text('排除规则')
-              .fontSize(AppText.caption)
-              .fontWeight(FontWeight.Medium)
-              .fontColor(AppColor.textSecondary)
-            Blank()
-            Text(`生效 ${this.vm.effectiveCount} 项`)
-              .fontSize(11)
-              .fontColor(AppColor.textTertiary)
+        .width('100%')
+        .layoutWeight(1)
+        .padding(AppSpace.md)
+      } else {
+        Row({ space: AppSpace.md }) {
+          Column() {
+            this.treePane()
           }
-          .width('100%')
-          .height(38)
-          .padding({ left: AppSpace.md, right: AppSpace.md })
+          .layoutWeight(11)
+          .height('100%')
 
-          Divider()
-            .strokeWidth(0.5)
-            .color(AppColor.cardBorder)
-
-          Scroll() {
-            Column() {
-              // 默认排除项分组（如「依赖与包缓存」）
-              ForEach(EXCLUDE_GROUPS, (group: ExcludeGroup) => {
-                this.excludeGroupBlock(group)
-              }, (group: ExcludeGroup) => group.id)
-
-              Divider()
-                .strokeWidth(0.5)
-                .color(AppColor.cardBorder)
-                .margin({ left: AppSpace.md, right: AppSpace.md })
-
-              // 自定义排除
-              this.customExcludeBlock()
-            }
-            .width('100%')
-            .alignItems(HorizontalAlign.Start)
+          Column() {
+            this.excludePane()
           }
-          .width('100%')
-          .layoutWeight(1)
-          .align(Alignment.Top)
-          .scrollBar(BarState.Auto)
+          .layoutWeight(9)
+          .height('100%')
         }
-        .layoutWeight(9)
-        .height('100%')
-        .backgroundColor(AppColor.subtleSurface)
-        .borderRadius(AppRadius.card)
-        .border({ width: 0.6, color: AppColor.cardBorder })
-        .clip(true)
+        .width('100%')
+        .layoutWeight(1)
+        .padding(AppSpace.md)
       }
-      .width('100%')
-      .layoutWeight(1)
-      .padding(AppSpace.md)
     }
     .width(this.sheetWidth)
+    .constraintSize({ maxWidth: '100%' })
     .height('100%')
     .backgroundBlurStyle(BlurStyle.COMPONENT_ULTRA_THICK, {
       policy: BlurStyleActivePolicy.ALWAYS_ACTIVE,
@@ -314,11 +312,184 @@ export struct DirectoryScopeSheet {
       offsetY: 4,
     })
     .clip(true)
+    .onAreaChange((_oldVal: Area, newVal: Area) => {
+      const w: number = Number(newVal.width);
+      if (w > 0 && Math.abs(w - this.measuredWidth) >= 1) {
+        this.measuredWidth = w;
+      }
+    })
   }
 
-  /** 请求关闭：无改动直接收起，有未保存改动时先二次确认（防重复弹窗与保存期并发关闭）。 */
+  /** 左栏：目录选择（独立 @Builder 便于窄窗单栏复用）。 */
+  @Builder
+  private treePane() {
+    Column() {
+      Row() {
+        Text('目录选择')
+          .fontSize(AppText.caption)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(AppColor.textSecondary)
+        Blank()
+        Text('点目录展开 · 勾选纳入')
+          .fontSize(11)
+          .fontColor(AppColor.textTertiary)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+      }
+      .width('100%')
+      .height(38)
+      .padding({ left: AppSpace.md, right: AppSpace.md })
+
+      Divider()
+        .strokeWidth(0.5)
+        .color(AppColor.cardBorder)
+
+      if (!this.vm.ready) {
+        Column({ space: AppSpace.sm }) {
+          LoadingProgress()
+            .width(18)
+            .height(18)
+            .color(AppColor.textTertiary)
+          Text('正在读取目录…')
+            .fontSize(AppText.caption)
+            .fontColor(AppColor.textTertiary)
+        }
+        .width('100%')
+        .layoutWeight(1)
+        .justifyContent(FlexAlign.Center)
+      } else {
+        // 子目录读取失败提示条：明确失败原因（不是空目录）并提供重试入口（P2-35）
+        if (this.vm.loadErrorText.length > 0) {
+          Row({ space: AppSpace.xs }) {
+            SymbolGlyph($r('sys.symbol.info_circle'))
+              .fontSize(12)
+              .fontColor([AppColor.warning])
+            Text(this.vm.loadErrorText)
+              .fontSize(11)
+              .fontColor(AppColor.warning)
+              .layoutWeight(1)
+              .maxLines(2)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+            Text('重试')
+              .fontSize(11)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(AppColor.textEmphasize)
+              .padding({ left: 7, right: 7, top: 3, bottom: 3 })
+              .borderRadius(6)
+              .backgroundColor(AppColor.surface)
+              .border({ width: 0.6, color: AppColor.cardBorder })
+              .flexShrink(0)
+              .onClick(() => {
+                this.vm.retryLoad();
+              })
+          }
+          .width('100%')
+          .padding({ left: AppSpace.md, right: AppSpace.md, top: 6, bottom: 6 })
+          .backgroundColor(AppColor.surface)
+          .border({ width: { bottom: 0.5 }, color: { bottom: AppColor.cardBorder } })
+        }
+
+        List() {
+          Repeat<TreeNode>(this.vm.visible)
+            .each((ri: RepeatItem<TreeNode>) => {
+              ListItem() {
+                DirectoryTreeRow({
+                  node: ri.item,
+                  loading: this.vm.isNodeLoading(ri.item.path),
+                  loadFailed: this.vm.loadErrorPath === ri.item.path,
+                  onExpandNode: (target: TreeNode) => {
+                    this.vm.onExpand(target);
+                  },
+                  onCheckboxNode: (target: TreeNode) => {
+                    this.onCheckboxClick(target);
+                  },
+                })
+              }
+            })
+            .template('root', (ri: RepeatItem<TreeNode>) => {
+              ListItem() {
+                DirectoryTreeRootRow({ name: ri.item.name })
+              }
+            })
+            .templateId((node: TreeNode): string => node.depth === 0 ? 'root' : 'branch')
+            .key((node: TreeNode): string => node.path)
+            .virtualScroll()
+        }
+        .width('100%')
+        .layoutWeight(1)
+        .padding({ top: AppSpace.xs, bottom: AppSpace.sm })
+        .scrollBar(BarState.Auto)
+      }
+    }
+    .width('100%')
+    .height('100%')
+    .backgroundColor(AppColor.subtleSurface)
+    .borderRadius(AppRadius.card)
+    .border({ width: 0.6, color: AppColor.cardBorder })
+    .clip(true)
+  }
+
+  /** 右栏：排除规则大卡片（收拢「默认排除」与「自定义排除」，内部用细边框区分）。 */
+  @Builder
+  private excludePane() {
+    Column() {
+      Row() {
+        Text('排除规则')
+          .fontSize(AppText.caption)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(AppColor.textSecondary)
+        Blank()
+        Text(`生效 ${this.vm.effectiveCount} 项`)
+          .fontSize(11)
+          .fontColor(AppColor.textTertiary)
+          .maxLines(1)
+      }
+      .width('100%')
+      .height(38)
+      .padding({ left: AppSpace.md, right: AppSpace.md })
+
+      Divider()
+        .strokeWidth(0.5)
+        .color(AppColor.cardBorder)
+
+      Scroll() {
+        Column() {
+          // 默认排除项分组（如「依赖与包缓存」）
+          ForEach(EXCLUDE_GROUPS, (group: ExcludeGroup) => {
+            this.excludeGroupBlock(group)
+          }, (group: ExcludeGroup) => group.id)
+
+          Divider()
+            .strokeWidth(0.5)
+            .color(AppColor.cardBorder)
+            .margin({ left: AppSpace.md, right: AppSpace.md })
+
+          // 自定义排除
+          this.customExcludeBlock()
+        }
+        .width('100%')
+        .alignItems(HorizontalAlign.Start)
+      }
+      .width('100%')
+      .layoutWeight(1)
+      .align(Alignment.Top)
+      .scrollBar(BarState.Auto)
+    }
+    .width('100%')
+    .height('100%')
+    .backgroundColor(AppColor.subtleSurface)
+    .borderRadius(AppRadius.card)
+    .border({ width: 0.6, color: AppColor.cardBorder })
+    .clip(true)
+  }
+
+  /** 请求关闭：保存中先给明确反馈并拒绝；无改动直接收起，有未保存改动时二次确认。 */
   private requestClose(): void {
-    if (this.saving || this.disposed) {
+    if (this.disposed || this.revokeDialogOpen) {
+      return;
+    }
+    if (this.saving) {
+      this.showToast('正在保存，请稍候…');
       return;
     }
     if (!this.vm.dirty) {
@@ -346,9 +517,52 @@ export struct DirectoryScopeSheet {
     });
   }
 
+  /**
+   * 撤销目录授权二次确认（P2-33 后续入口）。
+   * 只在已授权且没有其它对话框/保存进行中时弹出；确认后先调用 onRevoke（页面执行
+   * SearchViewModel.revokeAuthorization() → ScanRootManager.revoke()，清空本地授权记录、
+   * 持久化权限、索引范围与引擎结果），随后 onClose 收起抽屉；取消不做任何事。
+   */
+  private confirmRevoke(): void {
+    if (this.disposed) {
+      return;
+    }
+    if (this.saving) {
+      this.showToast('正在保存，请稍候…');
+      return;
+    }
+    if (!this.vm.hasAuthorizedRoot || this.revokeDialogOpen || this.closeDialogOpen
+      || this.blockedDialogOpen || this.saving) {
+      return;
+    }
+    this.revokeDialogOpen = true;
+    this.getUIContext().getPromptAction().showDialog({
+      title: '撤销目录授权？',
+      message: '将清空索引范围与本地授权记录，已索引的文件将不再可搜；之后可随时重新授权个人目录。',
+      buttons: [
+        { text: '取消', color: AppColor.textSecondary },
+        { text: '撤销', color: AppColor.alert },
+      ],
+    }).then((result: promptAction.ShowDialogSuccessResponse) => {
+      this.revokeDialogOpen = false;
+      if (this.disposed || result.index !== 1) {
+        return;
+      }
+      if (this.saving) {
+        this.showToast('正在保存，请稍候…');
+        return;
+      }
+      this.onRevoke();
+      this.onClose();
+    }).catch(() => {
+      this.revokeDialogOpen = false;
+    });
+  }
+
   /** 提交保存并通知主界面刷新索引范围（防初始化前误点、未授权态误存与双击重入）。 */
   private async onSaveAndClose(): Promise<void> {
-    if (!this.canSave() || this.saving || this.closeDialogOpen || this.blockedDialogOpen || this.disposed) {
+    if (!this.canSave() || this.saving || this.closeDialogOpen || this.blockedDialogOpen
+      || this.revokeDialogOpen || this.disposed) {
       return;
     }
     if (!this.vm.dirty && !this.initialSetup) {
@@ -362,8 +576,11 @@ export struct DirectoryScopeSheet {
         this.onSaved();
         this.onClose();
       }
+      // 保存失败（含排除名单校验失败）：vm.message 已给出原因，页面保持打开、编辑不丢失，按钮恢复可点。
     } finally {
-      this.saving = false;
+      if (!this.disposed) {
+        this.saving = false;
+      }
     }
   }
 
@@ -378,7 +595,7 @@ export struct DirectoryScopeSheet {
       return;
     }
     const blockingName: string = this.vm.blockingNameOf(node);
-    const byAncestor: boolean = blockingName.toLowerCase() !== node.name.toLowerCase();
+    const byAncestor: boolean = asciiLowerCase(blockingName) !== asciiLowerCase(node.name);
     if (this.vm.isBlockedBySystem(blockingName)) {
       try {
         this.getUIContext().getPromptAction().showToast({
@@ -392,7 +609,7 @@ export struct DirectoryScopeSheet {
       }
       return;
     }
-    if (this.blockedDialogOpen || this.closeDialogOpen || this.saving || this.disposed) {
+    if (this.blockedDialogOpen || this.closeDialogOpen || this.revokeDialogOpen || this.saving || this.disposed) {
       return;
     }
     this.blockedDialogOpen = true;
@@ -526,6 +743,7 @@ export struct DirectoryScopeSheet {
           Text(`${this.vm.customExcludeNames.length} 项`)
             .fontSize(11)
             .fontColor(AppColor.textTertiary)
+            .maxLines(1)
         }
       }
       .width('100%')
@@ -571,6 +789,8 @@ export struct DirectoryScopeSheet {
           .fontSize(11)
           .fontColor(AppColor.warning)
           .width('100%')
+          .maxLines(3)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
       }
 
       if (this.vm.customExcludeNames.length > 0) {
@@ -580,6 +800,9 @@ export struct DirectoryScopeSheet {
               Text(name)
                 .fontSize(11)
                 .fontColor(AppColor.textPrimary)
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+                .constraintSize({ maxWidth: 180 })
               SymbolGlyph($r('sys.symbol.xmark'))
                 .fontSize(9)
                 .fontColor([AppColor.textTertiary])

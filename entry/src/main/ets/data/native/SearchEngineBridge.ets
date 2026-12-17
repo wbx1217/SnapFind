@@ -71,9 +71,22 @@ export class SearchEngineBridge {
     exts: string[],
     mode: number = 0,
     utcOffsetSec: number = 0,
-    searchSeq: number = 0
+    searchSeq: number = 0,
+    searchLane: number = 0
   ): Promise<SearchResult> {
-    return engine.searchAsync(query, typeMask, limit, sortField, sortAsc, exts, mode, utcOffsetSec, searchSeq);
+    // P2-02：searchSeq 的取消水位线按 lane 隔离（0=主窗，1=快搜），跨窗口互不取消。
+    return engine.searchAsync(
+      query,
+      typeMask,
+      limit,
+      sortField,
+      sortAsc,
+      exts,
+      mode,
+      utcOffsetSec,
+      searchSeq,
+      searchLane
+    );
   }
 
   static refreshDir(dirPath: string): Promise<boolean> {

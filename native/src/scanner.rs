@@ -4,13 +4,35 @@ use crate::index::{FileIndex, UpsertStat};
 use crate::model::{join_dir_name, split_parent_name, IndexBuilder, IndexStore};
 use std::collections::{HashSet, VecDeque};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 /// 热目录时间窗口：最近 7 天内修改过的目录始终执行真实 `stat`，兜底捕获原地改写。
 const HOT_DIR_WINDOW_SECS: i64 = 7 * 86_400;
 /// `racy-git` 防同秒写入竞争窗口（秒）。
 const RACY_GUARD_SECS: i64 = 2;
+
+/// 目录时间戳落在扫描起点 racy 窗口内时写入的“不可剪枝”哨兵（P1-01）。
+///
+/// 全量扫描在 readdir 之后才采目录 mtime/ctime；若采到的时间已经接近/晚于扫描起点，
+/// 就无法证明 readdir 与采样之间目录没有变化。哨兵永不等于真实目录时间戳，因此下次
+/// 增量一定不会剪枝该目录；下次重新 readdir 后若时间已足够旧，才会写回真实时间戳。
+pub const DIR_META_SENTINEL: (i64, i64) = (i64::MAX, i64::MAX);
+
+/// 把“采样得到的目录时间戳”转换为可写入快照/新索引的值。
+///
+/// 仅当 mtime **且** ctime 都早于 `scan_started_sec - RACY_GUARD_SECS` 时才可信：
+/// 任何在扫描期间发生的目录变更都会把 mtime/ctime 推到扫描起点之后或附近。
+#[inline]
+fn dir_meta_for_snapshot(mtime: i64, ctime: i64, scan_started_sec: i64) -> (i64, i64) {
+    if scan_started_sec > 0 {
+        let threshold = scan_started_sec.saturating_sub(RACY_GUARD_SECS);
+        if mtime >= threshold || ctime >= threshold {
+            return DIR_META_SENTINEL;
+        }
+    }
+    (mtime, ctime)
+}
 
 /// 扫描模式：`Incremental`（冷启动默认，启用 `plocate` 目录时间戳双剪枝）vs `Full`（手动全量重扫）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,12 +82,19 @@ pub struct ScanJob {
     index: Arc<FileIndex>,
     gen: u64,
     mode: ScanMode,
+    /// 本代扫描所用配置的指纹（由 engine 传入，与 `commit_namespace` 原子发布供快照落盘）。
+    config_hash: u64,
+    /// 本代扫描开始时的 Unix 秒时间戳（`scan_namespace` 入口写入），用于 P1-01 racy 判据。
+    scan_started_sec: AtomicI64,
     /// 命名空间提交后的回调（立刻落盘，防止中途退出白扫）。
     on_namespace_done: Option<Box<dyn Fn() + Send + Sync>>,
     /// 全部元数据校准完成后的回调（补落一次带真实 size/mtime 的快照）。
     on_calibration_done: Option<Box<dyn Fn() + Send + Sync>>,
     #[cfg(test)]
     now_override: Option<i64>,
+    /// 测试钩子：阶段 1 提交之后、阶段 2 校准之前执行（用于确定性构造阶段间变更/失败）。
+    #[cfg(test)]
+    between_hook: Option<Box<dyn Fn() + Send + Sync>>,
 }
 
 #[derive(Default)]
@@ -86,13 +115,20 @@ pub struct NamespaceStat {
     pub elapsed_ms: u128,
     pub total: usize,
     pub dirs: usize,
-    pub store: Arc<IndexStore>,
+    pub walked_roots: usize,
+    /// 已计入 `errors_walk` 的不可遍历根数量（避免 failedCount 把同一个根计数两次，P3）。
+    pub failed_roots: usize,
+    pub roots_total: usize,
+    /// 增量阶段写回的目录时间戳与旧 store 不同（如 sentinel -> real），需推进 persist。
+    pub dir_meta_changed: bool,
 }
 
 pub struct MetaStat {
     pub verified: usize,
     pub failed: usize,
     pub changed: usize,
+    /// 校准阶段写回的目录 `(mtime, ctime)` 与旧值不同（哨兵/草稿 -> 真实），需推进 persist（P3）。
+    pub dir_meta_changed: bool,
     pub elapsed_ms: u128,
     pub dir_sort_ms: u128,
 }
@@ -112,10 +148,14 @@ impl ScanJob {
             index,
             gen,
             mode: ScanMode::Incremental,
+            config_hash: 0,
+            scan_started_sec: AtomicI64::new(0),
             on_namespace_done: None,
             on_calibration_done: None,
             #[cfg(test)]
             now_override: None,
+            #[cfg(test)]
+            between_hook: None,
         }
     }
 
@@ -124,9 +164,21 @@ impl ScanJob {
         self
     }
 
+    /// 记录本代扫描所用配置指纹；命名空间提交时与 store 一起原子发布。
+    pub fn with_config_hash(mut self, config_hash: u64) -> Self {
+        self.config_hash = config_hash;
+        self
+    }
+
     #[cfg(test)]
     pub fn with_now_override(mut self, now_sec: i64) -> Self {
         self.now_override = Some(now_sec);
+        self
+    }
+
+    #[cfg(test)]
+    pub fn with_between_hook(mut self, hook: impl Fn() + Send + Sync + 'static) -> Self {
+        self.between_hook = Some(Box::new(hook));
         self
     }
 
@@ -158,6 +210,21 @@ impl ScanJob {
         let Some(ns) = self.scan_namespace() else {
             return;
         };
+        // P3：errors_walk 已包含硬失败的根，缺失根只统计既未走过也未硬失败的。
+        let walk_failed = ns.errors_walk
+            + ns
+                .roots_total
+                .saturating_sub(ns.walked_roots + ns.failed_roots);
+        let walk_hard = ns.errors_walk;
+        let walk_degraded = walk_hard > 0;
+        // 在提交回调（落盘/裁剪 Overlay）之前先登记健康状态：
+        // 遭遇不可读子树的扫描绝不能让 `save_snapshot` 写出不完整快照（P2-11）。
+        self.index.report_scan_health(
+            self.gen,
+            walk_failed.min(u32::MAX as usize) as u32,
+            partial_scan_message(walk_failed, 0),
+            walk_degraded,
+        );
         crate::log_info!(
             "namespace gen={} mode={:?} +{} ~{} ={} -{} dirs={} pruned_dirs={} err(walk={} name={} utf8={} depth={}) => {} in {}ms",
             self.gen,
@@ -178,12 +245,24 @@ impl ScanJob {
 
         // 始终回调 `on_namespace_done` 以裁剪扫描前的旧 Overlay；
         // 快照落盘本身由 `engine::save_snapshot` 按 `persist_version` 自动跳过零变动写盘。
+        // 目录时间戳变化（如增量把 racy sentinel 写回真实值）只推进持久化版本，不改 revision。
+        if ns.dir_meta_changed && !ns.upsert.has_changes() {
+            self.index.bump_persist_version();
+        }
+        let ns_total = ns.total;
+        let ns_has_changes = ns.upsert.has_changes() || ns.dir_meta_changed;
+        // 立刻释放本地对 Owned `IndexStore` 的强引用，避免校准期间拖住异步落盘后的 Mapped 热切换内存释放。
+        drop(ns);
         if let Some(cb) = on_ns_done {
             cb();
         }
+        #[cfg(test)]
+        if let Some(hook) = &self.between_hook {
+            hook();
+        }
 
         // 阶段 2：按目录聚合 + 热目录路径优先 + 跳过文件夹与已剪枝继承条目 + `statx`/`fstatat`。
-        let Some(meta) = self.scan_meta(&ns.store) else {
+        let Some(meta) = self.scan_meta() else {
             return;
         };
         crate::log_info!(
@@ -196,12 +275,20 @@ impl ScanJob {
             meta.elapsed_ms
         );
 
-        let meta_mutated = meta.changed > 0;
+        let total_failed = walk_failed + meta.failed;
+        self.index.report_scan_health(
+            self.gen,
+            total_failed.min(u32::MAX as usize) as u32,
+            partial_scan_message(walk_failed, meta.failed),
+            walk_degraded,
+        );
+
+        let meta_mutated = meta.changed > 0 || meta.dir_meta_changed;
         if self.index.finish_calibration(self.gen, meta_mutated) {
             guard.finished = true;
             crate::log_info!("scan gen={} done => {} entries", self.gen, self.index.len());
             // 仅当有真实变化的元数据或命名空间变动时补落快照；零变动增量启动 0 字节写盘。
-            if ns.total > 0 && (meta.changed > 0 || ns.upsert.has_changes() || prev_was_empty) {
+            if ns_total > 0 && (meta_mutated || ns_has_changes || prev_was_empty) {
                 if let Some(cb) = on_cal_done {
                     cb();
                 }
@@ -214,10 +301,26 @@ impl ScanJob {
         self.gen != self.index.generation()
     }
 
+    /// 当前扫描的“现在”秒数；测试可用 `with_now_override` 固定，生产路径取系统时钟。
+    fn scan_now_sec(&self) -> i64 {
+        #[cfg(test)]
+        if let Some(v) = self.now_override {
+            return v;
+        }
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() as i64)
+    }
+
     /// 阶段 1：只遍历目录树拿名字与类型，在本地 `IndexBuilder` 里零单条 malloc 构建紧凑存储，
     /// 保留旧索引的 `(size, mtime)` 草稿值，最后一次性原子切换。
     fn scan_namespace(&self) -> Option<NamespaceStat> {
         let started = std::time::Instant::now();
+        // P1-01：记录扫描起点。全量扫描在阶段 2 才采目录时间戳，凡采样值落在
+        // `[scan_started - racy, ..]` 的目录一律写不可剪枝哨兵，避免 readdir 之后的
+        // 变更被下一次增量永久剪掉。
+        let scan_started = self.scan_now_sec();
+        self.scan_started_sec.store(scan_started, Ordering::Release);
         let prev_store = self.index.current_store();
         let mut builder = IndexBuilder::with_capacity(prev_store.len().max(4096));
 
@@ -236,10 +339,16 @@ impl ScanJob {
         let mut last_dir_id: u32 = u32::MAX;
         let mut last_prev_dir_id: Option<u32> = None;
         let mut walked_roots = 0usize;
+        let mut walked_root_paths: Vec<String> = Vec::new();
+        let mut failed_root_count = 0usize;
+        let mut dir_meta_changed = false;
         let mut seen_count = 0usize;
 
-        let normalized_roots = dedup_roots(&self.roots);
+        let normalized_roots = dedup_roots(&self.roots, &self.exclude_names, &exclude_paths);
         let mut pruned_dirs = 0usize;
+        // 非 NotFound 的目录读取失败：保留旧子树，扫描标记为不完整（P2-11）。
+        let mut failed_dirs: Vec<String> = Vec::new();
+        let policy = RefreshPolicy::new(&self.roots, &self.exclude_names, &self.exclude_paths);
 
         // 增量快路径：满足 `ScanMode::Incremental` + 有效快照基线时，走 `plocate` 目录时间戳双剪枝。
         let use_incremental = self.mode == ScanMode::Incremental
@@ -248,57 +357,56 @@ impl ScanJob {
             && prev_store.saved_at_sec > 0;
 
         if use_incremental {
-            let now_sec = {
-                #[cfg(test)]
-                let ov = self.now_override;
-                #[cfg(not(test))]
-                let ov: Option<i64> = None;
-                ov.unwrap_or_else(|| {
-                    std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map_or(0, |d| d.as_secs() as i64)
-                })
-            };
+            let now_sec = scan_started;
             let mut queue: VecDeque<(String, usize)> = VecDeque::new();
             for root in &normalized_roots {
                 if self.is_stale() {
                     return None;
                 }
-                let root_path = Path::new(root);
-                let is_real_dir = std::fs::symlink_metadata(root_path)
-                    .map(|m| m.is_dir())
-                    .unwrap_or(false);
-                if !is_real_dir {
-                    errors.walk += 1;
-                    continue;
-                }
-                walked_roots += 1;
-                // 注册根自身条目（与 jwalk depth=0 保持完全一致）
-                let (root_parent, root_name) = split_parent_name(root);
-                if !root_name.is_empty() {
-                    let rpid = builder.intern_dir(root_parent);
-                    if builder.push_in_dir_inherited(rpid, root_name, KIND_FOLDER, 0, 0, self.gen) {
-                        if prev_store.find_by_path(root).is_some() {
-                            stat.unchanged += 1;
-                        } else {
-                            stat.added += 1;
-                        }
+                match std::fs::symlink_metadata(root) {
+                    Ok(m) if m.is_dir() => queue.push_back((root.clone(), 0)),
+                    Ok(_) => {
+                        errors.walk += 1;
+                        failed_root_count += 1;
+                        failed_dirs.push(root.clone());
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(_) => {
+                        errors.walk += 1;
+                        failed_root_count += 1;
+                        failed_dirs.push(root.clone());
                     }
                 }
-                queue.push_back((root.clone(), 0));
             }
 
             while let Some((dir_path, depth)) = queue.pop_front() {
+                let is_root = depth == 0;
                 seen_count += 1;
                 if (seen_count & 0xFF) == 0 && self.is_stale() {
                     return None;
                 }
-                let Some((cur_mtime, cur_ctime)) = read_dir_mtime_ctime(&dir_path) else {
-                    errors.walk += 1;
-                    continue;
+                let (cur_mtime, cur_ctime) = match read_dir_mtime_ctime_result(&dir_path) {
+                    Ok(v) => v,
+                    Err(kind) if kind == std::io::ErrorKind::NotFound => continue,
+                    Err(_) => {
+                        errors.walk += 1;
+                        if is_root {
+                            failed_root_count += 1;
+                        }
+                        failed_dirs.push(dir_path);
+                        continue;
+                    }
                 };
                 let new_dir_id = builder.intern_dir(&dir_path);
-                builder.set_dir_meta(new_dir_id, cur_mtime, cur_ctime);
+                let (stored_m, stored_c) = dir_meta_for_snapshot(cur_mtime, cur_ctime, scan_started);
+                builder.set_dir_meta(new_dir_id, stored_m, stored_c);
+                if let Some(prev_did) = prev_store.dir_id_of(&dir_path) {
+                    if prev_store.dir_meta(prev_did) != (stored_m, stored_c) {
+                        // P3：哨兵/时间戳写回变化（例如 sentinel -> real）必须推进 persist，
+                        // 否则静默增量扫描后磁盘快照仍保留旧哨兵，下次永远无法剪枝。
+                        dir_meta_changed = true;
+                    }
+                }
 
                 let can_prune = prev_store.dir_id_of(&dir_path).and_then(|prev_did| {
                     let (pm, pc) = prev_store.dir_meta(prev_did);
@@ -318,6 +426,11 @@ impl ScanJob {
                 });
 
                 if let Some(prev_did) = can_prune {
+                    if depth == 0 {
+                        walked_roots += 1;
+                        walked_root_paths.push(dir_path.clone());
+                        register_root_entry(&mut builder, &dir_path, &prev_store, self.gen, &mut stat);
+                    }
                     pruned_dirs += 1;
                     for &doc_id in prev_store.docs_in_dir(prev_did) {
                         let idx = doc_id as usize;
@@ -339,10 +452,23 @@ impl ScanJob {
                 }
 
                 // 未命中剪枝：单次 read_dir 扫描该目录，子目录入队，文件待阶段 2 实测 stat。
-                let Ok(rd) = std::fs::read_dir(&dir_path) else {
-                    errors.walk += 1;
-                    continue;
+                let rd = match std::fs::read_dir(&dir_path) {
+                    Ok(rd) => rd,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(_) => {
+                        errors.walk += 1;
+                        if is_root {
+                            failed_root_count += 1;
+                        }
+                        failed_dirs.push(dir_path);
+                        continue;
+                    }
                 };
+                if depth == 0 {
+                    walked_roots += 1;
+                    walked_root_paths.push(dir_path.clone());
+                    register_root_entry(&mut builder, &dir_path, &prev_store, self.gen, &mut stat);
+                }
                 let prev_did = prev_store.dir_id_of(&dir_path);
                 for entry_res in rd {
                     let Ok(entry) = entry_res else {
@@ -440,15 +566,25 @@ impl ScanJob {
                     return None;
                 }
                 let root_path = Path::new(root);
-                // 用 symlink_metadata 检查 root 本身：不跟随符号链接 root，与 follow_links(false) 一致。
-                let is_real_dir = std::fs::symlink_metadata(root_path)
-                    .map(|m| m.is_dir())
-                    .unwrap_or(false);
-                if !is_real_dir {
-                    errors.walk += 1;
-                    continue;
+                // 只有 root 的 read_dir 真正成功才计为 walked root（P2-11）；
+                // 非 NotFound 失败保留旧子树，NotFound 视为根已不存在。
+                let precheck = match std::fs::symlink_metadata(root_path) {
+                    Ok(m) if m.is_dir() => std::fs::read_dir(root_path).map(|rd| drop(rd)),
+                    Ok(_) => Err(std::io::Error::from(std::io::ErrorKind::NotADirectory)),
+                    Err(e) => Err(e),
+                };
+                match precheck {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(_) => {
+                        errors.walk += 1;
+                        failed_root_count += 1;
+                        failed_dirs.push(root.clone());
+                        continue;
+                    }
                 }
                 walked_roots += 1;
+                walked_root_paths.push(root.clone());
                 let names = Arc::clone(&exclude_names);
                 let paths = Arc::clone(&exclude_paths);
                 let walk_threads = scan_workers();
@@ -466,9 +602,25 @@ impl ScanJob {
                     if (seen_count & 0xFFF) == 0 && self.is_stale() {
                         return None;
                     }
-                    let Ok(walk_entry) = walk_result else {
-                        errors.walk += 1;
-                        continue;
+                    let walk_entry = match walk_result {
+                        Ok(entry) => entry,
+                        Err(err) => {
+                            let missing = err
+                                .io_error()
+                                .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+                            if !missing {
+                                errors.walk += 1;
+                                let failed_path = err
+                                    .path()
+                                    .and_then(|p| p.to_str())
+                                    .map(str::to_string)
+                                    .or_else(|| (err.depth() == 0).then(|| root.clone()));
+                                if let Some(path_str) = failed_path {
+                                    failed_dirs.push(path_str);
+                                }
+                            }
+                            continue;
+                        }
                     };
                     let is_dir = walk_entry.file_type().is_dir();
                     if is_dir && walk_entry.depth() >= MAX_SCAN_DEPTH {
@@ -480,6 +632,22 @@ impl ScanJob {
                         errors.non_utf8 += 1;
                         continue;
                     };
+                    // jwalk 把 read_dir 错误挂在目录条目自身的 `read_children.error` 上
+                    // （而不是作为 Err 迭代项返回）：必须显式检查，否则 EACCES/EIO 会被
+                    // 当成“空目录”并清空旧子树（P2-11）。
+                    if let Some(rc) = &walk_entry.read_children {
+                        if let Some(err) = rc.error() {
+                            let missing = err
+                                .io_error()
+                                .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+                            if missing {
+                                // 目录在父目录 readdir 后消失：不保留该目录条目。
+                                continue;
+                            }
+                            errors.walk += 1;
+                            failed_dirs.push(path_str.to_string());
+                        }
+                    }
                     let (dir_str, name_str) = split_parent_name(path_str);
                     if name_str.is_empty() {
                         errors.no_name += 1;
@@ -539,15 +707,43 @@ impl ScanJob {
             }
         }
 
+        // P2-11：对不可读目录保留旧子树，绝不把一次 EACCES/EIO 当成“整棵子树已删除”。
+        // 只把「本轮真正走过且没有记录失败」的 root 当作接管子树的新结果；
+        // 根级 jwalk 失败也会进入 failed_dirs，其旧数据仍需由 graft 保留。
+        let graft_walked_roots: Vec<String> = walked_root_paths
+            .iter()
+            .filter(|r| !failed_dirs.iter().any(|f| f == *r))
+            .cloned()
+            .collect();
+        for dir in &failed_dirs {
+            stat.unchanged += graft_old_subtree(
+                &prev_store,
+                &mut builder,
+                dir,
+                &policy,
+                &graft_walked_roots,
+            );
+        }
+
         if self.is_stale() {
             return None;
         }
-        if walked_roots == 0 {
+        let roots_total = normalized_roots.len();
+        if walked_roots == 0 && roots_total > 0 {
+            // P3：已被硬错误计入 errors.walk 的根不能再用 roots_total - walked_roots 重复计数。
+            let missing = roots_total.saturating_sub(walked_roots + failed_root_count);
+            let failed = (errors.walk + missing).max(1);
+            let msg = format!(
+                "all roots failed: 0/{} scan roots readable ({} failures)",
+                roots_total, failed
+            );
             crate::log_info!(
                 "namespace gen={} aborted: no walkable root (skipped={})",
                 self.gen,
                 errors.walk
             );
+            self.index
+                .report_scan_health(self.gen, failed.min(u32::MAX as usize) as u32, msg, true);
             self.index.abort_generation(self.gen);
             return None;
         }
@@ -560,7 +756,12 @@ impl ScanJob {
             .saturating_sub(stat.unchanged + stat.updated);
         let changed = stat.has_changes();
 
-        let published = self.index.commit_namespace(self.gen, new_store, changed)?;
+        let _published = self.index.commit_namespace_with_config(
+            self.gen,
+            new_store,
+            changed,
+            self.config_hash,
+        )?;
         Some(NamespaceStat {
             upsert: stat,
             errors_walk: errors.walk,
@@ -571,7 +772,10 @@ impl ScanJob {
             elapsed_ms: started.elapsed().as_millis(),
             total,
             dirs,
-            store: published,
+            walked_roots,
+            failed_roots: failed_root_count,
+            roots_total,
+            dir_meta_changed,
         })
     }
 
@@ -580,18 +784,26 @@ impl ScanJob {
     /// 实测（hmdfs 50k 文件 / 1728 目录）：
     /// - 旧版全路径 `lstat_par2`：25.22 µs/op（乱序冷态 41.49 µs/op）
     /// - 新版 `fstatat_dir_fd_par2`：7.43 µs/op（快 **3.4x ~ 5.6x**）
-    fn scan_meta(&self, store: &Arc<IndexStore>) -> Option<MetaStat> {
+    fn scan_meta(&self) -> Option<MetaStat> {
         let started = std::time::Instant::now();
+        let scan_started = self.scan_started_sec.load(Ordering::Acquire);
+        let (store, store_gen) = self.index.store_with_gen();
+        if store_gen != self.gen {
+            return None;
+        }
         let dir_count = store.dir_count();
         if dir_count == 0 {
             return Some(MetaStat {
                 verified: 0,
                 failed: 0,
                 changed: 0,
+                dir_meta_changed: false,
                 elapsed_ms: 0,
                 dir_sort_ms: 0,
             });
         }
+        // P3：目录时间戳回写（草稿/哨兵 -> 真实）是否发生；完成校准需据此推进 persist。
+        let dir_meta_dirty = AtomicBool::new(false);
 
         // 并发度：4 核模拟器 2 线程，8+ 核鸿蒙 PC 2~3 线程（给 UI 与其他应用留足余量）。
         let workers = scan_workers();
@@ -623,7 +835,11 @@ impl ScanJob {
                 // 供下次增量启动做目录级剪枝，否则 `dir_meta == (0, 0)` 会导致整棵子树无法剪枝。
                 if store.dir_meta(d as u32) == (0, 0) {
                     if let Some((dm, dc)) = read_dir_mtime_ctime(store.dir_path(d as u32)) {
-                        store.set_dir_meta(d as u32, dm, dc);
+                        let (sm, sc) = dir_meta_for_snapshot(dm, dc, scan_started);
+                        if (sm, sc) != (0, 0) {
+                            dir_meta_dirty.store(true, Ordering::Relaxed);
+                        }
+                        store.set_dir_meta(d as u32, sm, sc);
                     }
                 }
                 pre_done += docs.len();
@@ -656,10 +872,13 @@ impl ScanJob {
                 verified: 0,
                 failed: 0,
                 changed: 0,
+                dir_meta_changed: dir_meta_dirty.load(Ordering::Relaxed),
                 elapsed_ms: started.elapsed().as_millis(),
                 dir_sort_ms,
             });
         }
+        // 规划完任务块即释放 Owned 强引用，worker 线程会在热切换完成后自动切到 Mapped store。
+        drop(store);
 
         // 常驻 worker 按热序消费任务块：每块 open 一次 dir_fd，子项零分配 `fstatat`。
         let next_idx = AtomicUsize::new(0);
@@ -672,26 +891,52 @@ impl ScanJob {
 
         std::thread::scope(|s| {
             for _ in 0..workers.min(tasks.len()) {
-                s.spawn(|| loop {
-                    if self.is_stale() {
-                        break;
+                s.spawn(|| {
+                    let (mut cur_store, init_gen) = self.index.store_with_gen();
+                    if init_gen != gen {
+                        return;
                     }
-                    let pos = next_idx.fetch_add(1, Ordering::Relaxed);
-                    if pos >= tasks.len() {
-                        break;
-                    }
-                    let (dir_id, start, end) = tasks[pos];
-                    let (ok, bad, chg, total_chunk) = stat_dir_chunk(store, dir_id, start, end, gen);
-                    verified.fetch_add(ok, Ordering::Relaxed);
-                    failed.fetch_add(bad, Ordering::Relaxed);
-                    changed.fetch_add(chg, Ordering::Relaxed);
-                    if total_chunk > 0 {
-                        self.index.advance_calibration(gen, total_chunk, chg > 0);
-                        let acc = done_acc.fetch_add(total_chunk, Ordering::Relaxed) + total_chunk;
-                        if acc >= HOT_REFRESH_THRESHOLD
-                            && !hot_notified.swap(true, Ordering::AcqRel)
-                        {
-                            self.index.notify_hot_calibrated(gen);
+                    let mut local_ticks: usize = 0;
+                    loop {
+                        if self.is_stale() {
+                            break;
+                        }
+                        // 在热切换为 Mapped 前每 16 块刷新一次 store 引用；
+                        // 通过 `store_with_gen()` 原子校验代数，杜绝跨代重扫导致 dir_id 越界。
+                        if !cur_store.is_mapped() && (local_ticks & 15) == 0 {
+                            let (next_store, next_gen) = self.index.store_with_gen();
+                            if next_gen != gen {
+                                break;
+                            }
+                            cur_store = next_store;
+                        }
+                        local_ticks = local_ticks.wrapping_add(1);
+                        let pos = next_idx.fetch_add(1, Ordering::Relaxed);
+                        if pos >= tasks.len() {
+                            break;
+                        }
+                        let (dir_id, start, end) = tasks[pos];
+                        let (ok, bad, chg, total_chunk) =
+                            stat_dir_chunk(
+                                &cur_store,
+                                dir_id,
+                                start,
+                                end,
+                                gen,
+                                scan_started,
+                                &dir_meta_dirty,
+                            );
+                        verified.fetch_add(ok, Ordering::Relaxed);
+                        failed.fetch_add(bad, Ordering::Relaxed);
+                        changed.fetch_add(chg, Ordering::Relaxed);
+                        if total_chunk > 0 {
+                            self.index.advance_calibration(gen, total_chunk, chg > 0);
+                            let acc = done_acc.fetch_add(total_chunk, Ordering::Relaxed) + total_chunk;
+                            if acc >= HOT_REFRESH_THRESHOLD
+                                && !hot_notified.swap(true, Ordering::AcqRel)
+                            {
+                                self.index.notify_hot_calibrated(gen);
+                            }
                         }
                     }
                 });
@@ -705,10 +950,127 @@ impl ScanJob {
             verified: verified.into_inner(),
             failed: failed.into_inner(),
             changed: changed.into_inner(),
+            dir_meta_changed: dir_meta_dirty.load(Ordering::Relaxed),
             elapsed_ms: started.elapsed().as_millis(),
             dir_sort_ms,
         })
     }
+}
+
+/// 部分失败时的可展示错误摘要；成功扫描返回空串。
+fn partial_scan_message(walk_failed: usize, meta_failed: usize) -> String {
+    let total = walk_failed + meta_failed;
+    if total == 0 {
+        return String::new();
+    }
+    format!("partial scan: {total} failed (dirs {walk_failed}, stat {meta_failed})")
+}
+
+/// 注册扫描根自身条目（与 jwalk depth=0 的 folder 条目保持一致）。
+fn register_root_entry(
+    builder: &mut IndexBuilder,
+    root: &str,
+    prev_store: &IndexStore,
+    gen: u64,
+    stat: &mut UpsertStat,
+) {
+    let (root_parent, root_name) = split_parent_name(root);
+    if root_name.is_empty() {
+        return;
+    }
+    let prev = prev_store.find_by_path(root);
+    let draft_mtime = prev
+        .map(|idx| prev_store.metas[idx].load().1)
+        .unwrap_or(0);
+    let rpid = builder.intern_dir(root_parent);
+    if builder.push_in_dir_inherited(rpid, root_name, KIND_FOLDER, 0, draft_mtime, gen) {
+        match prev {
+            Some(idx) if u32::from(prev_store.entries[idx].kind) == KIND_FOLDER => {
+                stat.unchanged += 1
+            }
+            Some(_) => stat.updated += 1,
+            None => stat.added += 1,
+        }
+    }
+}
+
+/// 把 `prev_store` 中 `path` 自身（若存在）及其整棵子树按原元数据恢复到 `builder`。
+/// 用于 P2-11：不可读目录/根目录绝不因一次读取失败而清空旧索引。
+///
+/// P2-5：graft 只恢复“本次没能读到”的旧数据，必须服从当前配置与新一代已走过的嵌套 root：
+/// - 位于本轮成功走过的嵌套 root 之下的旧条目一律不 graft（交给新遍历结果，避免旧/已删除条目回流）；
+/// - 按当前 roots / excludePaths / excludeNames / 隐藏规则过滤被 graft 的目录与条目。
+fn graft_old_subtree(
+    prev_store: &IndexStore,
+    builder: &mut IndexBuilder,
+    path: &str,
+    policy: &RefreshPolicy,
+    walked_roots: &[String],
+) -> usize {
+    let mut grafted = 0usize;
+    let under_walked_nested_root = |entry_path: &str| -> bool {
+        walked_roots.iter().any(|root| {
+            // 只有位于失败路径内部、且本轮真正走过的 root 才接管该子树。
+            root != path && is_same_or_under(root, path) && is_same_or_under(entry_path, root)
+        })
+    };
+    if let Some(idx) = prev_store.find_by_path(path) {
+        let (parent_dir, name) = split_parent_name(path);
+        let kind = prev_store.kind(idx);
+        let allowed = if kind == KIND_FOLDER {
+            policy.allows_dir(path)
+        } else {
+            !name.is_empty() && policy.allows_entry(parent_dir, name, false)
+        };
+        if !name.is_empty() && allowed && !under_walked_nested_root(path) {
+            let (size, mtime) = prev_store.metas[idx].load();
+            let pid = builder.intern_dir(parent_dir);
+            if builder.push_in_dir_restored(
+                pid,
+                name,
+                kind,
+                size,
+                mtime,
+                prev_store.metas[idx].is_ever_verified(),
+            ) {
+                grafted += 1;
+            }
+        }
+    }
+    for d in 0..prev_store.dir_count() {
+        let dir_path = prev_store.dir_path(d as u32);
+        if !is_same_or_under(dir_path, path) || under_walked_nested_root(dir_path) {
+            continue;
+        }
+        if !policy.allows_dir(dir_path) {
+            continue;
+        }
+        let pid = builder.intern_dir(dir_path);
+        for &doc_id in prev_store.docs_in_dir(d as u32) {
+            let idx = doc_id as usize;
+            let name = prev_store.name(idx);
+            let full = join_dir_name(dir_path, name);
+            if under_walked_nested_root(&full) {
+                continue;
+            }
+            let kind = prev_store.kind(idx);
+            if !policy.allows_entry(dir_path, name, kind == KIND_FOLDER) {
+                continue;
+            }
+            let (size, mtime) = prev_store.metas[idx].load();
+            if builder.push_in_dir_restored(
+                pid,
+                name,
+                kind,
+                size,
+                mtime,
+                prev_store.metas[idx].is_ever_verified(),
+            ) {
+                grafted += 1;
+            }
+        }
+    }
+    grafted
 }
 
 /// 扫描线程的兜底复位：`scanning` 与 `calibrating` 绝不能永久留在 true。
@@ -765,6 +1127,8 @@ fn stat_dir_chunk(
     start: usize,
     end: usize,
     gen: u64,
+    scan_started: i64,
+    dir_meta_dirty: &AtomicBool,
 ) -> (usize, usize, usize, usize) {
     use std::ffi::CString;
     use std::os::unix::fs::OpenOptionsExt;
@@ -790,7 +1154,12 @@ fn stat_dir_chunk(
     if start == 0 && store.dir_meta(dir_id) == (0, 0) {
         let mut dst: libc::stat = unsafe { std::mem::zeroed() };
         if unsafe { libc::fstat(fd, &mut dst) } == 0 {
-            store.set_dir_meta(dir_id, dst.st_mtime as i64, dst.st_ctime as i64);
+            let (sm, sc) =
+                dir_meta_for_snapshot(dst.st_mtime as i64, dst.st_ctime as i64, scan_started);
+            if (sm, sc) != (0, 0) {
+                dir_meta_dirty.store(true, Ordering::Relaxed);
+            }
+            store.set_dir_meta(dir_id, sm, sc);
         }
     }
     let mut stack_buf = [0u8; 512];
@@ -886,10 +1255,16 @@ fn stat_dir_chunk(
     start: usize,
     end: usize,
     gen: u64,
+    scan_started: i64,
+    dir_meta_dirty: &AtomicBool,
 ) -> (usize, usize, usize, usize) {
     if start == 0 && store.dir_meta(dir_id) == (0, 0) {
         if let Some((dm, dc)) = read_dir_mtime_ctime(store.dir_path(dir_id)) {
-            store.set_dir_meta(dir_id, dm, dc);
+            let (sm, sc) = dir_meta_for_snapshot(dm, dc, scan_started);
+            if (sm, sc) != (0, 0) {
+                dir_meta_dirty.store(true, Ordering::Relaxed);
+            }
+            store.set_dir_meta(dir_id, sm, sc);
         }
     }
     let docs = &store.docs_in_dir(dir_id)[start..end];
@@ -953,15 +1328,20 @@ fn is_hot_dir(dir_path: &str, dir_mtime: i64, now_sec: i64) -> bool {
 }
 
 #[cfg(unix)]
-pub fn read_dir_mtime_ctime(path: &str) -> Option<(i64, i64)> {
+fn read_dir_mtime_ctime_result(path: &str) -> Result<(i64, i64), std::io::ErrorKind> {
     use std::os::unix::fs::MetadataExt;
-    let meta = std::fs::symlink_metadata(path).ok()?;
-    Some((meta.mtime(), meta.ctime()))
+    let meta = std::fs::symlink_metadata(path).map_err(|e| e.kind())?;
+    Ok((meta.mtime(), meta.ctime()))
+}
+
+#[cfg(unix)]
+pub fn read_dir_mtime_ctime(path: &str) -> Option<(i64, i64)> {
+    read_dir_mtime_ctime_result(path).ok()
 }
 
 #[cfg(not(unix))]
-pub fn read_dir_mtime_ctime(path: &str) -> Option<(i64, i64)> {
-    let meta = std::fs::symlink_metadata(path).ok()?;
+fn read_dir_mtime_ctime_result(path: &str) -> Result<(i64, i64), std::io::ErrorKind> {
+    let meta = std::fs::symlink_metadata(path).map_err(|e| e.kind())?;
     let to_sec = |res: std::io::Result<std::time::SystemTime>| -> i64 {
         res.ok()
             .map(|t| match t.duration_since(std::time::UNIX_EPOCH) {
@@ -972,7 +1352,12 @@ pub fn read_dir_mtime_ctime(path: &str) -> Option<(i64, i64)> {
     };
     let mt = to_sec(meta.modified());
     let ct = to_sec(meta.created());
-    Some((mt, if ct != 0 { ct } else { mt }))
+    Ok((mt, if ct != 0 { ct } else { mt }))
+}
+
+#[cfg(not(unix))]
+pub fn read_dir_mtime_ctime(path: &str) -> Option<(i64, i64)> {
+    read_dir_mtime_ctime_result(path).ok()
 }
 
 fn keep_child(
@@ -996,8 +1381,8 @@ fn keep_child(
 }
 
 #[inline]
-fn normalize_exclude_path(path: &str) -> &str {
-    let trimmed = path.trim_end_matches('/');
+pub(crate) fn normalize_exclude_path(path: &str) -> &str {
+    let trimmed = path.trim_end_matches(['/', '\\']);
     if trimmed.is_empty() && path.starts_with('/') {
         "/"
     } else {
@@ -1007,7 +1392,14 @@ fn normalize_exclude_path(path: &str) -> &str {
 
 /// 规范化并去重扫描根目录：移除重复项和已被祖先目录覆盖的子目录，
 /// 避免父子 root 同时选中时重复遍历。
-fn dedup_roots(roots: &[String]) -> Vec<String> {
+///
+/// P1-06：若祖先 root 的遍历会被 `excludePaths` / `excludeNames` 剪掉通往子 root 的路径
+/// （例如选 `/u` 且排除 `/u/docs`，同时显式回选 `/u/docs/a`），则**必须保留**该显式子 root。
+fn dedup_roots(
+    roots: &[String],
+    exclude_names: &[String],
+    exclude_paths: &HashSet<String>,
+) -> Vec<String> {
     let mut cleaned: Vec<String> = roots
         .iter()
         .map(|r| {
@@ -1026,12 +1418,51 @@ fn dedup_roots(roots: &[String]) -> Vec<String> {
     cleaned.sort_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)));
     let mut out: Vec<String> = Vec::with_capacity(cleaned.len());
     for cand in cleaned {
-        let covered = out.iter().any(|parent| is_same_or_under(&cand, parent));
+        let covered = out
+            .iter()
+            .any(|parent| root_reachable_from_ancestor(parent, &cand, exclude_names, exclude_paths));
         if !covered {
             out.push(cand);
         }
     }
     out
+}
+
+/// 从祖先 root 出发的扫描是否会实际走到 `cand`。逐段检查 `cand` 相对 `parent` 的路径：
+/// 任一目录段命中排除名，或任一前缀命中 excludePaths，都会让祖先遍历提前剪掉该分支。
+fn root_reachable_from_ancestor(
+    parent: &str,
+    cand: &str,
+    exclude_names: &[String],
+    exclude_paths: &HashSet<String>,
+) -> bool {
+    if !is_same_or_under(cand, parent) {
+        return false;
+    }
+    if cand == parent {
+        return true;
+    }
+    let start = if parent == "/" { 1 } else { parent.len() };
+    let rest = &cand[start..];
+    let mut offset = start;
+    for seg in rest.split(['/', '\\']) {
+        if seg.is_empty() {
+            offset += 1;
+            continue;
+        }
+        let end = offset + seg.len();
+        // 隐藏段（`.` 开头）同样会被祖先遍历跳过；显式回选的子 root 必须保留。
+        if seg.starts_with('.') || is_excluded_name(seg, exclude_names) {
+            return false;
+        }
+        if !exclude_paths.is_empty()
+            && exclude_paths.contains(normalize_exclude_path(&cand[..end]))
+        {
+            return false;
+        }
+        offset = end + 1;
+    }
+    true
 }
 
 #[inline]
@@ -1046,6 +1477,126 @@ pub(crate) fn is_same_or_under(path: &str, root: &str) -> bool {
         return false;
     };
     rest.starts_with('/') || rest.starts_with('\\')
+}
+
+/// 配置过滤器用的目录规范化（去掉尾部分隔符，但保留根 `/`）。
+#[inline]
+fn normalize_policy_dir(path: &str) -> &str {
+    let trimmed = path.trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() && path.starts_with('/') {
+        "/"
+    } else {
+        trimmed
+    }
+}
+
+/// 当前扫描/刷新配置的过滤器：由 `engine::EngineConfig` 构造。
+///
+/// 同时用于 `Overlay::refresh_dir`（单个目录浅刷新）与 `graft_old_subtree`
+/// （不可读目录保留旧子树时按当前 roots/excludes 过滤，P2-5）。
+#[derive(Clone, Debug, Default)]
+pub struct RefreshPolicy {
+    roots: Vec<String>,
+    exclude_names: Vec<String>,
+    exclude_paths: Vec<String>,
+}
+
+impl RefreshPolicy {
+    pub fn new(roots: &[String], exclude_names: &[String], exclude_paths: &[String]) -> Self {
+        Self {
+            roots: roots
+                .iter()
+                .map(|r| normalize_policy_dir(r).to_string())
+                .filter(|r| !r.is_empty())
+                .collect(),
+            exclude_names: exclude_names.to_vec(),
+            exclude_paths: exclude_paths
+                .iter()
+                .map(|p| normalize_exclude_path(p).to_string())
+                .filter(|p| !p.is_empty())
+                .collect(),
+        }
+    }
+
+    /// 最具体的匹配根：显式勾选的嵌套 root 优先于其祖先 root（支持“排除父目录后回选子目录”）。
+    fn matching_root<'a>(&'a self, clean_dir: &str) -> Option<&'a str> {
+        self.roots
+            .iter()
+            .filter(|root| is_same_or_under(clean_dir, root))
+            .max_by_key(|root| root.len())
+            .map(String::as_str)
+    }
+
+    /// 目录本身是否允许：位于授权根内、根以下路径无隐藏/排除名、且不位于被排除路径。
+    pub fn allows_dir(&self, dir_path: &str) -> bool {
+        let clean = normalize_policy_dir(dir_path);
+        let Some(root) = self.matching_root(clean) else {
+            return false;
+        };
+        if !self.exclude_paths.is_empty() {
+            // 逐级检查 root 以下的祖先前缀（root 自身即使等于 exclude 也照常作为显式根）。
+            let mut cursor = clean;
+            loop {
+                if cursor == root {
+                    break;
+                }
+                if is_same_or_under(cursor, root)
+                    && self.exclude_paths.iter().any(|ex| ex == cursor)
+                {
+                    return false;
+                }
+                let (parent, _) = split_parent_name(cursor);
+                if parent == cursor || parent.is_empty() {
+                    break;
+                }
+                cursor = parent;
+            }
+        }
+        let rest = relative_rest(clean, root);
+        for seg in rest.split(['/', '\\']) {
+            if seg.is_empty() {
+                continue;
+            }
+            if seg.starts_with('.') || is_excluded_name(seg, &self.exclude_names) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// 条目的名字级/路径级基础过滤（不看 exclude_names，因为只对目录生效）。
+    pub fn allows_entry_basic(&self, parent_dir: &str, name: &str) -> bool {
+        if name.is_empty() || name.starts_with('.') {
+            return false;
+        }
+        let clean = normalize_policy_dir(parent_dir);
+        let Some(root) = self.matching_root(clean) else {
+            return false;
+        };
+        let full = join_dir_name(clean, name);
+        if !is_same_or_under(&full, root) {
+            return false;
+        }
+        if self.exclude_paths.iter().any(|ex| ex == &full) {
+            return false;
+        }
+        true
+    }
+
+    /// 完整条目过滤：目录还要应用 exclude_names；文件不受名字排除规则影响（与扫描器一致）。
+    pub fn allows_entry(&self, parent_dir: &str, name: &str, is_dir: bool) -> bool {
+        self.allows_entry_basic(parent_dir, name)
+            && (!is_dir || !is_excluded_name(name, &self.exclude_names))
+    }
+}
+
+/// 去掉 root 前缀后的相对路径片段（不含 root 自身）。
+fn relative_rest<'a>(path: &'a str, root: &str) -> &'a str {
+    if root == "/" {
+        return path.strip_prefix('/').unwrap_or(path);
+    }
+    let rest = path.strip_prefix(root).unwrap_or("");
+    rest.trim_start_matches(['/', '\\'])
 }
 
 #[cfg(test)]
@@ -1127,14 +1678,190 @@ mod tests {
 
     #[test]
     fn dedup_roots_collapses_duplicates_and_nested_children() {
-        let out = dedup_roots(&[
-            "/a/b/c".to_string(),
-            "/a/b/".to_string(),
-            "/a/b".to_string(),
-            "/a/bc".to_string(),
-            "/x".to_string(),
-        ]);
+        let out = dedup_roots(
+            &[
+                "/a/b/c".to_string(),
+                "/a/b/".to_string(),
+                "/a/b".to_string(),
+                "/a/bc".to_string(),
+                "/x".to_string(),
+            ],
+            &[],
+            &HashSet::new(),
+        );
         assert_eq!(out, vec!["/x", "/a/b", "/a/bc"]);
+
+        // P1-06：祖先 root 的排除路径会剪掉通往子 root 的分支 → 必须保留显式子 root。
+        let excluded: HashSet<String> = ["/a/b/c".to_string()].into_iter().collect();
+        let out = dedup_roots(
+            &["/a".to_string(), "/a/b/c".to_string(), "/a/b/d".to_string()],
+            &[],
+            &excluded,
+        );
+        assert!(out.contains(&"/a".to_string()));
+        assert!(out.contains(&"/a/b/c".to_string()), "explicit hole root must survive");
+        assert!(!out.contains(&"/a/b/d".to_string()), "reachable nested root still collapses");
+
+        // 排除名同理：祖先遍历会跳过名为 `docs` 的段。
+        let out = dedup_roots(
+            &["/u".to_string(), "/u/docs/a".to_string()],
+            &["docs".to_string()],
+            &HashSet::new(),
+        );
+        assert_eq!(out, vec!["/u", "/u/docs/a"]);
+    }
+
+    /// P1-06：排除父目录后显式回选更深子目录，必须真正扫进该子目录，而兄弟目录仍被排除。
+    #[test]
+    fn nested_root_under_excluded_path_or_name_is_scanned() {
+        let root = scratch("hole_include");
+        let docs = root.join("docs");
+        let a = docs.join("a");
+        let b = docs.join("b");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        let top = root.join("top.txt");
+        let keep = a.join("keep.txt");
+        let skip = b.join("skip.txt");
+        std::fs::write(&top, b"t").unwrap();
+        std::fs::write(&keep, b"k").unwrap();
+        std::fs::write(&skip, b"s").unwrap();
+
+        let root_str = root.to_string_lossy().into_owned();
+        let a_str = a.to_string_lossy().into_owned();
+        let docs_str = docs.to_string_lossy().into_owned();
+
+        // 1) excludePaths 挖洞
+        let index = Arc::new(FileIndex::new());
+        let g1 = index.begin_generation();
+        ScanJob::new(
+            vec![root_str.clone(), a_str.clone()],
+            vec![],
+            vec![docs_str.clone()],
+            Arc::clone(&index),
+            g1,
+        )
+        .with_mode(ScanMode::Full)
+        .run();
+        let s1 = index.current_store();
+        assert!(s1.find_by_path(&top.to_string_lossy()).is_some());
+        assert!(s1.find_by_path(&keep.to_string_lossy()).is_some(), "explicit nested root must be scanned");
+        assert!(s1.find_by_path(&skip.to_string_lossy()).is_none(), "excluded sibling must stay excluded");
+        assert!(s1.find_by_path(&docs_str).is_none(), "excluded dir itself must not be indexed");
+
+        // 2) excludeNames 挖洞
+        let index2 = Arc::new(FileIndex::new());
+        let g2 = index2.begin_generation();
+        ScanJob::new(
+            vec![root_str, a_str],
+            vec!["docs".to_string()],
+            vec![],
+            Arc::clone(&index2),
+            g2,
+        )
+        .with_mode(ScanMode::Full)
+        .run();
+        let s2 = index2.current_store();
+        assert!(s2.find_by_path(&keep.to_string_lossy()).is_some(), "explicit nested root must survive excluded-name ancestor");
+        assert!(s2.find_by_path(&skip.to_string_lossy()).is_none());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn dir_meta_for_snapshot_marks_racy_dirs_non_prunable() {
+        let started = 1_800_000_000i64;
+        // 远早于扫描起点：可信真实时间戳，可参与下次剪枝。
+        assert_eq!(
+            dir_meta_for_snapshot(started - 100, started - 90, started),
+            (started - 100, started - 90)
+        );
+        // mtime 或 ctime 落在 [started - 2, ..]：写哨兵，下次增量绝不剪枝。
+        assert_eq!(
+            dir_meta_for_snapshot(started - 2, started - 100, started),
+            DIR_META_SENTINEL
+        );
+        assert_eq!(
+            dir_meta_for_snapshot(started - 100, started - 1, started),
+            DIR_META_SENTINEL
+        );
+        // 扫描期间被修改（晚于扫描起点）：哨兵。
+        assert_eq!(
+            dir_meta_for_snapshot(started + 5, started + 5, started),
+            DIR_META_SENTINEL
+        );
+        // 有效真实目录时间戳永远不等于哨兵，`same_ts` 不会误命中。
+        assert_ne!(DIR_META_SENTINEL, (started, started));
+    }
+
+    /// P1-01 确定性复现：全量扫描 readdir 之后、阶段 2 采样之前目录发生变更。
+    /// 旧实现会把采样到的（更新后的）时间戳写入快照，下次增量在 saved_at 足够晚、
+    /// 热窗已过时就会剪枝该目录并永久漏掉迟到文件。修复后必须写入哨兵并拒绝剪枝。
+    #[test]
+    fn full_scan_racy_dir_gets_sentinel_and_next_incremental_finds_late_change() {
+        let root = scratch("racy_full");
+        let sub = root.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let early = sub.join("early.txt");
+        std::fs::write(&early, b"early").unwrap();
+        let root_str = root.to_string_lossy().into_owned();
+        let sub_str = sub.to_string_lossy().into_owned();
+        let now_sec = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+
+        let index = Arc::new(FileIndex::new());
+        let g1 = index.begin_generation();
+        let job1 = ScanJob::new(vec![root_str.clone()], vec![], vec![], Arc::clone(&index), g1)
+            .with_mode(ScanMode::Full);
+        let ns1 = job1.scan_namespace().unwrap();
+        assert_eq!(ns1.walked_roots, 1);
+
+        // 变更发生在 readdir 完成之后、阶段 2 采样目录时间戳之前。
+        let late = sub.join("late.txt");
+        std::fs::write(&late, b"late").unwrap();
+
+        let meta1 = job1.scan_meta().unwrap();
+        assert!(meta1.verified >= 1);
+        let s1 = index.current_store();
+        assert!(s1.find_by_path(&late.to_string_lossy()).is_none());
+        let sub_did = s1.dir_id_of(&sub_str).unwrap();
+        assert_eq!(
+            s1.dir_meta(sub_did),
+            DIR_META_SENTINEL,
+            "racy dir must carry non-prunable sentinel in the snapshot"
+        );
+
+        // 模拟快照落盘在很晚之后（若存了真实时间戳，safe_racy/hot 都会允许剪枝）。
+        let snap_dir = scratch("racy_full_snap");
+        let snap_file = snap_dir.join(crate::snapshot::SNAPSHOT_FILE);
+        let cfg_hash = crate::snapshot::config_hash(std::slice::from_ref(&root_str), &[], &[]);
+        let far_saved_sec = now_sec + HOT_DIR_WINDOW_SECS + 100_000;
+        crate::snapshot::save(&snap_file, &s1, cfg_hash, far_saved_sec * 1000).unwrap();
+        let loaded = crate::snapshot::load_filtered(&snap_file, cfg_hash, |_| true).unwrap();
+        assert_eq!(
+            loaded.store.dir_meta(loaded.store.dir_id_of(&sub_str).unwrap()),
+            DIR_META_SENTINEL,
+            "sentinel must survive snapshot round-trip"
+        );
+
+        let index2 = Arc::new(FileIndex::new());
+        assert!(index2.restore(loaded.store));
+        let future_now = now_sec + HOT_DIR_WINDOW_SECS + 200_000;
+        let g2 = index2.begin_generation();
+        ScanJob::new(vec![root_str], vec![], vec![], Arc::clone(&index2), g2)
+            .with_mode(ScanMode::Incremental)
+            .with_now_override(future_now)
+            .run();
+        let s2 = index2.current_store();
+        assert!(
+            s2.find_by_path(&late.to_string_lossy()).is_some(),
+            "incremental scan must not prune the racy directory; late file must be discovered"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&snap_dir);
     }
 
     /// 验证 SPEC-SCAN-V3 增量双剪枝的核心不变量：
@@ -1158,10 +1885,18 @@ mod tests {
         let sub_dir_str = sub_dir.to_string_lossy().into_owned();
 
         // 第 1 次全量扫描建基线
+        // 用未来时间作为扫描起点，让刚创建的目录时间戳相对扫描起点“足够旧”，
+        // 以便验证真实时间戳被写入且可参与后续剪枝（P1-01）。
+        let now_sec = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let aged_now = now_sec + HOT_DIR_WINDOW_SECS + 10_000;
         let index = Arc::new(FileIndex::new());
         let g1 = index.begin_generation();
         ScanJob::new(vec![root_str.clone()], vec![], vec![], Arc::clone(&index), g1)
             .with_mode(ScanMode::Full)
+            .with_now_override(aged_now)
             .run();
 
         // 构造一个模拟的「10 天前落盘」的 V3 快照（把目录 mtime/ctime 设为比当前晚于 0 且早于 7 天前的真实值不改磁盘，
@@ -1170,10 +1905,6 @@ mod tests {
         // 我们验证：(a) 刚创建的目录受 7 天热目录保护窗保护，不被剪枝；
         // (b) 当目录 mtime 足够老（通过 snapshot saved_at_sec 与 can_prune 边界）时，能正确剪枝。
         let (old_mtime, old_ctime) = read_dir_mtime_ctime(&old_dir_str).unwrap();
-        let now_sec = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs() as i64;
         // (a) 刚创建的目录（0 秒前）不得被剪枝（7 天热目录保护）
         assert!(is_hot_dir(&old_dir_str, old_mtime, now_sec));
         assert!(!is_hot_dir(&old_dir_str, old_mtime - HOT_DIR_WINDOW_SECS - 10, now_sec));
@@ -1249,15 +1980,28 @@ mod tests {
         let sub_str = sub.to_string_lossy().into_owned();
 
         // 1. 全量扫描：验证纯目录父节点 `parent_only` 也采集到了非零 `(mtime, ctime)`
+        // 用未来扫描起点让当前目录时间戳被视为“已足够旧”，从而写入真实时间戳而非哨兵。
+        let real_now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let future_now = real_now + HOT_DIR_WINDOW_SECS + 10_000;
         let index = Arc::new(FileIndex::new());
         let g1 = index.begin_generation();
         ScanJob::new(vec![root_str.clone()], vec![], vec![], Arc::clone(&index), g1)
             .with_mode(ScanMode::Full)
+            .with_now_override(future_now)
             .run();
         let s1 = index.current_store();
         let p_did = s1.dir_id_of(&parent_only_str).unwrap();
         assert_ne!(s1.dir_meta(p_did), (0, 0), "纯目录父节点必须采集 dir_meta");
+        assert_ne!(
+            s1.dir_meta(p_did),
+            DIR_META_SENTINEL,
+            "aged dirs must store real timestamps so they can be pruned later"
+        );
         let (sub_mtime, _) = s1.dir_meta(s1.dir_id_of(&sub_str).unwrap());
+        assert!((sub_mtime - real_now).abs() <= 5, "real dir mtime must be preserved");
 
         let snap_dir = scratch("inc_deep_snap");
         let snap_file = snap_dir.join(crate::snapshot::SNAPSHOT_FILE);
@@ -1267,7 +2011,6 @@ mod tests {
         //    - 冷目录 (`root`, `parent_only`, `sub`) 被真实剪枝 (`pruned_dirs >= 3`)
         //    - 热目录 (`Desktop`) 仍实时 stat，但因 size/mtime 未变，meta.changed == 0 且 persist_version 不递增
         //    - on_ns_done 被调用（确保 Overlay 裁剪），on_cal_done 不被调用（0 字节写盘）
-        let future_now = sub_mtime + HOT_DIR_WINDOW_SECS + 10_000;
         crate::snapshot::save(&snap_file, &s1, cfg_hash, (sub_mtime + 100) * 1000).unwrap();
         let loaded = crate::snapshot::load_filtered(&snap_file, cfg_hash, |_| true).unwrap();
         let idx_inc = Arc::new(FileIndex::new());
@@ -1293,7 +2036,7 @@ mod tests {
         let ns2 = job2.scan_namespace().unwrap();
         assert!(ns2.pruned_dirs >= 3, "冷目录（含纯目录父节点）必须命中剪枝，实际={}", ns2.pruned_dirs);
         assert!(!ns2.upsert.has_changes());
-        let meta2 = job2.scan_meta(&ns2.store).unwrap();
+        let meta2 = job2.scan_meta().unwrap();
         assert_eq!(meta2.changed, 0, "未变动热目录文件不应计为 changed");
         assert!(idx_inc.finish_calibration(g2, meta2.changed > 0));
         assert_eq!(idx_inc.persist_version(), pv_before, "零变动增量扫描不得推进 persist_version");
@@ -1310,6 +2053,380 @@ mod tests {
             .with_now_override(future_now);
         let ns3 = job3.scan_namespace().unwrap();
         assert_eq!(ns3.pruned_dirs, 0, "racy-git 2s 窗口内不得剪枝");
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&snap_dir);
+    }
+
+    /// P2-11：把失败目录的旧子树完整移植回新 builder，保留原 `(size, mtime)`。
+    #[test]
+    fn graft_old_subtree_preserves_exact_entry_and_descendants() {
+        let mut prev = IndexBuilder::with_capacity(8);
+        prev.push_path("/root/sub", KIND_FOLDER, 0, 10);
+        prev.push_path("/root/sub/a.txt", crate::file_kind::KIND_DOCUMENT, 5, 20);
+        prev.push_path("/root/sub/deep", KIND_FOLDER, 0, 30);
+        prev.push_path("/root/sub/deep/b.pdf", crate::file_kind::KIND_DOCUMENT, 7, 40);
+        let prev_store = prev.finish();
+
+        let mut builder = IndexBuilder::with_capacity(8);
+        let policy = RefreshPolicy::new(&["/root".to_string()], &[], &[]);
+        let grafted =
+            graft_old_subtree(&prev_store, &mut builder, "/root/sub", &policy, &[]);
+        let rebuilt = builder.finish();
+        assert_eq!(grafted, 4, "folder entry + a.txt + deep + b.pdf");
+        assert_eq!(rebuilt.len(), 4);
+        for (path, size) in [
+            ("/root/sub", 0),
+            ("/root/sub/a.txt", 5),
+            ("/root/sub/deep", 0),
+            ("/root/sub/deep/b.pdf", 7),
+        ] {
+            let idx = rebuilt.find_by_path(path).unwrap_or_else(|| panic!("missing {path}"));
+            assert_eq!(rebuilt.metas[idx].load().0, size);
+        }
+    }
+
+    /// P2-11 / P2-13：全部 root 不可读或不存在时保留旧的好索引，上报 error/failedCount。
+    #[test]
+    fn all_roots_failed_keeps_old_store_and_reports_error() {
+        let dir = scratch("all_failed");
+        let keep = dir.join("keep.txt");
+        std::fs::write(&keep, b"keep").unwrap();
+        let dir_str = dir.to_string_lossy().into_owned();
+
+        let index = Arc::new(FileIndex::new());
+        let g1 = index.begin_generation();
+        ScanJob::new(vec![dir_str.clone()], vec![], vec![], Arc::clone(&index), g1)
+            .with_mode(ScanMode::Full)
+            .run();
+        // 根自身 folder 条目 + keep.txt
+        assert_eq!(index.len(), 2);
+        assert_eq!(index.snapshot().failed_count, 0);
+        assert_eq!(index.error_text(), "");
+
+        let missing = dir.join("does_not_exist");
+        let g2 = index.begin_generation();
+        ScanJob::new(
+            vec![missing.to_string_lossy().into_owned()],
+            vec![],
+            vec![],
+            Arc::clone(&index),
+            g2,
+        )
+        .with_mode(ScanMode::Full)
+        .run();
+
+        // 旧的好 store 必须原样保留，不能提交空索引。
+        let after = index.current_store();
+        assert_eq!(after.len(), 2);
+        assert!(after.find_by_path(&keep.to_string_lossy()).is_some());
+        let snap = index.snapshot();
+        assert!(!snap.scanning, "scanning must not stay stuck");
+        assert!(!snap.calibrating);
+        assert!(snap.failed_count >= 1);
+        assert!(
+            index.error_text().starts_with("all roots failed: "),
+            "unexpected error: {}",
+            index.error_text()
+        );
+
+        // 再次成功扫描必须清空 error/failedCount。
+        let g3 = index.begin_generation();
+        ScanJob::new(vec![dir_str], vec![], vec![], Arc::clone(&index), g3)
+            .with_mode(ScanMode::Full)
+            .run();
+        let snap3 = index.snapshot();
+        assert_eq!(snap3.failed_count, 0);
+        assert_eq!(index.error_text(), "");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// P2-13：阶段 1 与阶段 2 之间文件消失导致 stat 失败 → partial scan 状态；
+    /// 成功扫描后 error/failedCount 清空。
+    #[test]
+    fn stat_failure_marks_partial_and_success_clears_it() {
+        let dir = scratch("stat_fail");
+        let ephemeral = dir.join("ephemeral.txt");
+        let keep = dir.join("keep.txt");
+        std::fs::write(&ephemeral, b"gone").unwrap();
+        std::fs::write(&keep, b"keep").unwrap();
+        let dir_str = dir.to_string_lossy().into_owned();
+        let ephemeral_path = ephemeral.to_string_lossy().into_owned();
+        let remove_target = ephemeral.clone();
+
+        let index = Arc::new(FileIndex::new());
+        let g1 = index.begin_generation();
+        ScanJob::new(vec![dir_str.clone()], vec![], vec![], Arc::clone(&index), g1)
+            .with_mode(ScanMode::Full)
+            .with_between_hook(move || {
+                let _ = std::fs::remove_file(&remove_target);
+            })
+            .run();
+
+        let snap = index.snapshot();
+        assert!(!snap.scanning);
+        assert!(!snap.calibrating);
+        assert_eq!(snap.failed_count, 1);
+        assert!(
+            index.error_text().starts_with("partial scan: "),
+            "unexpected error: {}",
+            index.error_text()
+        );
+        // 失败条目保留旧值（不是直接清空），供 UI 显示占位符。
+        let s = index.current_store();
+        assert!(s.find_by_path(&ephemeral_path).is_some());
+        assert!(s.find_by_path(&keep.to_string_lossy()).is_some());
+
+        let g2 = index.begin_generation();
+        ScanJob::new(vec![dir_str], vec![], vec![], Arc::clone(&index), g2)
+            .with_mode(ScanMode::Full)
+            .run();
+        let snap2 = index.snapshot();
+        assert_eq!(snap2.failed_count, 0);
+        assert_eq!(index.error_text(), "");
+        // 根自身 folder 条目 + keep.txt
+        assert_eq!(snap2.count, 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// P2-11：不可读子目录不能清空旧子树，且扫描必须标记 partial（Unix 权限路径）。
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_subtree_is_preserved_and_scan_marked_partial() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = scratch("unreadable");
+        let blocked = root.join("blocked");
+        let deep = blocked.join("deep");
+        std::fs::create_dir_all(&deep).unwrap();
+        let ok = root.join("ok.txt");
+        let old = deep.join("old.txt");
+        std::fs::write(&ok, b"ok").unwrap();
+        std::fs::write(&old, b"old").unwrap();
+        let root_str = root.to_string_lossy().into_owned();
+        let old_str = old.to_string_lossy().into_owned();
+
+        let index = Arc::new(FileIndex::new());
+        let g1 = index.begin_generation();
+        ScanJob::new(vec![root_str.clone()], vec![], vec![], Arc::clone(&index), g1)
+            .with_mode(ScanMode::Full)
+            .run();
+        assert!(index.current_store().find_by_path(&old_str).is_some());
+
+        std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read_dir(&blocked).is_ok() {
+            // 以 root 运行时可读；跳过断言并恢复权限。
+            std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let _ = std::fs::remove_dir_all(&root);
+            return;
+        }
+        let g2 = index.begin_generation();
+        ScanJob::new(vec![root_str], vec![], vec![], Arc::clone(&index), g2)
+            .with_mode(ScanMode::Full)
+            .run();
+        std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let s = index.current_store();
+        assert!(
+            s.find_by_path(&old_str).is_some(),
+            "unreadable subtree must keep old entries"
+        );
+        assert!(s.find_by_path(&ok.to_string_lossy()).is_some());
+        let snap = index.snapshot();
+        assert!(snap.failed_count >= 1);
+        assert!(index.error_text().starts_with("partial scan: "));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// P2-5：graft 旧子树必须服从当前 exclude 策略，且跳过本轮已成功走过的嵌套 root。
+    #[test]
+    fn graft_respects_walked_nested_roots_and_current_exclude_policy() {
+        use crate::file_kind::KIND_DOCUMENT;
+
+        let mut prev = IndexBuilder::with_capacity(16);
+        prev.push_path("/u", KIND_FOLDER, 0, 10);
+        prev.push_path("/u/top.txt", KIND_DOCUMENT, 1, 10);
+        prev.push_path("/u/.hidden", KIND_FOLDER, 0, 10);
+        prev.push_path("/u/.hidden/secret.txt", KIND_DOCUMENT, 1, 10);
+        prev.push_path("/u/excluded_dir", KIND_FOLDER, 0, 10);
+        prev.push_path("/u/excluded_dir/old.txt", KIND_DOCUMENT, 1, 10);
+        prev.push_path("/u/docs", KIND_FOLDER, 0, 10);
+        prev.push_path("/u/docs/a", KIND_FOLDER, 0, 10);
+        prev.push_path("/u/docs/a/fresh.txt", KIND_DOCUMENT, 1, 10);
+        prev.push_path("/u/docs/a/stale_deleted.txt", KIND_DOCUMENT, 1, 10);
+        prev.push_path("/u/docs/b", KIND_FOLDER, 0, 10);
+        prev.push_path("/u/docs/b/old_b.txt", KIND_DOCUMENT, 1, 10);
+        let prev_store = prev.finish();
+
+        // 1) 排除 `/u/docs`（但显式回选 `/u/docs/a` 且该 root 本轮成功走过）。
+        let policy = RefreshPolicy::new(
+            &["/u".to_string(), "/u/docs/a".to_string()],
+            &["excluded_dir".to_string()],
+            &["/u/docs".to_string()],
+        );
+        let mut builder = IndexBuilder::with_capacity(16);
+        let grafted = graft_old_subtree(
+            &prev_store,
+            &mut builder,
+            "/u",
+            &policy,
+            &["/u/docs/a".to_string()],
+        );
+        let rebuilt = builder.finish();
+        assert_eq!(grafted, 2, "only /u exact entry + /u/top.txt should be grafted");
+        assert!(rebuilt.find_by_path("/u").is_some());
+        assert!(rebuilt.find_by_path("/u/top.txt").is_some());
+        assert!(rebuilt.find_by_path("/u/.hidden/secret.txt").is_none());
+        assert!(rebuilt.find_by_path("/u/excluded_dir/old.txt").is_none());
+        assert!(rebuilt.find_by_path("/u/docs/b/old_b.txt").is_none());
+        assert!(
+            rebuilt.find_by_path("/u/docs/a/fresh.txt").is_none(),
+            "walked nested root entries must not be re-grafted"
+        );
+        assert!(rebuilt.find_by_path("/u/docs/a/stale_deleted.txt").is_none());
+
+        // 2) 未排除 /u/docs：保留未走过分支的旧数据，但成功走过的 /u/docs/a 下旧/已删除条目不得回流。
+        let policy2 = RefreshPolicy::new(&["/u".to_string(), "/u/docs/a".to_string()], &[], &[]);
+        let mut builder2 = IndexBuilder::with_capacity(16);
+        let grafted2 = graft_old_subtree(
+            &prev_store,
+            &mut builder2,
+            "/u",
+            &policy2,
+            &["/u/docs/a".to_string()],
+        );
+        let rebuilt2 = builder2.finish();
+        // /u, /u/top.txt, /u/excluded_dir, /u/excluded_dir/old.txt, /u/docs, /u/docs/b, /u/docs/b/old_b.txt
+        assert_eq!(grafted2, 7, "hidden entries skipped; walked nested root skipped");
+        assert!(rebuilt2.find_by_path("/u/top.txt").is_some());
+        assert!(rebuilt2.find_by_path("/u/docs/b/old_b.txt").is_some());
+        assert!(rebuilt2.find_by_path("/u/excluded_dir/old.txt").is_some());
+        assert!(rebuilt2.find_by_path("/u/.hidden/secret.txt").is_none());
+        assert!(rebuilt2.find_by_path("/u/docs/a/fresh.txt").is_none());
+        assert!(rebuilt2.find_by_path("/u/docs/a/stale_deleted.txt").is_none());
+    }
+
+    /// P3：regular-file root 只应计 1 次失败（不得因 roots_total - walked_roots 再计一次）。
+    #[test]
+    fn regular_file_root_counts_as_single_failure() {
+        let dir = scratch("root_file_count");
+        let file = dir.join("not_a_dir.txt");
+        std::fs::write(&file, b"x").unwrap();
+        let file_str = file.to_string_lossy().into_owned();
+
+        let index = Arc::new(FileIndex::new());
+        let g = index.begin_generation();
+        ScanJob::new(vec![file_str], vec![], vec![], Arc::clone(&index), g)
+            .with_mode(ScanMode::Full)
+            .run();
+        let snap = index.snapshot();
+        assert_eq!(snap.failed_count, 1, "regular-file root must not be double counted");
+        assert!(
+            index.error_text().starts_with("all roots failed: 0/1"),
+            "error={}",
+            index.error_text()
+        );
+
+        // 硬失败根（regular file）+ 缺失根：恰好 2 次失败（硬失败根不能再按 missing 重复计）。
+        let missing = dir.join("missing_root");
+        let g2 = index.begin_generation();
+        ScanJob::new(
+            vec![
+                file.to_string_lossy().into_owned(),
+                missing.to_string_lossy().into_owned(),
+            ],
+            vec![],
+            vec![],
+            Arc::clone(&index),
+            g2,
+        )
+        .with_mode(ScanMode::Full)
+        .run();
+        assert_eq!(
+            index.snapshot().failed_count,
+            2,
+            "one regular-file root + one missing root => 2 failures"
+        );
+        assert!(index.error_text().starts_with("all roots failed: 0/2"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// P3：静默增量把 sentinel 目录 meta 写回真实值时必须推进 persist_version，
+    /// 否则完成回调不会补写快照，磁盘永远保留旧哨兵、下次无法剪枝。
+    #[test]
+    fn quiet_incremental_sentinel_dir_meta_bumps_persist_version() {
+        use crate::file_kind::KIND_DOCUMENT;
+
+        let root = scratch("quiet_sentinel");
+        let sub = root.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let early = sub.join("early.txt");
+        std::fs::write(&early, b"early").unwrap();
+        let root_str = root.to_string_lossy().into_owned();
+        let sub_str = sub.to_string_lossy().into_owned();
+        let early_str = early.to_string_lossy().into_owned();
+        let now_sec = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+
+        let mut b = IndexBuilder::with_capacity(4);
+        b.push_path(&root_str, KIND_FOLDER, 0, 0);
+        b.push_path(&sub_str, KIND_FOLDER, 0, 0);
+        b.push_path(&early_str, KIND_DOCUMENT, 5, 10);
+        for dir in [&root_str, &sub_str] {
+            let did = b.intern_dir(dir);
+            b.set_dir_meta(did, DIR_META_SENTINEL.0, DIR_META_SENTINEL.1);
+        }
+        // 让包含 root 的父目录也带 sentinel：避免 scan_meta 因 `/`（或盘符父目录）的 (0,0)
+        // 顺带设置 dir_meta_dirty，从而确保 persist 推进只来自 sentinel -> real 的增量写回。
+        let (root_parent, _) = split_parent_name(&root_str);
+        let parent_did = b.intern_dir(root_parent);
+        b.set_dir_meta(parent_did, DIR_META_SENTINEL.0, DIR_META_SENTINEL.1);
+        let s1 = b.finish();
+        let cfg_hash = crate::snapshot::config_hash(std::slice::from_ref(&root_str), &[], &[]);
+        let snap_dir = scratch("quiet_sentinel_snap");
+        let snap_file = snap_dir.join(crate::snapshot::SNAPSHOT_FILE);
+        let far_saved_sec = now_sec + HOT_DIR_WINDOW_SECS + 100_000;
+        crate::snapshot::save(&snap_file, &s1, cfg_hash, far_saved_sec * 1000).unwrap();
+        let loaded = crate::snapshot::load_filtered(&snap_file, cfg_hash, |_| true).unwrap();
+
+        let index2 = Arc::new(FileIndex::new());
+        assert!(index2.restore(loaded.store));
+        let future_now = now_sec + HOT_DIR_WINDOW_SECS + 200_000;
+        let g2 = index2.begin_generation();
+        let cal_done = Arc::new(AtomicUsize::new(0));
+        let cal_flag = Arc::clone(&cal_done);
+        ScanJob::new(vec![root_str], vec![], vec![], Arc::clone(&index2), g2)
+            .with_mode(ScanMode::Incremental)
+            .with_now_override(future_now)
+            .with_callbacks(
+                Box::new(|| {}),
+                Box::new(move || {
+                    cal_flag.fetch_add(1, Ordering::SeqCst);
+                }),
+            )
+            .run();
+
+        let s2 = index2.current_store();
+        let sub_did = s2.dir_id_of(&sub_str).unwrap();
+        assert_ne!(
+            s2.dir_meta(sub_did),
+            DIR_META_SENTINEL,
+            "quiet incremental should rewrite sentinel dir meta to real value"
+        );
+        assert!(
+            index2.persist_version() > 0,
+            "sentinel->real dir meta change must bump persist_version so the snapshot gets rewritten"
+        );
+        assert_eq!(
+            cal_done.load(Ordering::SeqCst),
+            1,
+            "completion callback must fire so the quiet incremental rewrites dir metas to disk"
+        );
 
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&snap_dir);

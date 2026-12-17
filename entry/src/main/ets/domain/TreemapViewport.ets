@@ -50,6 +50,12 @@ export interface ViewPoint {
   y: number;
 }
 
+/** 一组关联相机（当前帧相机 + 交互目标相机），供视口变化时成对夹紧。 */
+export interface CameraPair {
+  view: ViewTransform;
+  target: ViewTransform;
+}
+
 export interface Breadcrumb {
   path: string;
   name: string;
@@ -96,6 +102,27 @@ export function clampView(
     scale: scale,
     ox: clampNumber(v.ox, 0, maxOx, 0),
     oy: clampNumber(v.oy, 0, maxOy, 0)
+  };
+}
+
+/**
+ * 视口尺寸变化（拖窗口 / 收起分栏）后成对夹紧当前相机与目标相机。
+ *
+ * 只更新宽高、不夹紧相机时：旧视口下放大并平移过的 origin 可能超出新视口的可见范围，
+ * 绘制阶段按可见矩形裁剪会跳过全部瓦片 → 整屏空白；同时 zoomScale 胶囊仍显示旧倍率。
+ * 这里统一走 {@link clampView}：scale 留在 [1, maxScale]，origin 收到新视口允许的范围内，
+ * 返回新对象、不修改入参，便于 domain-guard 纯函数测试。
+ */
+export function clampCameraForViewport(
+  view: ViewTransform,
+  target: ViewTransform,
+  width: number,
+  height: number,
+  maxScale: number
+): CameraPair {
+  return {
+    view: clampView(view, width, height, maxScale),
+    target: clampView(target, width, height, maxScale)
   };
 }
 
@@ -385,4 +412,77 @@ export function parentPathOf(path: string, indexedRoots: string[]): string {
     return '';
   }
   return crumbs[crumbs.length - 2].path;
+}
+
+/* ------------------------------------------------------------------ *
+ * 空间分布与扫描范围同步：下钻根失效时的回退选择（P2-07）。          *
+ * ------------------------------------------------------------------ */
+
+/** path 是否等于某个扫描根或位于其下（空 path 表示虚拟根「全部目录」，恒为有效）。 */
+export function pathWithinRoots(path: string, indexedRoots: string[]): boolean {
+  const normalized: string = normalizePath(path);
+  if (normalized.length === 0) {
+    return true;
+  }
+  for (const raw of indexedRoots) {
+    const root: string = normalizePath(raw);
+    if (root.length === 0) {
+      continue;
+    }
+    const prefix: string = root.endsWith('/') ? root : `${root}/`;
+    if (normalized === root || normalized.startsWith(prefix)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** 当前下钻目录所属的扫描根（取最长前缀）；没有匹配返回空串（回退到「全部目录」）。 */
+export function containingScanRoot(path: string, indexedRoots: string[]): string {
+  const normalized: string = normalizePath(path);
+  let best: string = '';
+  for (const raw of indexedRoots) {
+    const root: string = normalizePath(raw);
+    if (root.length === 0) {
+      continue;
+    }
+    const prefix: string = root.endsWith('/') ? root : `${root}/`;
+    if (normalized === root || normalized.startsWith(prefix)) {
+      if (root.length > best.length) {
+        best = root;
+      }
+    }
+  }
+  return best;
+}
+
+/**
+ * 计算下一次重算应使用的 Treemap 根。
+ *
+ * - 当前根不在扫描范围内（范围缩小、根被移除、范围清空）→ 退回 `''`（全部目录）；
+ * - 当前根仍在范围内、但返回空布局且它本身不是扫描根（下钻目录被删/改名/清空）→
+ *   退回其所属扫描根；已是扫描根则保留（合法的空目录不反复回退）；
+ * - 其余保持当前根。`resultIsEmpty` 由调用方按「无瓦片且 totalFiles/totalBytes 均为 0」判定。
+ */
+export function chooseTreemapFallbackRoot(
+  currentRoot: string,
+  indexedRoots: string[],
+  resultIsEmpty: boolean
+): string {
+  const normalized: string = normalizePath(currentRoot);
+  if (normalized.length === 0) {
+    return '';
+  }
+  const roots: string[] = indexedRoots.filter((root: string): boolean => normalizePath(root).length > 0);
+  if (roots.length === 0 || !pathWithinRoots(normalized, roots)) {
+    return '';
+  }
+  if (!resultIsEmpty) {
+    return normalized;
+  }
+  const owner: string = containingScanRoot(normalized, roots);
+  if (owner.length > 0 && owner !== normalized) {
+    return owner;
+  }
+  return normalized;
 }

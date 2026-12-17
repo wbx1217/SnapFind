@@ -12,6 +12,27 @@ export interface ExtractedTokensResult {
   readonly rest: string;
 }
 
+/** 大小筛选菜单项：`raw` 是交给解析器的 size 值（不含 `size:` 前缀），`label` 是唯一展示文案。 */
+export interface SizeFilterOption {
+  readonly raw: string;
+  readonly label: string;
+}
+
+/**
+ * 大小筛选菜单与胶囊的唯一文案来源。
+ *
+ * 边界与 Rust `query_parser::parse_size_range` 保持一致：`<1mb` 表示严格小于 1 MB，
+ * `>1gb` 表示严格大于 1 GB（不是「1 GB 以上」）。因此文案必须带比较符，不能只写「1 GB」。
+ */
+export const SIZE_FILTER_OPTIONS: SizeFilterOption[] = [
+  { raw: '', label: '不限' },
+  { raw: '<1mb', label: '< 1 MB' },
+  { raw: '<10mb', label: '< 10 MB' },
+  { raw: '<100mb', label: '< 100 MB' },
+  { raw: '<1gb', label: '< 1 GB' },
+  { raw: '>1gb', label: '> 1 GB' },
+];
+
 function typeLabelFor(alias: string): string | undefined {
   switch (alias) {
     case 'folder':
@@ -66,17 +87,17 @@ function sizeLabelFor(alias: string): string | undefined {
     case '空':
       return '大小: 空文件';
     case 'tiny':
-      return '大小: ≤16KB';
+      return '大小: ≤ 16 KB';
     case 'small':
-      return '大小: 16KB~1MB';
+      return '大小: 16 KB ~ 1 MB';
     case 'medium':
-      return '大小: 1~16MB';
+      return '大小: 1 MB ~ 16 MB';
     case 'large':
-      return '大小: 16~128MB';
+      return '大小: 16 MB ~ 128 MB';
     case 'huge':
-      return '大小: 128MB~1GB';
+      return '大小: 128 MB ~ 1 GB';
     case 'gigantic':
-      return '大小: >1GB';
+      return '大小: > 1 GB';
     default:
       return undefined;
   }
@@ -147,21 +168,91 @@ function formatDmLabel(val: string): string {
   return `时间: ${val}`;
 }
 
-function formatSizeLabel(val: string): string {
-  const low = val.trim().toLowerCase();
-  const named = sizeLabelFor(low);
+function sizeUnitLabel(unit: string): string {
+  switch (unit.toLowerCase()) {
+    case 'b':
+      return 'B';
+    case 'k':
+    case 'kb':
+      return 'KB';
+    case 'm':
+    case 'mb':
+      return 'MB';
+    case 'g':
+    case 'gb':
+      return 'GB';
+    case 't':
+    case 'tb':
+      return 'TB';
+    default:
+      return unit.toUpperCase();
+  }
+}
+
+function formatSizeTerm(term: string): string {
+  const t: string = term.trim().toLowerCase();
+  const matched: RegExpExecArray | null = /^(\d+(?:\.\d+)?)(b|k|kb|m|mb|g|gb|t|tb)?$/.exec(t);
+  if (matched === null) {
+    return term.trim().toUpperCase();
+  }
+  const num: number = Number(matched[1]);
+  const numLabel: string = isFinite(num) ? `${num}` : matched[1];
+  const unit: string = matched[2] === undefined ? '' : ` ${sizeUnitLabel(matched[2])}`;
+  return `${numLabel}${unit}`;
+}
+
+/**
+ * `size:` 条件的唯一展示格式化器：保留比较符与单位空格（`< 1 MB`、`> 1 GB`、`1 MB ~ 10 MB`）。
+ * 供 Token 胶囊、大小筛选菜单与帮助文档复用，避免各处手写映射再次漂移。
+ */
+export function formatSizeLabel(val: string): string {
+  const low: string = val.trim().toLowerCase();
+  const named: string | undefined = sizeLabelFor(low);
   if (named !== undefined) {
     return named;
   }
-  const rangeIdx = low.indexOf('..');
+  const rangeIdx: number = low.indexOf('..');
   if (rangeIdx >= 0) {
-    const lo = low.slice(0, rangeIdx).toUpperCase();
-    const hi = low.slice(rangeIdx + 2).toUpperCase();
+    const lo: string = low.slice(0, rangeIdx).trim();
+    const hi: string = low.slice(rangeIdx + 2).trim();
     if (lo.length > 0 && hi.length > 0) {
-      return `大小: ${lo}~${hi}`;
+      return `大小: ${formatSizeTerm(lo)} ~ ${formatSizeTerm(hi)}`;
+    }
+    if (lo.length > 0) {
+      return `大小: ≥ ${formatSizeTerm(lo)}`;
+    }
+    if (hi.length > 0) {
+      return `大小: ≤ ${formatSizeTerm(hi)}`;
     }
   }
-  return `大小: ${val.toUpperCase()}`;
+  const cmp: RegExpExecArray | null = /^(>=|<=|>|<)\s*(.+)$/.exec(low);
+  if (cmp !== null) {
+    const op: string = cmp[1] === '>=' ? '≥' : (cmp[1] === '<=' ? '≤' : cmp[1]);
+    return `大小: ${op} ${formatSizeTerm(cmp[2])}`;
+  }
+  return `大小: ${formatSizeTerm(low)}`;
+}
+
+/**
+ * 大小筛选按钮（菜单选项 + 工具条胶囊）的唯一文案入口。
+ * 空串表示未筛选，返回按钮默认文案「大小」；其余值保留比较符（`< 1 MB` / `> 1 GB`）。
+ */
+export function sizeFilterLabel(raw: string): string {
+  const normalized: string = raw.trim().toLowerCase();
+  if (normalized.length === 0) {
+    return '大小';
+  }
+  for (const opt of SIZE_FILTER_OPTIONS) {
+    if (opt.raw.length > 0 && opt.raw === normalized) {
+      return opt.label;
+    }
+  }
+  const tok: QueryToken | null = parseSingleToken(`size:${normalized}`);
+  if (tok !== null) {
+    const prefix: string = '大小: ';
+    return tok.label.startsWith(prefix) ? tok.label.slice(prefix.length) : tok.label;
+  }
+  return raw.toUpperCase();
 }
 
 export function parseSingleToken(atom: string): QueryToken | null {
@@ -321,12 +412,13 @@ export function shouldCollapseTokens(
   containerWidth: number,
   reserveInputWidth: number = 120
 ): boolean {
-  if (tokens.length <= 1) {
+  if (tokens.length === 0) {
     return false;
   }
   let estWidth = 0;
   for (const t of tokens) {
-    // 估算胶囊宽度：左右内边距 + 文本宽度 + 关闭按钮
+    // 估算胶囊宽度：左右内边距 + 文本宽度 + 关闭按钮。
+    // 单枚超长条件（如超长 ext:/in:）同样参与估算，宽度不足时折叠为计数胶囊，绝不挤垮输入框。
     estWidth += 28 + t.label.length * 10 + 6;
   }
   return estWidth + reserveInputWidth > containerWidth;

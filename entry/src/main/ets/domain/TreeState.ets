@@ -16,6 +16,8 @@ export const STATE_EMPTY: string = 'empty';
  * 3. 自身不在范围内，但子孙有勾选项 → 半选。
  *
  * 单独抽成纯函数是为了能测：这段逻辑独立于界面渲染，之前却只能靠人眼看。
+ * `blocked` 必须由调用方用 ExcludePolicy（仅 ASCII 忽略大小写，与 Rust 对齐）计算，
+ * 不要直接用原生返回的 blocked，否则非 ASCII 目录名会出现界面置灰而引擎照常扫描的分叉（P2-32）。
  */
 export function rowState(model: SelectionModel, path: string, blocked: boolean): string {
   if (blocked) {

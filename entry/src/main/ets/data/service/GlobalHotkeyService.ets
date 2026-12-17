@@ -4,6 +4,7 @@ import { hilog } from '@kit.PerformanceAnalysisKit';
 import { LOG_DOMAIN } from '../../common/constants/AppConfig';
 import {
   DEFAULT_HOTKEY_CANDIDATES,
+  HOTKEY_UNBOUND_LABEL,
   HotkeySpec,
   RawHotkey,
   hotkeysConflict,
@@ -41,7 +42,7 @@ export class GlobalHotkeyService {
   }
 
   getActiveLabel(): string {
-    return this.activeSpec ? this.activeSpec.label : '未绑定';
+    return this.activeSpec ? this.activeSpec.label : HOTKEY_UNBOUND_LABEL;
   }
 
   async fetchSystemHotkeys(): Promise<RawHotkey[]> {
@@ -61,7 +62,7 @@ export class GlobalHotkeyService {
 
   /**
    * 按优先级注册全局热键：
-   * 若存在用户自定义热键，优先尝试它；否则按 DEFAULT_HOTKEY_CANDIDATES 顺序避开系统占用并注册。
+   * 若存在旧版持久化的自定义热键，优先尝试它（向后兼容）；否则按 DEFAULT_HOTKEY_CANDIDATES 顺序避开系统占用并注册。
    */
   async registerBest(customSpec: HotkeySpec | null, onTrigger: () => void): Promise<HotkeyBindResult> {
     this.onTrigger = onTrigger;
@@ -99,10 +100,10 @@ export class GlobalHotkeyService {
       }
     }
 
-    return { ok: false, activeSpec: null, errorMessage: '默认热键均被占用，请在设置中自定义' };
+    return { ok: false, activeSpec: null, errorMessage: '默认热键均被占用，请在设置中切换其他预设组合' };
   }
 
-  /** 动态换绑自定义热键：先检测系统占用，若新键失败则自动回滚旧热键，绝不丢失已有监听。 */
+  /** 动态换绑热键：先检测系统占用，若新键失败则自动回滚旧热键，绝不丢失已有监听。 */
   async rebind(newSpec: HotkeySpec): Promise<HotkeyBindResult> {
     if (this.activeSpec && hotkeysConflict(this.activeSpec, newSpec)) {
       return { ok: true, activeSpec: this.activeSpec };
@@ -135,6 +136,16 @@ export class GlobalHotkeyService {
       errorCode: bindRes.errorCode,
       errorMessage: bindRes.errorMessage
     };
+  }
+
+  /**
+   * 强制绑定指定热键（不做占用预检），用于「恢复默认」失败后回滚到先前可用组合。
+   * 失败时 activeSpec 为 null，由调用方决定后续状态。
+   */
+  bindExact(spec: HotkeySpec, onTrigger: () => void): HotkeyBindResult {
+    this.unregister();
+    this.onTrigger = onTrigger;
+    return this.tryBind(spec);
   }
 
   private tryBind(spec: HotkeySpec): HotkeyBindResult {

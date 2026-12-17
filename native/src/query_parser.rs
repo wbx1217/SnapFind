@@ -10,6 +10,18 @@
 //! - `'report` (strict literal match: disables pinyin and similar results)
 //! - `"due date"` (quoted phrase)
 //! - Unknown `foo:` stays ordinary filename text.
+//!
+//! Semantics of repeated / incomplete filters:
+//! - `size:`, `dm:`, `in:` intersect when repeated (never last-wins); an empty
+//!   intersection sets [`ParsedQuery::impossible`] and the query engine returns
+//!   zero hits. Reverse ranges such as `size:50mb..1mb` are impossible, not swapped.
+//! - `file:` + `folder:` conflict is impossible; repeated `type:` stays a union.
+//! - Empty `ext:` / `ext:;` (and `type:` with no valid type) is not treated as
+//!   "no filter" (which would return every file): it degrades to ordinary filename
+//!   text exactly like an unknown `foo:` key, so it matches no real file.
+//! - `dm:` yields `[start, end)`; relative ranges (`7d`, `24h`, `2w`) end at `now + 1s`
+//!   so future mtimes are not matched, and calendar dates are validated
+//!   (`2026-02-31` is rejected instead of rolling into March).
 
 use crate::file_kind::{
     KIND_ARCHIVE, KIND_CODE, KIND_DOCUMENT, KIND_FOLDER, KIND_IMAGE, KIND_VIDEO, KIND_AUDIO,
@@ -58,6 +70,9 @@ pub struct ParsedQuery {
     pub item_kind: Option<ItemKindFilter>,
     /// 是否强制严格字面匹配（`'keyword`）：关闭拼音与相似结果。
     pub strict_literal: bool,
+    /// 过滤条件互相矛盾或形成空区间（反向 `size:`/`dm:`、`file:` 与 `folder:` 冲突、
+    /// 多个 `in:` 无公共路径前缀等）。为 `true` 时查询引擎必须直接返回零命中。
+    pub impossible: bool,
 }
 
 impl ParsedQuery {
@@ -99,8 +114,10 @@ pub fn parse_query(input: &str, now_sec: i64, utc_offset_sec: i64) -> ParsedQuer
 
         // `*.ext` 语法
         if let Some(ext_part) = raw_atom.strip_prefix("*.") {
-            if !ext_part.is_empty() && !ext_part.contains(['/', '\\']) {
-                push_exts(&mut out.exts, ext_part);
+            if !ext_part.is_empty()
+                && !ext_part.contains(['/', '\\'])
+                && push_exts(&mut out.exts, ext_part)
+            {
                 continue;
             }
         }
@@ -110,10 +127,11 @@ pub fn parse_query(input: &str, now_sec: i64, utc_offset_sec: i64) -> ParsedQuer
             let key_lower = key.to_ascii_lowercase();
             match key_lower.as_str() {
                 "ext" => {
-                    if !val.is_empty() {
-                        push_exts(&mut out.exts, val);
+                    // 只有至少一个有效后缀时才消费该语法；`ext:`/`ext:;` 与 `type:` 一样
+                    // 退化为普通文件名词（而不是变成“无过滤=全部命中”）。
+                    if push_exts(&mut out.exts, val) {
+                        continue;
                     }
-                    continue;
                 }
                 "type" => {
                     if let Some(mask) = parse_type_list(val) {
@@ -123,26 +141,40 @@ pub fn parse_query(input: &str, now_sec: i64, utc_offset_sec: i64) -> ParsedQuer
                 }
                 "size" => {
                     if let Some(range) = parse_size_range(val) {
-                        out.size_range = Some(range);
-                        out.item_kind.get_or_insert(ItemKindFilter::File);
+                        let merged = match out.size_range {
+                            Some(prev) => (prev.0.max(range.0), prev.1.min(range.1)),
+                            None => range,
+                        };
+                        if merged.0 > merged.1 {
+                            out.impossible = true;
+                        }
+                        out.size_range = Some(merged);
+                        set_item_kind(&mut out, ItemKindFilter::File);
                         continue;
                     }
                 }
                 "dm" => {
                     if let Some(range) = parse_dm_range(val, now_sec, utc_offset_sec) {
-                        out.mtime_range = Some(range);
+                        let merged = match out.mtime_range {
+                            Some(prev) => (prev.0.max(range.0), prev.1.min(range.1)),
+                            None => range,
+                        };
+                        if merged.0 >= merged.1 {
+                            out.impossible = true;
+                        }
+                        out.mtime_range = Some(merged);
                         continue;
                     }
                 }
                 "file" => {
-                    out.item_kind = Some(ItemKindFilter::File);
+                    set_item_kind(&mut out, ItemKindFilter::File);
                     if !val.is_empty() {
                         push_name_segment(&mut out, val);
                     }
                     continue;
                 }
                 "folder" | "dir" => {
-                    out.item_kind = Some(ItemKindFilter::Folder);
+                    set_item_kind(&mut out, ItemKindFilter::Folder);
                     if !val.is_empty() {
                         push_name_segment(&mut out, val);
                     }
@@ -160,7 +192,13 @@ pub fn parse_query(input: &str, now_sec: i64, utc_offset_sec: i64) -> ParsedQuer
                         unquoted
                     };
                     if !norm.is_empty() {
-                        out.dir_prefix = Some(norm.to_string());
+                        match out.dir_prefix.as_deref() {
+                            Some(existing) => match common_path_prefix(existing, norm) {
+                                Some(common) => out.dir_prefix = Some(common),
+                                None => out.impossible = true,
+                            },
+                            None => out.dir_prefix = Some(norm.to_string()),
+                        }
                         continue;
                     }
                 }
@@ -174,6 +212,41 @@ pub fn parse_query(input: &str, now_sec: i64, utc_offset_sec: i64) -> ParsedQuer
     }
 
     out
+}
+
+fn set_item_kind(out: &mut ParsedQuery, kind: ItemKindFilter) {
+    match out.item_kind {
+        Some(existing) if existing != kind => out.impossible = true,
+        _ => out.item_kind = Some(kind),
+    }
+}
+
+/// 路径组件级前缀判断：`dir_path == prefix`，或 `dir_path` 以 `prefix` 开头且下一个字符是
+/// 路径分隔符（`/` 或 `\`）。因此 `/rootA` 不会匹配 `/rootAB`，但会匹配 `/rootA/sub`。
+pub fn path_is_under_prefix(dir_path: &str, prefix: &str) -> bool {
+    if dir_path == prefix {
+        return true;
+    }
+    if prefix == "/" {
+        return dir_path.starts_with('/');
+    }
+    // Windows 盘符根在归一化后可能为 `C:`；仅当后面紧跟分隔符才算位于其下。
+    match dir_path.strip_prefix(prefix) {
+        Some(rest) => rest.starts_with('/') || rest.starts_with('\\'),
+        None => false,
+    }
+}
+
+/// 两个 `in:` 前缀的路径组件级交集：仅当一方位于另一方之下（或相等）时存在，否则无公共前缀。
+fn common_path_prefix(a: &str, b: &str) -> Option<String> {
+    // 一方位于另一方之下时，公共前缀是更窄（更深）的那一个。
+    if path_is_under_prefix(b, a) {
+        Some(b.to_string())
+    } else if path_is_under_prefix(a, b) {
+        Some(a.to_string())
+    } else {
+        None
+    }
 }
 
 fn push_name_segment(out: &mut ParsedQuery, seg: &str) {
@@ -230,7 +303,9 @@ fn split_atoms(input: &str) -> Vec<&str> {
     atoms
 }
 
-fn push_exts(out: &mut Vec<String>, raw: &str) {
+/// 追加后缀白名单；返回是否存在至少一个合法后缀部分（尾部分隔符忽略）。
+fn push_exts(out: &mut Vec<String>, raw: &str) -> bool {
+    let mut any = false;
     for part in raw.split([';', ',', '|', '；', '，']) {
         let clean = part
             .trim()
@@ -238,16 +313,24 @@ fn push_exts(out: &mut Vec<String>, raw: &str) {
             .trim_start_matches(['*', '.'])
             .trim_end_matches('.')
             .to_string();
-        if !clean.is_empty() && !out.contains(&clean) {
-            out.push(clean);
+        if !clean.is_empty() {
+            any = true;
+            if !out.contains(&clean) {
+                out.push(clean);
+            }
         }
     }
+    any
 }
 
 fn parse_type_list(val: &str) -> Option<u32> {
     let mut mask = 0u32;
     for part in val.split([';', ',', '|', '；', '，']) {
         let w = part.trim().to_ascii_lowercase();
+        // 尾部分隔符/空项忽略（`type:image;` == `type:image`）。
+        if w.is_empty() {
+            continue;
+        }
         let bit = match w.as_str() {
             "folder" | "folders" | "dir" | "文件夹" | "目录" => KIND_FOLDER,
             "doc" | "docs" | "document" | "documents" | "文档" => KIND_DOCUMENT,
@@ -280,13 +363,17 @@ fn parse_size_range(val: &str) -> Option<(u64, u64)> {
     }
 
     if let Some((a, b)) = v.split_once("..") {
+        if a.is_empty() && b.is_empty() {
+            return None;
+        }
         let lo = if a.is_empty() { 0 } else { parse_size_bytes(a)? };
         let hi = if b.is_empty() {
             u64::MAX
         } else {
             parse_size_bytes(b)?
         };
-        return Some((lo.min(hi), lo.max(hi)));
+        // 反向区间保持原样（lo > hi 表示空区间），绝不交换扩大匹配面。
+        return Some((lo, hi));
     }
     if let Some(rest) = v.strip_prefix(">=") {
         return Some((parse_size_bytes(rest)?, u64::MAX));
@@ -380,19 +467,19 @@ fn parse_dm_range(val: &str, now_sec: i64, utc_offset_sec: i64) -> Option<(i64, 
     if let Some(num) = v.strip_suffix('h').and_then(|s| s.parse::<i64>().ok()) {
         if num > 0 {
             let delta = num.checked_mul(3600)?;
-            return Some((now_sec.saturating_sub(delta), i64::MAX));
+            return Some((now_sec.saturating_sub(delta), now_sec.saturating_add(1)));
         }
     }
     if let Some(num) = v.strip_suffix('d').and_then(|s| s.parse::<i64>().ok()) {
         if num > 0 {
             let delta = num.checked_mul(DAY_SECS)?;
-            return Some((now_sec.saturating_sub(delta), i64::MAX));
+            return Some((now_sec.saturating_sub(delta), now_sec.saturating_add(1)));
         }
     }
     if let Some(num) = v.strip_suffix('w').and_then(|s| s.parse::<i64>().ok()) {
         if num > 0 {
             let delta = num.checked_mul(7 * DAY_SECS)?;
-            return Some((now_sec.saturating_sub(delta), i64::MAX));
+            return Some((now_sec.saturating_sub(delta), now_sec.saturating_add(1)));
         }
     }
 
@@ -453,13 +540,36 @@ fn parse_date_bounds(raw: &str, utc_offset_sec: i64) -> Option<(i64, i64)> {
             let y: i32 = parts[0].parse().ok()?;
             let m: u32 = parts[1].parse().ok()?;
             let d: u32 = parts[2].parse().ok()?;
-            if !(1970..=2100).contains(&y) || !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+            if !(1970..=2100).contains(&y)
+                || !(1..=12).contains(&m)
+                || d == 0
+                || d > days_in_month(y, m)
+            {
                 return None;
             }
             let s = days_from_civil(y, m, d) * DAY_SECS - utc_offset_sec;
             Some((s, s + DAY_SECS))
         }
         _ => None,
+    }
+}
+
+fn is_leap_year(y: i32) -> bool {
+    (y % 4 == 0 && y % 100 != 0) || y % 400 == 0
+}
+
+fn days_in_month(y: i32, m: u32) -> u32 {
+    match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap_year(y) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
     }
 }
 
@@ -507,21 +617,26 @@ mod tests {
         let now = 1_760_000_000; // ~2025-10
         let offset = 8 * 3600;
         let q = parse_query(
-            "ext:pdf;docx *.png type:image;文档 size:>10mb dm:7d folder: docs/report 'exact foo:bar \"due date\"",
+            "ext:pdf;docx *.png type:image;文档 size:>10mb dm:7d file: docs/report 'exact foo:bar \"due date\"",
             now,
             offset,
         );
         assert_eq!(q.exts, vec!["pdf", "docx", "png"]);
         assert_eq!(q.type_mask, KIND_IMAGE | KIND_DOCUMENT);
         assert_eq!(q.size_range, Some((10 * MB + 1, u64::MAX)));
-        assert_eq!(q.mtime_range, Some((now - 7 * DAY_SECS, i64::MAX)));
-        assert_eq!(q.item_kind, Some(ItemKindFilter::Folder));
+        assert_eq!(q.mtime_range, Some((now - 7 * DAY_SECS, now + 1)));
+        assert!(!q.impossible);
+        assert_eq!(q.item_kind, Some(ItemKindFilter::File));
         assert_eq!(q.dir_tokens, vec!["docs"]);
         assert!(q.strict_literal);
         assert_eq!(
             q.name_tokens,
             vec!["report", "exact", "foo:bar", "due date"]
         );
+
+        let folder_only = parse_query("folder: docs/report", now, offset);
+        assert_eq!(folder_only.item_kind, Some(ItemKindFilter::Folder));
+        assert!(!folder_only.impossible);
     }
 
     #[test]
@@ -544,11 +659,155 @@ mod tests {
 
     #[test]
     fn parses_full_width_chinese_colon_and_separators() {
-        let q = parse_query("ext：pdf；docx type：图片，视频 size：>10mb dm：7d folder：", 1_700_000_000, 0);
+        let q = parse_query("ext：pdf；docx type：图片，视频 size：>10mb dm：7d", 1_700_000_000, 0);
         assert_eq!(q.exts, vec!["pdf", "docx"]);
         assert_eq!(q.type_mask, KIND_IMAGE | KIND_VIDEO);
         assert!(q.size_range.is_some());
         assert!(q.mtime_range.is_some());
-        assert_eq!(q.item_kind, Some(ItemKindFilter::Folder));
+        // size: 隐含仅限文件；单独解析 folder: 才是合法目录过滤。
+        let qf = parse_query("folder：", 1_700_000_000, 0);
+        assert_eq!(qf.item_kind, Some(ItemKindFilter::Folder));
+        assert!(!qf.impossible);
+        // size: 与 folder: 组合是矛盾条件（文件夹没有大小过滤语义）=> impossible。
+        assert!(parse_query("size：>10mb folder：", 1_700_000_000, 0).impossible);
+    }
+
+    #[test]
+    fn repeated_same_key_filters_intersect_instead_of_last_wins() {
+        let now = 1_760_000_000i64;
+        let offset = 8 * 3600;
+
+        let size = parse_query("size:>10mb size:<20mb", now, offset);
+        assert_eq!(size.size_range, Some((10 * MB + 1, 20 * MB - 1)));
+        assert!(!size.impossible);
+
+        let size2 = parse_query("size:>1mb size:>5mb", now, offset);
+        assert_eq!(size2.size_range, Some((5 * MB + 1, u64::MAX)));
+        assert!(!size2.impossible);
+
+        // 不相交区间 => impossible（引擎直接零命中），而不是保留最后一个条件。
+        let size3 = parse_query("size:<1mb size:>10mb", now, offset);
+        assert!(size3.impossible);
+        assert_eq!(size3.size_range, Some((10 * MB + 1, MB - 1)));
+
+        let dm = parse_query("dm:today dm:yesterday", now, offset);
+        assert!(dm.impossible, "today ∩ yesterday is empty");
+        let (ds, de) = dm.mtime_range.unwrap();
+        assert!(ds >= de);
+
+        let dm2 = parse_query("dm:7d dm:24h", now, offset);
+        assert!(!dm2.impossible);
+        assert_eq!(dm2.mtime_range, Some((now - DAY_SECS, now + 1)));
+
+        for q in [
+            "file: folder:",
+            "folder: file:",
+            "size:>1mb folder:",
+            "folder: size:>1mb",
+        ] {
+            let p = parse_query(q, now, offset);
+            assert!(p.impossible, "{q} must be impossible");
+        }
+        assert!(!parse_query("file: report", now, offset).impossible);
+    }
+
+    #[test]
+    fn repeated_in_filters_intersect_by_path_component() {
+        let now = 1_760_000_000i64;
+        // 无公共前缀：绝不退化成只保留 B。
+        let disjoint = parse_query("in:\"/rootA\" in:\"/rootB\"", now, 0);
+        assert!(disjoint.impossible);
+
+        // 朴素字符串前缀不是组件前缀：/rootA 不包含 /rootAB。
+        let sibling = parse_query("in:\"/rootA\" in:\"/rootAB\"", now, 0);
+        assert!(sibling.impossible);
+
+        // 一方位于另一方之下 => 取更窄的公共前缀。
+        let nested = parse_query("in:\"/rootA/sub\" in:\"/rootA\"", now, 0);
+        assert!(!nested.impossible);
+        assert_eq!(nested.dir_prefix.as_deref(), Some("/rootA/sub"));
+
+        let nested2 = parse_query("in:\"/rootA\" in:\"/rootA/sub/deep\"", now, 0);
+        assert!(!nested2.impossible);
+        assert_eq!(nested2.dir_prefix.as_deref(), Some("/rootA/sub/deep"));
+
+        let same = parse_query("in:\"/rootA/\" in:\"/rootA\"", now, 0);
+        assert!(!same.impossible);
+        assert_eq!(same.dir_prefix.as_deref(), Some("/rootA"));
+
+        // type: 仍为并集，不受交集规则影响。
+        let types = parse_query("type:image type:doc", now, 0);
+        assert_eq!(types.type_mask, KIND_IMAGE | KIND_DOCUMENT);
+        assert!(!types.impossible);
+    }
+
+    #[test]
+    fn reverse_size_range_is_impossible_not_swapped() {
+        let q = parse_query("size:50mb..1mb", 1_760_000_000, 0);
+        assert!(q.impossible);
+        assert_eq!(q.size_range, Some((50 * MB, MB)));
+        assert!(!parse_query("size:1mb..50mb", 1_760_000_000, 0).impossible);
+        assert_eq!(
+            parse_query("size:10mb..10mb", 1_760_000_000, 0).size_range,
+            Some((10 * MB, 10 * MB))
+        );
+    }
+
+    #[test]
+    fn trailing_separators_are_ignored_and_empty_extdegrades_to_text() {
+        let q = parse_query("type:image; ext:pdf;", 1_760_000_000, 0);
+        assert_eq!(q.type_mask, KIND_IMAGE);
+        assert_eq!(q.exts, vec!["pdf"]);
+        assert!(q.name_tokens.is_empty());
+        assert!(!q.impossible);
+
+        // 空 ext:/ext:; 不能变成“无过滤 => 全部命中”，而是与空 type: 一样当普通文件名词。
+        for raw in ["ext:", "ext:;", "ext:；", "type:", "type:;"] {
+            let q = parse_query(raw, 1_760_000_000, 0);
+            assert_eq!(q.exts, Vec::<String>::new(), "raw={raw}");
+            assert_eq!(q.type_mask, 0, "raw={raw}");
+            assert_eq!(q.name_tokens, vec![raw.to_ascii_lowercase()], "raw={raw}");
+        }
+        // `*.` 同样不能退化成“无过滤=>全部命中”。
+        let star = parse_query("*.;", 1_760_000_000, 0);
+        assert!(star.exts.is_empty());
+        assert_eq!(star.name_tokens, vec!["*.;"]);
+    }
+
+    #[test]
+    fn calendar_dates_are_validated_instead_of_rolling_over() {
+        let now = 1_770_000_000i64; // 2026-02
+        let offset = 0;
+        assert!(parse_query("dm:2026-02-31", now, offset).mtime_range.is_none());
+        assert!(parse_query("dm:2026-02-29", now, offset).mtime_range.is_none());
+        assert!(parse_query("dm:2026-04-31", now, offset).mtime_range.is_none());
+        assert!(parse_query("dm:2026-13-01", now, offset).mtime_range.is_none());
+
+        // 闰年 2 月 29 日合法。
+        let leap_start = days_from_civil(2024, 2, 29) * DAY_SECS;
+        let q_leap = parse_query("dm:2024-02-29", now, offset);
+        assert_eq!(q_leap.mtime_range, Some((leap_start, leap_start + DAY_SECS)));
+        assert!(!q_leap.impossible);
+
+        // 月末 2 月 28 日合法。
+        let feb28 = days_from_civil(2026, 2, 28) * DAY_SECS;
+        assert_eq!(
+            parse_query("dm:2026-02-28", now, offset).mtime_range,
+            Some((feb28, feb28 + DAY_SECS))
+        );
+    }
+
+    #[test]
+    fn relative_time_upper_bound_is_now() {
+        let now = 1_760_000_000i64;
+        for (raw, delta) in [
+            ("24h", 24 * 3600),
+            ("7d", 7 * DAY_SECS),
+            ("2w", 14 * DAY_SECS),
+        ] {
+            let q = parse_query(&format!("dm:{raw}"), now, 0);
+            assert_eq!(q.mtime_range, Some((now - delta, now + 1)), "raw={raw}");
+            assert!(!q.impossible);
+        }
     }
 }

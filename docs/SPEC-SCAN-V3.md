@@ -1,5 +1,13 @@
 # SPEC-SCAN-V3: 百万级文件极速增量扫描与零浪费校验引擎
 
+> **⚠️ 历史规格（SUPERSEDED，仅存档；2026-12-17 复核）**
+>
+> 本文描述的是 **Scan / Snapshot V3**：快照魔数 `"FSSR"`、头部与载荷各自 CRC32、V3 目录分组格式、`dir_mtime/dir_ctime` 双剪枝等。**该持久化/快照设计已被 V4 取代，不是当前实现，请勿据此验收或继续实现。**
+>
+> **当前持久化与冷启动契约**见 [`docs/SPEC-MMAP-INDEX-V4.md`](SPEC-MMAP-INDEX-V4.md)：V4 双文件只读 `mmap`（`index.v4.<id>.ro` + `index.v4.meta` + `index.v4.manifest`），**不设 CRC**，打开时做 O(N) 结构与 UTF-8 校验；旧 V3 快照/旧 `.ro` 不兼容并自动重建；首次扫描先以内存态可搜、后台落盘后原子热切换为只读映射，退后台/托盘闲置由 `trimMemory()` 回收干净页。
+>
+> **仍然有效的当前口径**：`MetaCell` 16B 紧凑布局与单字原子状态位（见本文件 §2 与当前源码；V4 `.meta` 侧车承载其元数据）、两阶段扫描、增量/全量分层、`statx` 回退、并发唯一名搜索、目录范围胶囊与 `Ctrl+K` 等扫描/交互原则；与当前实现的差异以 `SPEC-MMAP-INDEX-V4.md`、`SPEC-SEARCH-V2.md`、`SPEC-TREEMAP-VIEW.md`、`FEATURE-GAP.md` 为准。下文的 V3 快照格式、CRC、`FSSR` 魔数、v2→v3 升级步骤均为历史记录。
+
 ## Problem Statement
 
 在鸿蒙 PC（2in1）真机上，当用户索引规模达到 **120 万级文件** 时，当前扫描与快照架构存在三个核心痛点：
@@ -16,7 +24,7 @@
 - **二次启动双剪枝增量扫描（60 秒 → 1~3 秒）**：冷启动默认执行增量模式。对每个目录仅比对一次 `(dir_mtime, dir_ctime)`，命中免检条件（时间戳未变、早于 `saved_at - 2s` 防竞争窗口、非热目录且旧快照文件均已校验）的目录**同时跳过 `readdir` 与文件 `fstatat`**，零 syscall 复用旧索引文件条目与元数据，仅沿已知子目录继续下探；无任何变动时跳过快照重写（0 字节写盘）。
 - **首次冷启动去冗余 + 「搜得到」与「全盘算大小」解耦（体感 60 秒 → 4 秒）**：阶段 2 彻底跳过文件夹条目的 `fstatat`；移除阶段 2a 的全量目录预 `stat`，改按用户高频目录路径优先排序并在阶段 2b 复用已打开的 `dir_fd` 执行零路径解析的 `fstat(dir_fd)`；在内核允许时自动启用 `statx(AT_SYMLINK_NOFOLLOW | AT_STATX_DONT_SYNC, STATX_SIZE | STATX_MTIME)`，受限时无缝回退 `fstatat`。阶段 1 与热目录校准完成后即进入可搜就绪态，冷目录元数据在低优后台静默补齐。
 - **百万级并发搜索提速**：当唯一名池规模超过阈值时，阶段 1 唯一名匹配自动按分块并行评估（保持块边界取消检查与确定性排序），显著压低 120 万文件单次按键延迟。
-- **三态元数据与视口实时兜底**：在保持 `MetaCell` 24 字节紧凑布局不变的前提下，区分「本代实测校验（live-verified）」与「快照可信继承（inherited-verified）」。继承条目对排序、语法筛选（`size:`/`dm:`）与空间分布立即可用且不阻塞就绪态，同时在滚入搜索视口时仍由 `hydratePaths` 实时补测升级为 live-verified，确保屏幕所见 100% 为最新磁盘状态。
+- **三态元数据与视口实时兜底**：在保持 `MetaCell` 16 字节紧凑布局不变的前提下，区分「本代实测校验（live-verified）」与「快照可信继承（inherited-verified）」。继承条目对排序、语法筛选（`size:`/`dm:`）与空间分布立即可用且不阻塞就绪态，同时在滚入搜索视口时仍由 `hydratePaths` 实时补测升级为 live-verified，确保屏幕所见 100% 为最新磁盘状态。
 - **自动增量与手动全量分层 + Raycast 级键盘动作闭环**：应用自动启动默认走 1~3 秒极速增量；用户主动点击顶栏「重新扫描」执行强制全量校准；左侧点选索引目录在搜索框同步显示可一键清除的目录范围胶囊，选中任意结果按 `Ctrl+K` 可呼出键盘快捷动作面板。
 
 ## User Stories
@@ -43,12 +51,13 @@
 ## Implementation Decisions
 
 ### 1. Snapshot V3 目录分组格式与版本演进
+> **历史小节（已被 V4 取代）**：以下 `"FSSR"` / V3 目录分组 / 头与载荷 CRC32 / 版本号 3 的设计仅作历史记录；当前实现为 `docs/SPEC-MMAP-INDEX-V4.md` 的 V4 双文件只读 `mmap` 格式（无 CRC，旧格式自动重建）。
 - 升级快照格式版本号至 `3`（沿用魔数 `"FSSR"`，头部与载荷各自独立 CRC32 校验，尾部保留 `config_hash` 与新增的 `saved_at_sec`）。旧版本快照加载时直接返回无快照并触发一次完整冷扫描，随后自动落盘为 v3。
 - 载荷改为**按目录分组顺序存储**：先写目录表（路径相对上一条目录做前缀压缩、目录 `dir_mtime`、目录 `dir_ctime`、直属文件数、子目录数及标记位），再按目录顺序连续写出直属文件条目（类型 `u8`、状态标记 `u8` 含 `ever_verified` 位、`size`、`mtime`、纯文件名）。
 - 落盘直接按内存索引已有目录表顺序遍历，**完全消除百万级完整路径拼接与 `O(N log N)` 排序**；加载直接按目录写入构建器，消除百万次路径切分与目录哈希表查找。
 
-### 2. 三态 `MetaCell`（24 字节零膨胀）
-- 保持 `MetaCell` 24 字节与 seqlock 无锁读布局不变，在 32 位 `state` 字段中划出 1 位 `INHERITED_BIT`，与 `FAILED_BIT` 严格互斥，形成四态：
+### 2. 四态 `MetaCell`（16 字节零膨胀）
+- 保持 `MetaCell` 16 字节（`size: AtomicU64` + `mtime: AtomicU32` + 单字原子 `word: AtomicU32`，编译期 `size_of::<MetaCell>() == 16` 断言）与 seqlock 无锁读布局不变；`word` 位布局为 `[FAILED:1][INHERITED:1][GEN:22][SEQ:8]`，`INHERITED_BIT` 与 `FAILED_BIT` 严格互斥，形成四态：
   - `unverified`（`gen == 0`）：从未确认；
   - `inherited`（`gen == current_gen | INHERITED_BIT`）：由快照经 `dir_mtime` 校验可信继承，对排序、`size:`/`dm:` 筛选与空间分布视为有效元数据，但视口水合仍会对其执行一次实时 `stat` 并升级为 `live-verified`；
   - `live-verified`（`gen == current_gen`）：本代经真实 `statx`/`fstatat` 或视口水合确认，视口水合直接跳过；

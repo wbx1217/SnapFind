@@ -35,11 +35,11 @@ export interface SearchResult {
   /** 是否仍在扫描。 */
   scanning: boolean;
   /** 阶段二元数据校准是否仍在后台运行。 */
-  calibrating?: boolean;
+  calibrating: boolean;
   /** 请求序号。 */
-  seq?: number;
+  seq: number;
   /** 是否被新请求分块取消。 */
-  cancelled?: boolean;
+  cancelled: boolean;
 }
 
 /**
@@ -62,6 +62,14 @@ export interface EngineStatus {
   count: number;
   revision: number;
   roots: string[];
+  /**
+   * 最近一次扫描的错误摘要（成功为空串）。
+   * - `partial scan: ...`：部分目录/文件失败；新 store 已提交（revision 可能推进），UI 应提示部分失败。
+   * - `all roots failed: ...`：全部扫描根不可读；旧 store 原样保留且 revision 不推进，UI 不应重新搜索填充旧范围结果。
+   */
+  error: string;
+  /** 最近一次扫描的失败计数（目录读取失败 + 根不可读 + 文件 stat 失败）；成功为 0。 */
+  failedCount: number;
 }
 
 /** 目录树节点：blocked 由 Rust 合并内置黑名单与用户名单后给出。 */
@@ -80,6 +88,8 @@ export interface FileMeta {
   verified: boolean;
   /** 本代尝试过但失败（与 verified 互斥）；UI 据此显示占位符而非旧值。 */
   failed: boolean;
+  /** 条目已不存在（ENOENT）：文件摘除该行；目录应整棵子树本地移除。 */
+  notFound: boolean;
 }
 
 /** 空间分布：类型构成统计。kind 为 SearchKinds 掩码，bytes 为十进制字符串。 */
@@ -138,7 +148,7 @@ export function initEngine(
   roots: string[],
   excludeNames: string[],
   excludePaths: string[],
-  cacheDir: string,
+  cacheDir?: string,
   filesDir?: string,
   forceFull?: boolean
 ): void;
@@ -153,6 +163,8 @@ export function recordVisit(path: string, isDir: boolean): void;
 export function setFrecencyEnabled(enabled: boolean): void;
 export function clearFrecency(): void;
 export function removeIndexedPath(path: string, isDir: boolean): void;
+/** 后台常驻托盘闲置时触发：通知 OS 回收只读 mmap 干净页，降低后台 RSS。 */
+export function trimMemory(): void;
 /**
  * 搜索。
  * @param sortField 0=名称 1=修改时间 2=大小 3=智能相关度
@@ -177,7 +189,9 @@ export function searchAsync(
   exts?: string[],
   mode?: number,
   utcOffsetSec?: number,
-  searchSeq?: number
+  searchSeq?: number,
+  /** 取消泳道：0/缺省 = 主窗，1 = 全局快搜。各泳道独立推进取消水位，互不取消。 */
+  searchLane?: number
 ): Promise<SearchResult>;
 export function refreshDir(dirPath: string): Promise<boolean>;
 /** 视口水合：同步为指定 path 补齐 size/mtime，单次上限 64 条。 */
@@ -202,7 +216,7 @@ declare const engine: {
     roots: string[],
     excludeNames: string[],
     excludePaths: string[],
-    cacheDir: string,
+    cacheDir?: string,
     filesDir?: string,
     forceFull?: boolean
   ): void;
@@ -217,6 +231,7 @@ declare const engine: {
   setFrecencyEnabled(enabled: boolean): void;
   clearFrecency(): void;
   removeIndexedPath(path: string, isDir: boolean): void;
+  trimMemory(): void;
   search(
     query: string,
     typeMask: number,
@@ -236,7 +251,8 @@ declare const engine: {
     exts?: string[],
     mode?: number,
     utcOffsetSec?: number,
-    searchSeq?: number
+    searchSeq?: number,
+    searchLane?: number
   ): Promise<SearchResult>;
   refreshDir(dirPath: string): Promise<boolean>;
   hydratePaths(paths: string[]): FileMeta[];
@@ -249,7 +265,6 @@ declare const engine: {
     maxDepth: number,
     metric: number
   ): TreemapResult;
-  trimMemory(): void;
 };
 
 export default engine;

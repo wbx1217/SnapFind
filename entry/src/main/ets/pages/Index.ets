@@ -12,6 +12,7 @@ import { AppColor, AppRadius, AppSpace, AppText } from '../common/theme/AppTheme
 import { scanRootLabel } from '../common/util/FileKindIcon';
 import { QueryToken, shouldCollapseTokens, shouldPopTokenOnBackspace } from '../domain/QueryTokens';
 import { HandoffPayload } from '../domain/QuickSessionState';
+import { SimilarListModel, SimilarMappingInput, SimilarRowRef } from '../domain/SimilarListModel';
 import { QuickLauncherCoordinator } from '../data/service/QuickLauncherCoordinator';
 import { Breadcrumb, buildBreadcrumbs, parentPathOf } from '../domain/TreemapViewport';
 import { DirectoryScopeSheet } from '../components/DirectoryScopeSheet';
@@ -32,6 +33,10 @@ import { TreemapViewModel } from '../viewmodel/TreemapViewModel';
 
 const MAIN_SEARCH_ID: string = 'main_search_input';
 const WORKSPACE_FOCUS_ID: string = 'workspace_focus_anchor';
+const SCOPE_SHEET_FOCUS_ID: string = 'scope_sheet_focus_anchor';
+const SETTINGS_SHEET_FOCUS_ID: string = 'settings_sheet_focus_anchor';
+const HELP_SHEET_FOCUS_ID: string = 'help_sheet_focus_anchor';
+const QUICK_ACTIONS_FOCUS_ID: string = 'quick_actions_focus_anchor';
 
 interface QuickActionDef {
   key: string;
@@ -61,6 +66,8 @@ const FILE_QUICK_ACTIONS: QuickActionDef[] = [
 
 /** 响应式断点（鸿蒙 2in1 宽窗最佳实践）：窄窗自动收起副栏、全屏宽窗适度加宽栏宽与搜索框。 */
 const BP_COMPACT: number = 820;
+/** 更窄断点：顶栏状态胶囊收起计数文字，仅保留刷新图标与无障碍状态，进一步把宽度让给搜索框。 */
+const BP_NARROW: number = 640;
 const BP_WIDE: number = 1280;
 
 /**
@@ -85,16 +92,25 @@ struct Index {
   @Local scopeInitialSetup: boolean = false;
   @Local scopeCloseToken: number = 0;
   private listScroller: Scroller = new Scroller();
+  /** 相似结果独立 List 的 Scroller（P2-19：键盘选中相似项时滚动它而不是主列表）。 */
+  private similarScroller: Scroller = new Scroller();
   private searchController: TextInputController = new TextInputController();
-  private userToggledPanes: boolean = false;
   @Local searchInputFocused: boolean = false;
+  /**
+   * 工作台焦点所有权（P1-10）：
+   * 仅当 `workspace_focus_anchor` 真正持有系统焦点时为 true，由锚点 `.onFocus/.onBlur` 维护。
+   * 根级 `onKeyEvent` 只在此状态下接管 Enter/Space/↑↓/Delete/数字键等单键快捷键；
+   * Tab 到侧栏、顶栏或结果行内按钮后，Enter/Space 交由控件自身处理，不会误开搜索结果。
+   * 注意：精确的 Tab 顺序与隐式可聚焦容器行为仍需在 2in1 真机/模拟器逐项验证。
+   */
+  @Local workspaceFocused: boolean = false;
   @Local showRecentSearches: boolean = false;
   private recentBlurTimer: number = -1;
   @Local showTokenOverflowPopup: boolean = false;
   @Local searchBarWidth: number = 460;
   @Local showQuickActions: boolean = false;
   @Local quickActionIndex: number = 0;
-  private deleteDialogOpen: boolean = false;
+  @Local deleteDialogOpen: boolean = false;
   private deleteDialogId: number = -1;
   private pendingDeleteTargets: ResultItem[] = [];
   private deletingPaths: Set<string> = new Set<string>();
@@ -105,6 +121,8 @@ struct Index {
   private authorizing: boolean = false;
   private openingDirectory: boolean = false;
   private onboardingGuideTimer: number = -1;
+  /** 上次已提示的授权激活异常文案（去重），空串表示当前无待提示通知。 */
+  private lastActivationNotice: string = '';
   /** 同一份引擎状态既喂列表也喂空间视图；保存引用以便销毁时精确反注册。 */
   private statusListener: (status: EngineStatus) => void = (status: EngineStatus): void => {
     this.treemapVm.onEngineStatus(status);
@@ -113,6 +131,8 @@ struct Index {
   private handleDirectorySaved(): void {
     hilog.info(LOG_DOMAIN, LOG_TAG, 'handleDirectorySaved callback triggered');
     this.vm.refreshSelection();
+    // 范围变化后立即让空间分布按最新索引重算（当前根失效时由 TreemapViewModel 自行回退）。
+    this.refreshTreemapAfterMutation();
     try {
       this.getUIContext().getPromptAction().showToast({
         message: '索引范围已保存',
@@ -134,7 +154,7 @@ struct Index {
         this.showHelpSheet = false;
         this.showSettingsSheet = false;
         this.showQuickActions = false;
-        this.closeDeleteDialog();
+        this.closeDeleteDialog(false);
         this.viewMode = 0;
         this.vm.applyHandoff(payload);
         setTimeout(() => {
@@ -143,20 +163,78 @@ struct Index {
           } catch (_err) {
             // ignore
           }
-        }, 40);
+        }, 120);
       },
       () => {
         this.vm.rescan();
       },
       () => {
         this.activeHotkeyLabel = QuickLauncherCoordinator.getActiveHotkeyLabel();
+      },
+      // 快搜窗口成功删除后同步主窗列表与空间分布；第四参由 QuickLauncherCoordinator 提供（可空）。
+      (path: string, isDir: boolean) => {
+        this.vm.removeDeletedItem(path, isDir);
+        this.refreshTreemapAfterMutation();
       }
     );
     this.initApp();
   }
 
+  /**
+   * 页面可见性（P3-06）：Index 是 @Entry 页面，由系统生命周期驱动。
+   * onPageShow/onPageHide 仅对应页面级前后台切换；本文件的抽屉/快捷动作层都是页内浮层，
+   * 不会触发 onPageHide（真机上若 ArkUI 语义有差异需复核：浮层打开不应暂停轮询/watcher）。
+   */
   onPageShow(): void {
-    this.vm.refreshWatchedRoots();
+    this.vm.onPageShow();
+  }
+
+  onPageHide(): void {
+    this.vm.onPageHide();
+  }
+
+  /** 搜索失败（核心层保留旧结果并写入 searchError）：轻提示一次，空态由 ResultList 展示错误文案。 */
+  @Monitor('vm.searchErrorAt')
+  onSearchErrorChanged(): void {
+    if (this.disposed || this.vm.searchError.length === 0) {
+      return;
+    }
+    const detail: string = this.vm.searchError.length > 36
+      ? `${this.vm.searchError.slice(0, 36)}…`
+      : this.vm.searchError;
+    this.showToast(`搜索失败：${detail}`);
+  }
+
+  /** 快捷动作层依附于当前选中项：选中项被清空（新查询/删除/列表刷新）时自动收起并归还焦点，避免键位被空层吞掉。 */
+  @Monitor('vm.selectedItem')
+  onSelectedItemChanged(): void {
+    if (this.showQuickActions && this.vm.selectedItem === null) {
+      this.showQuickActions = false;
+      this.restoreWorkspaceFocus();
+    }
+  }
+
+  /**
+   * 授权激活瞬时异常（如冷启动 IPC 失败但本地授权仍保留）不能静默：
+   * 把核心层 `activationNotice` 作为轻提示呈现；同一文案只提示一次，清空后允许再次提示。
+   */
+  @Monitor('vm.activationNotice')
+  onActivationNoticeChanged(): void {
+    const notice: string = this.vm.activationNotice.trim();
+    if (notice.length === 0) {
+      this.lastActivationNotice = '';
+      return;
+    }
+    if (this.disposed || notice === this.lastActivationNotice) {
+      return;
+    }
+    this.lastActivationNotice = notice;
+    // 稍作延迟，避开 initApp 初始化瞬间，待首帧稳定后再提示。
+    setTimeout((): void => {
+      if (!this.disposed) {
+        this.showToast(notice);
+      }
+    }, 400) as number;
   }
 
   @Monitor('vm.onboardingGuideTrigger')
@@ -188,7 +266,7 @@ struct Index {
       clearTimeout(this.recentBlurTimer);
       this.recentBlurTimer = -1;
     }
-    QuickLauncherCoordinator.setMainCallbacks(null, null, null);
+    QuickLauncherCoordinator.setMainCallbacks(null, null, null, null);
     this.closeDeleteDialog();
     this.vm.offStatus(this.statusListener);
     FileActionService.clearActiveKnockShare();
@@ -232,6 +310,7 @@ struct Index {
     this.getUIContext().animateTo({ duration: 260, curve: Curve.Friction }, () => {
       this.showScopeSheet = true;
     });
+    this.focusNodeLater(SCOPE_SHEET_FOCUS_ID);
   }
 
   /**
@@ -267,12 +346,58 @@ struct Index {
     }
   }
 
+  /** 等模态层状态落地（背景重新启用）后再聚焦搜索框，避免对仍处于 disabled 的输入框 requestFocus。 */
+  private focusSearchLater(): void {
+    setTimeout((): void => {
+      if (this.disposed || this.isModalOpen()) {
+        return;
+      }
+      this.focusSearch();
+    }, 80) as number;
+  }
+
+  /** 任一页内模态层（抽屉 / 快捷动作 / 删除确认）打开时，背景主界面必须不可交互且不可获焦。 */
+  private isModalOpen(): boolean {
+    return this.showScopeSheet || this.showHelpSheet || this.showSettingsSheet
+      || this.showQuickActions || this.deleteDialogOpen;
+  }
+
+  /** 延迟把焦点送进刚挂载的模态面板（等过渡首帧与背景禁用态生效）。 */
+  private focusNodeLater(id: string): void {
+    setTimeout((): void => {
+      if (this.disposed || !this.isModalOpen()) {
+        return;
+      }
+      try {
+        this.getUIContext().getFocusController().requestFocus(id);
+      } catch (err) {
+        const e = err as BusinessError;
+        hilog.warn(LOG_DOMAIN, LOG_TAG, `focusNodeLater(${id}) failed: ${e.code} ${e.message}`);
+      }
+    }, 80) as number;
+  }
+
+  /** 关闭模态层后把焦点还给工作台锚点（仅在没有其它模态层打开、且未销毁时）。 */
+  private restoreWorkspaceFocus(): void {
+    setTimeout((): void => {
+      if (this.disposed || this.isModalOpen()) {
+        return;
+      }
+      this.focusWorkspace();
+    }, 60) as number;
+  }
+
+  /** 目录范围保存 / 删除等作用域变化后，通知空间分布立即按最新索引重算（不切换视图）。 */
+  private refreshTreemapAfterMutation(): void {
+    this.treemapVm.refreshNow();
+  }
+
   private closeScopeSheet(): void {
     this.getUIContext().animateTo({ duration: 220, curve: Curve.Friction }, () => {
       this.showScopeSheet = false;
       this.scopeInitialSetup = false;
     });
-    this.focusWorkspace();
+    this.restoreWorkspaceFocus();
   }
 
   private requestCloseScopeSheet(): void {
@@ -308,10 +433,42 @@ struct Index {
   }
 
   private scopeSheetWidth(): number {
-    if (this.windowWidth >= BP_WIDE) {
-      return 740;
-    }
-    return Math.min(Math.max(this.windowWidth - 72, 560), 680);
+    // 窄窗也不得溢出：按窗口宽度收窄（组件内部再做一次自钳制）。
+    return Math.min(Math.max(this.windowWidth - 24, 360), 740);
+  }
+
+  private settingsSheetWidth(): number {
+    const desired: number = Math.min(420, Math.max(340, Math.round(this.windowWidth * 0.36)));
+    return Math.min(desired, Math.max(280, this.windowWidth - 24));
+  }
+
+  private helpSheetWidth(): number {
+    const desired: number = Math.min(480, Math.max(360, Math.round(this.windowWidth * 0.42)));
+    return Math.min(desired, Math.max(280, this.windowWidth - 24));
+  }
+
+  private quickActionsWidth(): number {
+    return Math.min(320, Math.max(240, this.windowWidth - 32));
+  }
+
+  /** 条件胶囊溢出弹层文案：过长条件截断展示，完整条件仍可逐个点胶囊删除。 */
+  private tokenOverflowMessage(): string {
+    const joined: string = this.vm.queryTokens.map((t: QueryToken): string => t.label).join(' · ');
+    return joined.length > 240 ? `${joined.slice(0, 240)}…` : joined;
+  }
+
+  /**
+   * P2-20：低于 820vp 收起侧边栏，把横向空间让给搜索框与结果列表。
+   * 例外：存在非「全部」分类筛选时必须保留侧栏，否则该筛选在窄窗下既不可见也无法清除
+   * （目录筛选在搜索栏有独立胶囊，分类筛选只在侧栏有入口）。清除分类后侧栏自动收起。
+   */
+  private showSidebar(): boolean {
+    return this.windowWidth >= BP_COMPACT || this.vm.activeMask !== KIND_ALL;
+  }
+
+  /** P2-20：低于 820vp 预览/空间详情自动隐藏，不受用户此前手动开关影响；详情开关按钮同时隐藏。 */
+  private canShowDetailPane(): boolean {
+    return this.windowWidth >= BP_COMPACT;
   }
 
   private sidebarWidth(): number {
@@ -333,7 +490,8 @@ struct Index {
       return 620;
     }
     if (this.windowWidth < BP_COMPACT) {
-      return 340;
+      // 侧栏隐藏后可用宽度更大，不再沿用旧的 340 上限；上限本身不阻止窄于上限时继续收缩。
+      return 520;
     }
     return 480;
   }
@@ -343,13 +501,21 @@ struct Index {
    * 使右侧搜索框左边缘与下方结果列纵轴对齐，同时保证模式切换胶囊不被遮挡。
    */
   private topbarLeftWidth(): number {
+    const segBlock: number = this.modeSegWidth() * 2 + 4 + AppSpace.md + AppSpace.sm;
+    const unauthExtra: number = (this.vm.initialized && !this.vm.authorized) ? 70 : 0;
+    if (!this.showSidebar()) {
+      // 侧栏隐藏时左区只保留模式切换（+ 未授权胶囊），不再为对齐侧栏固定占 210vp。
+      return segBlock + unauthExtra;
+    }
     const pillWidth: number = this.windowWidth >= BP_WIDE ? 132 : 88;
-    const unauthExtra: number = (this.vm.initialized && !this.vm.authorized) ? 74 : 0;
     const minNeeded: number = 28 + unauthExtra + pillWidth;
     return Math.max(this.sidebarWidth(), minNeeded);
   }
 
   private isDetailPaneVisible(): boolean {
+    if (!this.canShowDetailPane()) {
+      return false;
+    }
     return this.viewMode === 1 ? this.treemapVm.inspectorVisible : this.vm.showPreview;
   }
 
@@ -381,13 +547,9 @@ struct Index {
     if (width <= 0 || Math.abs(width - this.windowWidth) < 4) {
       return;
     }
-    const prevCompact: boolean = this.windowWidth < BP_COMPACT;
-    const nextCompact: boolean = width < BP_COMPACT;
     this.windowWidth = width;
-    // 跨断点自适应：窄窗自动收起右侧预览留出列表空间，拉宽后自动恢复（尊重用户手动操作）。
-    if (!this.userToggledPanes && prevCompact !== nextCompact) {
-      this.vm.showPreview = !nextCompact;
-    }
+    // 断点行为完全由 windowWidth 派生（侧栏/预览/详情开关按条件渲染），不再依赖 userToggledPanes：
+    // 窄窗此前手动开/关过预览都不会让 272vp 预览重新挤进 820vp 以下窗口；拉宽后恢复用户原偏好。
     this.treemapVm.onWindowWidthChanged(width);
   }
 
@@ -551,6 +713,7 @@ struct Index {
       if ((noModifier && event.keyCode === KeyCode.KEYCODE_ESCAPE)
         || (ctrlPressed && !shiftPressed && event.keyCode === KeyCode.KEYCODE_K)) {
         this.showQuickActions = false;
+        this.restoreWorkspaceFocus();
         event.stopPropagation();
       } else if (noModifier && event.keyCode === KeyCode.KEYCODE_DPAD_DOWN && actionCount > 0) {
         this.quickActionIndex = (this.quickActionIndex + 1) % actionCount;
@@ -593,16 +756,18 @@ struct Index {
     }
 
     if (ctrlPressed && !shiftPressed && event.keyCode === KeyCode.KEYCODE_K && this.viewMode === 0) {
-      if (this.vm.selectedItem !== null) {
+      if (this.vm.selectedItem !== null && !this.vm.searchPending) {
         this.quickActionIndex = 0;
         this.showQuickActions = true;
         this.focusWorkspace();
+        this.focusNodeLater(QUICK_ACTIONS_FOCUS_ID);
         event.stopPropagation();
       }
       return;
     }
 
-    if (ctrlPressed && shiftPressed && event.keyCode === KeyCode.KEYCODE_C) {
+    if (ctrlPressed && shiftPressed && event.keyCode === KeyCode.KEYCODE_C
+      && !this.vm.searchPending && !this.searchInputFocused && !this.customExtFocused) {
       const selected: ResultItem[] = this.vm.selectedItems;
       if (selected.length > 1) {
         const joined: string = selected.map((it: ResultItem): string => it.path).join('\n');
@@ -620,6 +785,7 @@ struct Index {
     }
 
     if (ctrlPressed && !shiftPressed && event.keyCode === KeyCode.KEYCODE_C
+      && this.workspaceFocused && !this.vm.searchPending
       && !this.searchInputFocused && !this.customExtFocused && this.viewMode === 0) {
       const selected: ResultItem[] = this.vm.getSelectedItems();
       if (selected.length > 1) {
@@ -647,14 +813,17 @@ struct Index {
       return;
     }
 
-    // 空间模式接管无修饰单键；输入框聚焦时不抢，Esc 仍走下面的「清空搜索词」分支。
-    if (this.viewMode === 1 && !this.searchInputFocused && !this.customExtFocused) {
+    // P1-10：仅工作台锚点真正持有焦点时，空间模式才接管单键；焦点在顶栏/侧栏/按钮时交给控件自身。
+    // 输入框聚焦时不抢，Esc 仍走下面的「清空搜索词」分支。
+    if (this.viewMode === 1 && this.workspaceFocused && !this.searchInputFocused && !this.customExtFocused) {
       if (this.handleTreemapKey(event)) {
         event.stopPropagation();
       }
       return;
     }
 
+    // P3-09：工作台 Esc 与输入框 Esc 保持同一逐级清空顺序：
+    // 多选 → 关键词 → 条件胶囊 → 目录范围胶囊 → 交还工作台/控件。
     if (event.keyCode === KeyCode.KEYCODE_ESCAPE) {
       if (this.customExtFocused) {
         this.focusWorkspace();
@@ -676,6 +845,11 @@ struct Index {
         event.stopPropagation();
         return;
       }
+      if (this.vm.activeRootPath.length > 0) {
+        this.vm.clearRootFilter();
+        event.stopPropagation();
+        return;
+      }
       if (this.searchInputFocused) {
         this.focusWorkspace();
         event.stopPropagation();
@@ -684,7 +858,9 @@ struct Index {
     }
 
     if (event.keyCode === KeyCode.KEYCODE_DPAD_DOWN) {
-      if (this.customExtFocused) {
+      // 箭头：仅「工作台获焦」或「搜索框内按 ↓」（保留从搜索框直接下移选中的既有行为）生效；
+      // 焦点在侧栏/顶栏控件上时交给控件自身做方向键导航。
+      if (this.customExtFocused || (!this.workspaceFocused && !this.searchInputFocused)) {
         return;
       }
       if (this.searchInputFocused) {
@@ -699,7 +875,7 @@ struct Index {
     }
 
     if (event.keyCode === KeyCode.KEYCODE_DPAD_UP) {
-      if (this.customExtFocused) {
+      if (this.customExtFocused || (!this.workspaceFocused && !this.searchInputFocused)) {
         return;
       }
       if (this.searchInputFocused) {
@@ -713,11 +889,13 @@ struct Index {
       return;
     }
 
-    // 非文本输入态（焦点位于工作台锚点或结果列表）时，承接无修饰键 Enter 打开与 Space 快速预览。
+    // 仅工作台锚点获焦时，承接无修饰键 Enter 打开、Space 快速预览与 Delete 删除；
+    // Tab 到侧栏/顶栏按钮后这些键必须只触发控件自身，不得打开结果。
     if ((event.keyCode === KeyCode.KEYCODE_ENTER || event.keyCode === KeyCode.KEYCODE_NUMPAD_ENTER)
-      && !this.searchInputFocused && !this.customExtFocused) {
-      if (this.vm.similarFocused) {
+      && this.workspaceFocused && !this.searchInputFocused && !this.customExtFocused) {
+      if (this.vm.similarFocused && SimilarListModel.isHeaderInteractive(this.vm.similarState)) {
         this.vm.toggleSimilarSection();
+        this.scrollSelectionIntoView(this.vm.hits.length);
         event.stopPropagation();
         return;
       }
@@ -728,8 +906,8 @@ struct Index {
     }
 
     if (event.keyCode === KeyCode.KEYCODE_SPACE
-      && !this.searchInputFocused && !this.customExtFocused) {
-      if (this.vm.similarFocused) {
+      && this.workspaceFocused && !this.vm.searchPending && !this.searchInputFocused && !this.customExtFocused) {
+      if (this.vm.similarFocused && SimilarListModel.isHeaderInteractive(this.vm.similarState)) {
         this.vm.toggleSimilarSection();
         event.stopPropagation();
         return;
@@ -743,6 +921,7 @@ struct Index {
     }
 
     if (event.keyCode === KeyCode.KEYCODE_FORWARD_DEL
+      && this.workspaceFocused && !this.vm.searchPending
       && !this.searchInputFocused && !this.customExtFocused && this.viewMode === 0) {
       const selected: ResultItem[] = this.vm.getSelectedItems();
       if (selected.length > 1) {
@@ -755,15 +934,17 @@ struct Index {
     }
   }
 
-  /** 打开当前选中项；先冲刷挂起的防抖查询，避免快速输入后按 Enter 误开旧结果。 */
+  /**
+   * 打开当前选中项（P1-09）：只认 VM 的 `selectedItem`，不再在为空时自动选首条。
+   * 用户一改查询/筛选，核心层会立即清空 selectedItem 并置 searchPending；此时 Enter 必须无操作，
+   * 否则会重新打开旧列表的首条文件。
+   */
   private openCurrentSelection(): boolean {
-    this.vm.flushPendingSearch();
-    let target: ResultItem | null = this.vm.selectedItem;
-    if (target === null && this.vm.hits.length > 0) {
-      const first: ResultItem = this.vm.hits[0];
-      this.vm.selectItem(first);
-      target = first;
+    // 防抖计时器或主查询在途期间不复用旧列表的选中项；核心层同时已清空 selectedItem，双重保险。
+    if (this.vm.searchPending) {
+      return false;
     }
+    const target: ResultItem | null = this.vm.selectedItem;
     if (target === null) {
       return false;
     }
@@ -771,9 +952,34 @@ struct Index {
     return true;
   }
 
-  private scrollSelectionIntoView(index: number): void {
+  /**
+   * P2-19：`moveSelection` 返回的是「主结果 + 折叠头 + 相似结果」的混合虚拟行下标。
+   * 用 SimilarListModel.resolveRow 换算成所属列表与本地行下标，分别滚动主列表或相似列表的独立 Scroller，
+   * 避免选中屏外相似项时误滚主列表。
+   */
+  private scrollSelectionIntoView(rowIndex: number): void {
+    const mapping: SimilarMappingInput = {
+      primaryCount: this.vm.hits.length,
+      similarCount: this.vm.similarHits.length,
+      state: this.vm.similarState,
+    };
+    const ref: SimilarRowRef | null = SimilarListModel.resolveRow(rowIndex, mapping);
+    if (ref === null) {
+      return;
+    }
     try {
-      this.listScroller.scrollToIndex(index, true, ScrollAlign.AUTO);
+      if (ref.kind === 'primary') {
+        this.listScroller.scrollToIndex(ref.index, true, ScrollAlign.AUTO);
+      } else if (ref.kind === 'similar') {
+        this.similarScroller.scrollToIndex(ref.index, true, ScrollAlign.AUTO);
+      } else {
+        // 折叠头是主列表与相似列表之间的独立行，无法直接 scrollToIndex：
+        // 把主列表末尾滚到视口底部，并让相似列表回顶，保证头部紧随其后可见。
+        if (this.vm.hits.length > 0) {
+          this.listScroller.scrollToIndex(this.vm.hits.length - 1, true, ScrollAlign.END);
+        }
+        this.similarScroller.scrollToIndex(0);
+      }
     } catch (_err) {
       // ignore scroll error
     }
@@ -833,7 +1039,7 @@ struct Index {
     })
   }
 
-  private closeDeleteDialog(): void {
+  private closeDeleteDialog(restoreFocus: boolean = true): void {
     this.deleteDialogOpen = false;
     this.pendingDeleteTargets = [];
     const dialogId: number = this.deleteDialogId;
@@ -844,6 +1050,11 @@ struct Index {
       } catch (_err) {
         // ignore if already closed
       }
+    }
+    // 系统模态确认框关闭后把焦点交还工作台，避免背景重新启用后没有焦点承接。
+    // 快搜移交路径会自行把焦点送入搜索框，因此传 false 避免两处 requestFocus 竞态。
+    if (restoreFocus) {
+      this.restoreWorkspaceFocus();
     }
   }
 
@@ -953,12 +1164,44 @@ struct Index {
     }
     this.authorizing = true;
     try {
-      const ok: boolean = await this.vm.authorizeRoot();
-      if (!this.disposed && ok) {
+      // 只有实际拿到读写模式才能宣称成功；仍为只读时明确告知原因，不误导用户反复点删除。
+      const mode: string = await this.vm.reauthorizeForWrite();
+      if (this.disposed) {
+        return;
+      }
+      if (mode === 'rw') {
         this.showToast('写入权限已更新，请重新删除');
+      } else if (mode === 'ro') {
+        this.showToast('仍为只读授权，无法移入回收站；请在系统设置中开启文件管理写入权限后重试');
+      }
+    } catch (_err) {
+      if (!this.disposed) {
+        this.showToast('重新授权失败，请稍后重试');
       }
     } finally {
       this.authorizing = false;
+    }
+  }
+
+  /**
+   * 目录范围抽屉内确认「撤销目录授权」后的收尾（P2-33）：
+   * 核心层完成撤销并清空范围后（true = 已清除），立即让空间分布按最新索引重算；
+   * 未清除/异常时给出失败提示。抽屉确认 UI 负责随后调用 onClose 关闭。
+   */
+  private async revokeAuthorizationFromSheet(): Promise<void> {
+    try {
+      const cleared: boolean = await this.vm.revokeAuthorization();
+      if (this.disposed) {
+        return;
+      }
+      this.refreshTreemapAfterMutation();
+      if (!cleared) {
+        this.showToast('撤销目录授权失败，请稍后重试');
+      }
+    } catch (_err) {
+      if (!this.disposed) {
+        this.showToast('撤销目录授权失败，请稍后重试');
+      }
     }
   }
 
@@ -1021,7 +1264,12 @@ struct Index {
     const target: ResultItem | null = this.vm.selectedItem;
     const actions: QuickActionDef[] = this.currentQuickActions();
     this.showQuickActions = false;
+    // 快捷动作层关闭后先把焦点交还工作台；若动作随后打开删除确认框，restore 会因 isModalOpen() 自动跳过。
+    this.restoreWorkspaceFocus();
     if (target === null || actions.length === 0) {
+      return;
+    }
+    if (this.vm.searchPending) {
       return;
     }
     const isFolder: boolean = (target.hit.kind & KIND_FOLDER) !== 0;
@@ -1085,6 +1333,9 @@ struct Index {
     .borderRadius(8)
     .backgroundColor(this.quickActionIndex === idx ? AppColor.rowSelected : Color.Transparent)
     .hoverEffect(HoverEffect.Highlight)
+    // 快捷动作层由面板容器统一持焦、根级键盘处理器驱动高亮与执行：
+    // 行内不再单独获焦，避免 Tab 停到某一行后 Enter 同时触发控件 onClick 与根级 runQuickAction 造成双执行。
+    .focusable(false)
     .onHover((isHover: boolean) => {
       if (isHover) {
         this.quickActionIndex = idx;
@@ -1103,8 +1354,10 @@ struct Index {
           .width('100%')
           .height('100%')
           .backgroundColor(AppColor.scrim)
+          .focusable(false)
           .onClick(() => {
             this.showQuickActions = false;
+            this.restoreWorkspaceFocus();
           })
 
         Column({ space: 4 }) {
@@ -1129,14 +1382,17 @@ struct Index {
             this.quickActionRow(act.label, act.shortcut, act.icon, idx)
           }, (act: QuickActionDef): string => act.key)
         }
-        .width(320)
+        .id(QUICK_ACTIONS_FOCUS_ID)
+        .focusable(true)
+        .focusOnTouch(true)
+        .width(this.quickActionsWidth())
         .padding({ left: 8, right: 8, top: 8, bottom: 8 })
         .borderRadius(14)
         .backgroundBlurStyle(BlurStyle.COMPONENT_ULTRA_THICK, {
           policy: BlurStyleActivePolicy.ALWAYS_ACTIVE,
         })
         .border({ width: 0.6, color: AppColor.glassBorder })
-        .shadow({ radius: 28, color: '#22000000', offsetX: 0, offsetY: 10 })
+        .shadow({ radius: 28, color: AppColor.sheetShadow, offsetX: 0, offsetY: 10 })
       }
       .width('100%')
       .height('100%')
@@ -1185,12 +1441,14 @@ struct Index {
       this.showHelpSheet = false;
       this.showSettingsSheet = true;
     });
+    this.focusNodeLater(SETTINGS_SHEET_FOCUS_ID);
   }
 
   private closeSettingsSheet(): void {
     this.getUIContext().animateTo({ duration: 220, curve: Curve.Friction }, () => {
       this.showSettingsSheet = false;
     });
+    this.restoreWorkspaceFocus();
   }
 
   private openHelpSheet(): void {
@@ -1199,21 +1457,26 @@ struct Index {
     this.getUIContext().animateTo({ duration: 240, curve: Curve.Friction }, () => {
       this.showHelpSheet = true;
     });
+    this.focusNodeLater(HELP_SHEET_FOCUS_ID);
   }
 
-  private closeHelpSheet(): void {
+  /** `restoreFocus=false` 用于「点击语法示例」：关闭后焦点应直接进入搜索框，不能被工作台抢占。 */
+  private closeHelpSheet(restoreFocus: boolean = true): void {
     this.getUIContext().animateTo({ duration: 220, curve: Curve.Friction }, () => {
       this.showHelpSheet = false;
     });
+    if (restoreFocus) {
+      this.restoreWorkspaceFocus();
+    }
   }
 
   private trySyntaxFromGuide(sample: string): void {
-    this.closeHelpSheet();
+    this.closeHelpSheet(false);
     if (this.viewMode !== 0) {
       this.switchViewMode(0);
     }
     this.vm.onQueryChanged(sample);
-    this.focusSearch();
+    this.focusSearchLater();
   }
 
   private modeSegWidth(): number {
@@ -1231,7 +1494,7 @@ struct Index {
         .borderRadius(AppRadius.pill)
         .backgroundColor(AppColor.surface)
         .border({ width: 0.5, color: AppColor.cardBorder })
-        .shadow({ radius: 6, color: '#14000000', offsetX: 0, offsetY: 1 })
+        .shadow({ radius: 6, color: AppColor.cardShadow, offsetX: 0, offsetY: 1 })
         .translate({ x: this.viewMode === 1 ? this.modeSegWidth() : 0 })
         .animation({ duration: 240, curve: Curve.Friction })
 
@@ -1467,7 +1730,7 @@ struct Index {
       .height('100%')
       .backgroundColor(AppColor.surface)
 
-      if (this.treemapVm.inspectorVisible) {
+      if (this.treemapVm.inspectorVisible && this.canShowDetailPane()) {
         Column() {
           TreemapInspector({
             vm: this.treemapVm,
@@ -1498,6 +1761,15 @@ struct Index {
         .opacity(0.01)
         .hitTestBehavior(HitTestMode.None)
         .focusable(true)
+        // 仅允许程序化 requestFocus，不成为 Tab 顺序里的隐形停靠点（-1 = 可获焦但 Tab 不可达）。
+        .tabIndex(-1)
+        // P1-10：工作台焦点所有权唯一来源。只有锚点真正获焦时根级单键快捷键才生效。
+        .onFocus(() => {
+          this.workspaceFocused = true;
+        })
+        .onBlur(() => {
+          this.workspaceFocused = false;
+        })
 
         Column() {
         // 顶部 2in1 一体化搜索与状态栏（左区与侧边栏同宽，搜索框左边缘与结果列垂直对齐）
@@ -1548,7 +1820,7 @@ struct Index {
                     .fontWeight(FontWeight.Medium)
                     .maxLines(1)
                     .textOverflow({ overflow: TextOverflow.Ellipsis })
-                    .constraintSize({ maxWidth: 112 })
+                    .constraintSize({ maxWidth: this.windowWidth >= BP_COMPACT ? 112 : 84 })
                   Stack() {
                     SymbolGlyph($r('sys.symbol.xmark'))
                       .fontSize(10)
@@ -1586,7 +1858,7 @@ struct Index {
                         this.showTokenOverflowPopup = !this.showTokenOverflowPopup;
                       })
                       .bindPopup(this.showTokenOverflowPopup, {
-                        message: this.vm.queryTokens.map((t: QueryToken): string => t.label).join(' · '),
+                        message: this.tokenOverflowMessage(),
                         placement: Placement.Bottom,
                         enableArrow: true,
                         focusable: false,
@@ -1628,12 +1900,15 @@ struct Index {
                           .fontColor(AppColor.textPrimary)
                           .fontWeight(FontWeight.Medium)
                           .maxLines(1)
+                          .textOverflow({ overflow: TextOverflow.Ellipsis })
+                          .constraintSize({ maxWidth: this.windowWidth >= BP_COMPACT ? 164 : 100 })
                         SymbolGlyph($r('sys.symbol.xmark'))
                           .fontSize(10)
                           .fontColor([AppColor.iconSecondary])
                       }
                       .height(24)
                       .padding({ left: 8, right: 6 })
+                      .constraintSize({ maxWidth: this.windowWidth >= BP_COMPACT ? 204 : 134 })
                       .borderRadius(12)
                       .backgroundColor(AppColor.rowSelected)
                       .border({ width: 0.5, color: AppColor.glassBorder })
@@ -1742,64 +2017,77 @@ struct Index {
             .alignItems(VerticalAlign.Center)
           }
           .layoutWeight(1)
-          .padding({ left: AppSpace.md, right: AppSpace.md })
+          .padding({
+            left: this.showSidebar() ? AppSpace.md : AppSpace.sm,
+            right: this.showSidebar() ? AppSpace.md : AppSpace.sm,
+          })
           .justifyContent(FlexAlign.Start)
           .alignItems(VerticalAlign.Center)
 
           // 右侧：一体化索引状态/重扫翻页胶囊 + 详情开关（列表与空间分布共用）+ 目录管理
-          Row({ space: AppSpace.sm }) {
+          Row({ space: this.windowWidth >= BP_NARROW ? AppSpace.sm : 4 }) {
             IndexStatusPill({
               authorized: this.vm.authorized,
               selectedCount: this.vm.selectedCount,
               scanning: this.vm.scanning,
               calibrating: this.vm.calibrating,
               indexedCount: this.vm.indexedCount,
+              scanError: this.vm.scanError,
+              failedCount: this.vm.failedCount,
+              lastScanSucceeded: this.vm.lastScanSucceeded,
+              rescanCooldownActive: this.vm.rescanCooldownActive,
+              compact: this.windowWidth < BP_NARROW,
               onRescan: (): boolean => {
                 const ok: boolean = this.vm.rescan();
-                if (!ok && this.vm.authorized && this.vm.selectedCount > 0 && !this.vm.scanning) {
-                  this.showToast('刷新触发失败，请稍后重试');
+                if (!ok) {
+                  // 仅真实失败给失败提示；节流给中性提示；扫描中/未授权/空范围不打扰。
+                  const reason: string = this.vm.rescanBlockedReason;
+                  if (reason === 'failed') {
+                    this.showToast('刷新触发失败，请稍后重试');
+                  } else if (reason === 'throttled') {
+                    this.showToast('刷新太频繁，请稍后再试');
+                  }
                 }
                 return ok;
               },
-              onDoneReveal: () => {},
             })
 
-            // 右侧详情栏开关（列表模式控制 PreviewPane，空间分布模式控制 TreemapInspector）
-            Row({ space: 5 }) {
-              SymbolGlyph($r('sys.symbol.info_circle'))
-                .fontSize(15)
-                .renderingStrategy(SymbolRenderingStrategy.MULTIPLE_COLOR)
-                .fontColor(['#6366F1', '#A5B4FC'])
-                .symbolEffect(
-                  new ScaleSymbolEffect(EffectScope.WHOLE, EffectDirection.UP),
-                  this.isDetailPaneVisible()
-                )
-              if (this.windowWidth >= BP_COMPACT) {
+            // 右侧详情栏开关（列表模式控制 PreviewPane，空间分布模式控制 TreemapInspector）。
+            // 窄窗下详情栏强制自动收起，开关一并隐藏，避免点了也无法显示。
+            if (this.canShowDetailPane()) {
+              Row({ space: 5 }) {
+                SymbolGlyph($r('sys.symbol.info_circle'))
+                  .fontSize(15)
+                  .renderingStrategy(SymbolRenderingStrategy.MULTIPLE_COLOR)
+                  .fontColor(['#6366F1', '#A5B4FC'])
+                  .symbolEffect(
+                    new ScaleSymbolEffect(EffectScope.WHOLE, EffectDirection.UP),
+                    this.isDetailPaneVisible()
+                  )
                 Text('详情')
                   .fontSize(AppText.caption)
                   .fontWeight(this.isDetailPaneVisible() ? FontWeight.Medium : FontWeight.Regular)
                   .fontColor(this.isDetailPaneVisible() ? AppColor.textPrimary : AppColor.textSecondary)
               }
+              .height(32)
+              .padding({ left: 10, right: 10 })
+              .borderRadius(9)
+              .accessibilityText('切换详情面板')
+              .backgroundColor(this.isDetailPaneVisible() ? AppColor.rowSelected : Color.Transparent)
+              .hoverEffect(HoverEffect.Highlight)
+              .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
+              .onClick(() => {
+                if (this.viewMode === 1) {
+                  this.getUIContext().animateTo({ duration: 240, curve: Curve.Friction }, () => {
+                    this.treemapVm.toggleInspector();
+                  });
+                } else {
+                  this.getUIContext().animateTo({ duration: 240, curve: Curve.Friction }, () => {
+                    this.vm.togglePreview();
+                  });
+                }
+              })
             }
-            .height(32)
-            .padding({ left: 10, right: 10 })
-            .borderRadius(9)
-            .accessibilityText('切换详情面板')
-            .backgroundColor(this.isDetailPaneVisible() ? AppColor.rowSelected : Color.Transparent)
-            .hoverEffect(HoverEffect.Highlight)
-            .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
-            .onClick(() => {
-              if (this.viewMode === 1) {
-                this.getUIContext().animateTo({ duration: 240, curve: Curve.Friction }, () => {
-                  this.treemapVm.toggleInspector();
-                });
-              } else {
-                this.userToggledPanes = true;
-                this.getUIContext().animateTo({ duration: 240, curve: Curve.Friction }, () => {
-                  this.vm.togglePreview();
-                });
-              }
-            })
 
             // 索引范围半模态入口
             Row({ space: 5 }) {
@@ -1807,13 +2095,15 @@ struct Index {
                 .fontSize(15)
                 .renderingStrategy(SymbolRenderingStrategy.MULTIPLE_COLOR)
                 .fontColor(['#D97706', '#F59E0B'])
-              Text('范围')
-                .fontSize(AppText.caption)
-                .fontWeight(this.showScopeSheet ? FontWeight.Medium : FontWeight.Regular)
-                .fontColor(this.showScopeSheet ? AppColor.textPrimary : AppColor.textSecondary)
+              if (this.windowWidth >= BP_COMPACT) {
+                Text('范围')
+                  .fontSize(AppText.caption)
+                  .fontWeight(this.showScopeSheet ? FontWeight.Medium : FontWeight.Regular)
+                  .fontColor(this.showScopeSheet ? AppColor.textPrimary : AppColor.textSecondary)
+              }
             }
             .height(32)
-            .padding({ left: 10, right: 10 })
+            .padding({ left: this.windowWidth >= BP_COMPACT ? 10 : 8, right: this.windowWidth >= BP_COMPACT ? 10 : 8 })
             .borderRadius(9)
             .accessibilityText('管理索引范围')
             .backgroundColor(this.showScopeSheet ? AppColor.rowSelected : Color.Transparent)
@@ -1868,7 +2158,7 @@ struct Index {
         }
         .width('100%')
         .height(56)
-        .padding({ right: AppSpace.lg })
+        .padding({ right: this.windowWidth >= BP_COMPACT ? AppSpace.lg : AppSpace.sm })
         .backgroundBlurStyle(BlurStyle.COMPONENT_THICK, {
           policy: BlurStyleActivePolicy.ALWAYS_ACTIVE,
         })
@@ -1876,7 +2166,10 @@ struct Index {
 
         // 主体工作区：左侧常驻侧边栏跨模式复用同一实例（切换列表/空间分布零闪烁），右侧内容区互斥切换。
         Row() {
-          this.sidebarPane(this.viewMode === 1)
+          // P2-20：窄窗（< 820vp）收起侧边栏，把宽度让给搜索框与结果；拉宽后恢复。
+          if (this.showSidebar()) {
+            this.sidebarPane(this.viewMode === 1)
+          }
 
           if (this.viewMode === 1) {
             this.treemapWorkspace()
@@ -1996,12 +2289,16 @@ struct Index {
               ResultList({
                 vm: this.vm,
                 listScroller: this.listScroller,
+                similarScroller: this.similarScroller,
                 scrollResetToken: this.vm.scrollResetToken,
                 onRequestAuth: () => {
                   this.requestAuthorize();
                 },
                 onRowInteract: () => {
-                  this.focusWorkspace();
+                  // 菜单关闭回调可能晚于删除确认框打开：模态期间绝不把焦点从系统弹窗抢回锚点。
+                  if (!this.isModalOpen()) {
+                    this.focusWorkspace();
+                  }
                 },
                 onRequestDelete: (target: ResultItem) => {
                   this.requestDeleteItem(target);
@@ -2013,7 +2310,7 @@ struct Index {
             .backgroundColor(AppColor.surface)
 
             // 右侧：通顶通底无圆角详情栏（与空间分布详情栏视觉完全统一）
-            if (this.vm.showPreview) {
+            if (this.vm.showPreview && this.canShowDetailPane()) {
               Column() {
                 PreviewPane({
                   item: this.vm.selectedItem,
@@ -2051,6 +2348,9 @@ struct Index {
         .width('100%')
         .height('100%')
         .backgroundColor(AppColor.surface)
+        // P2-30：任一页内模态层打开时，背景主界面整体禁用（不可点击、不可获焦、Tab 不可达）；
+        // 抽屉/快捷动作面板是它的兄弟节点，不受影响，关闭按钮仍可正常操作。
+        .enabled(!this.isModalOpen())
 
         // 右侧滑出式「索引范围」半模态（半透明遮罩 + 悬浮圆角抽屉）
         if (this.showScopeSheet) {
@@ -2062,6 +2362,7 @@ struct Index {
               TransitionEffect.OPACITY
                 .animation({ duration: 220, curve: Curve.EaseOut })
             )
+            .focusable(false)
             .onClick(() => {
               this.requestCloseScopeSheet();
             })
@@ -2077,8 +2378,14 @@ struct Index {
               onSaved: () => {
                 this.handleDirectorySaved();
               },
+              onRevoke: () => {
+                this.revokeAuthorizationFromSheet();
+              },
             })
           }
+          .id(SCOPE_SHEET_FOCUS_ID)
+          .focusable(true)
+          .focusOnTouch(true)
           .height('100%')
           .padding({ top: AppSpace.md, bottom: AppSpace.md, right: AppSpace.md })
           .transition(
@@ -2098,18 +2405,22 @@ struct Index {
               TransitionEffect.OPACITY
                 .animation({ duration: 200, curve: Curve.EaseOut })
             )
+            .focusable(false)
             .onClick(() => {
               this.closeSettingsSheet();
             })
 
           Column() {
             LauncherSettingsSheet({
-              sheetWidth: Math.min(420, Math.max(350, Math.round(this.windowWidth * 0.36))),
+              sheetWidth: this.settingsSheetWidth(),
               onClose: () => {
                 this.closeSettingsSheet();
               }
             })
           }
+          .id(SETTINGS_SHEET_FOCUS_ID)
+          .focusable(true)
+          .focusOnTouch(true)
           .height('100%')
           .alignSelf(ItemAlign.End)
           .position({ right: 0, top: 0 })
@@ -2130,13 +2441,14 @@ struct Index {
               TransitionEffect.OPACITY
                 .animation({ duration: 220, curve: Curve.EaseOut })
             )
+            .focusable(false)
             .onClick(() => {
               this.closeHelpSheet();
             })
 
           Column() {
             HelpGuideSheet({
-              sheetWidth: Math.min(480, Math.max(380, Math.round(this.windowWidth * 0.42))),
+              sheetWidth: this.helpSheetWidth(),
               activeHotkeyLabel: this.activeHotkeyLabel,
               onClose: () => {
                 this.closeHelpSheet();
@@ -2149,6 +2461,9 @@ struct Index {
               },
             })
           }
+          .id(HELP_SHEET_FOCUS_ID)
+          .focusable(true)
+          .focusOnTouch(true)
           .height('100%')
           .padding({ top: AppSpace.md, bottom: AppSpace.md, right: AppSpace.md })
           .transition(

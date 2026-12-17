@@ -1,59 +1,45 @@
 #!/usr/bin/env bash
-# 四合一全量验收脚本：Rust 单测 + Rust lib 零警告检查 + domain-guard + HarmonyOS HAP 编译。
+# SnapFind 全量验收门禁（bash 入口；逻辑在 tools/verify-all.mjs，Node 实现）。
+#
+# 门禁顺序：
+#   1) cargo test（Rust 单测）
+#   2) cargo check --lib（项目 crate 的 warning 硬失败；依赖 warning 不阻塞）
+#   3) [--native] 交叉编译 arm64-v8a + x86_64 .so，安装到 entry/libs/ 并核对 N-API 契约
+#   4) .so 新鲜度：两个 ABI 的 mtime 必须不早于 native/src/**/*.rs（及 Cargo.toml/lock/build.rs）
+#   5) ArkTS domain-guard（domain 纯净性/注册完整性 + 纯逻辑单测）
+#   6) N-API 静态契约检查（Rust ↔ entry index.d.ts ↔ native/dist/index.d.ts ↔ SearchEngineBridge）
+#   7) hvigorw assembleHap（DevEco Studio）
+#
 # 用法：
-#   bash tools/verify-all.sh           # 日常验收（不重编 .so，秒级）
-#   bash tools/verify-all.sh --native  # 改了 native/src/ 时先交叉编译 arm64/x86_64 .so
+#   bash tools/verify-all.sh           # 日常验收（不重编 .so；改了 Rust 后新鲜度检查会硬失败）
+#   bash tools/verify-all.sh --native  # 改了 native/src/ 时先重编两个 ABI 的 .so
+#
+# Windows 上若 Git Bash 本身报 "couldn't create signal pipe"（sandbox/管道问题），
+# 可直接用 Node 运行同一套门禁：node tools/verify-all.mjs [--native]。
 set -euo pipefail
 
 PROJECT_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-cd "$PROJECT_ROOT"
 
-BUILD_NATIVE=0
-for arg in "$@"; do
-  case "$arg" in
-    --native) BUILD_NATIVE=1 ;;
-    *) echo "Unknown arg: $arg (supported: --native)" >&2; exit 2 ;;
-  esac
-done
-
-# 1. 自动定位 DevEco Studio 工具链（支持环境变量覆盖）
-DEVECO_ROOT="${DEVECO_ROOT:-/d/Program Files/Huawei/DevEco Studio}"
-export DEVECO_SDK_HOME="${DEVECO_SDK_HOME:-$DEVECO_ROOT/sdk}"
-NODE_BIN="${NODE_BIN:-$(command -v node || echo "$DEVECO_ROOT/tools/node/node.exe")}"
-DEVECO_NODE="$DEVECO_ROOT/tools/node/node.exe"
-HVIGORW_JS="$DEVECO_ROOT/tools/hvigor/bin/hvigorw.js"
-JBR_BIN="$DEVECO_ROOT/jbr/bin"
-
-if [ -d "$JBR_BIN" ]; then
-  export PATH="$JBR_BIN:$PATH"
+NODE_BIN="${NODE_BIN:-}"
+if [ -z "$NODE_BIN" ]; then
+  if command -v node >/dev/null 2>&1; then
+    NODE_BIN="$(command -v node)"
+  else
+    for candidate in \
+      "/d/Program Files/Huawei/DevEco Studio/tools/node/node.exe" \
+      "/c/Program Files/Huawei/DevEco Studio/tools/node/node.exe" \
+      "$HOME/AppData/Local/Huawei/Sdk/tools/node/node.exe"; do
+      if [ -x "$candidate" ]; then
+        NODE_BIN="$candidate"
+        break
+      fi
+    done
+  fi
 fi
 
-echo "=== [1/4] Rust unit tests ==="
-cargo test --manifest-path "$PROJECT_ROOT/native/Cargo.toml"
-
-echo "=== [2/4] Rust lib check ==="
-cargo check --manifest-path "$PROJECT_ROOT/native/Cargo.toml" --lib
-
-if [ "$BUILD_NATIVE" -eq 1 ]; then
-  echo "=== [2.5/4] OHOS native cross-compile (arm64 + x86_64) ==="
-  bash "$PROJECT_ROOT/native/build-ohos.sh"
-fi
-
-echo "=== [3/4] ArkTS domain-guard ==="
-"$NODE_BIN" "$PROJECT_ROOT/tools/domain-guard/run.mjs"
-
-echo "=== [4/4] HarmonyOS HAP build (hvigorw assembleHap) ==="
-if [ ! -f "$DEVECO_NODE" ] || [ ! -f "$HVIGORW_JS" ]; then
-  echo "ERROR: DevEco Studio node/hvigorw not found under $DEVECO_ROOT (set DEVECO_ROOT)" >&2
+if [ -z "$NODE_BIN" ] || { ! command -v "$NODE_BIN" >/dev/null 2>&1 && [ ! -x "$NODE_BIN" ]; }; then
+  echo "ERROR: 找不到 Node.js（需要 >= 22.18 或 >= 23.6，已验证 v24.14.0）。请设置 NODE_BIN。" >&2
   exit 1
 fi
-# Windows 路径转换给 DevEco node/hvigorw
-if command -v cygpath >/dev/null 2>&1; then
-  export DEVECO_SDK_HOME="$(cygpath -w "$DEVECO_SDK_HOME")"
-  HVIGORW_WIN="$(cygpath -w "$HVIGORW_JS")"
-else
-  HVIGORW_WIN="$HVIGORW_JS"
-fi
-"$DEVECO_NODE" "$HVIGORW_WIN" assembleHap --no-daemon
 
-echo "ALL VERIFICATION GATES PASSED."
+exec "$NODE_BIN" "$PROJECT_ROOT/tools/verify-all.mjs" "$@"

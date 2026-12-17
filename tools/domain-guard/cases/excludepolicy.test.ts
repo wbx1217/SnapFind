@@ -1,5 +1,6 @@
 import {
   ExcludePolicy, BLOCK_SOURCE_CUSTOM, BLOCK_SOURCE_DEFAULT, BLOCK_SOURCE_SYSTEM,
+  MAX_EXCLUDE_NAMES, MAX_EXCLUDE_NAME_BYTES, asciiLowerCase, utf8ByteLength,
 } from '../.build/domain/ExcludePolicy.ts';
 import { describe, it, expect } from '../harness.ts';
 
@@ -107,4 +108,108 @@ describe('ExcludePolicy / 新增自定义项校验', () => {
   it('以点开头的隐藏目录被拒绝', () => {
     expect(ExcludePolicy.checkAddCustom([], [], '.git').ok).assertFalse();
   });
+});
+
+describe('ExcludePolicy / ASCII 大小写语义（与 Rust eq_ignore_ascii_case 对齐）', () => {
+  it('asciiLowerCase 只折叠 A-Z，不折叠非 ASCII 字母', () => {
+    expect(asciiLowerCase('NODE_modules')).assertEqual('node_modules');
+    expect(asciiLowerCase('Ärger')).assertEqual('Ärger');
+    expect(asciiLowerCase('ärger')).assertEqual('ärger');
+    expect(asciiLowerCase('ABC-xyz-ÄÖÜ')).assertEqual('abc-xyz-ÄÖÜ');
+    expect(asciiLowerCase('')).assertEqual('');
+  });
+
+  it('非 ASCII 名字不因 Unicode 折叠被误判为同名', () => {
+    expect(ExcludePolicy.containsName(['ärger'], 'Ärger')).assertFalse();
+    expect(ExcludePolicy.containsName(['Ärger'], 'ärger')).assertFalse();
+    expect(ExcludePolicy.blockSource('Ärger', [], ['ärger'])).assertEqual('');
+    expect(ExcludePolicy.blockSource('ärger', [], ['Ärger'])).assertEqual('');
+    expect(ExcludePolicy.effectiveNames([], ['ärger']).includes('Ärger')).assertFalse();
+    expect(ExcludePolicy.effectiveNames([], ['ärger']).includes('ärger')).assertTrue();
+  });
+
+  it('默认项与自定义项按 ASCII 忽略大小写匹配', () => {
+    expect(ExcludePolicy.blockSource('NODE_MODULES', [], [])).assertEqual(BLOCK_SOURCE_DEFAULT);
+    expect(ExcludePolicy.blockSource('pods', [], [])).assertEqual(BLOCK_SOURCE_DEFAULT);
+    expect(ExcludePolicy.containsName(['Node_Modules'], 'node_modules')).assertTrue();
+    expect(ExcludePolicy.containsName(['Node_Modules'], 'NODE_MODULES')).assertTrue();
+    expect(ExcludePolicy.containsName(['Ärger'], 'ÄRGER')).assertTrue();
+  });
+});
+
+describe('ExcludePolicy / UTF-8 字节长度与名单上限', () => {
+  it('utf8ByteLength 覆盖 1/2/3/4 字节字符与代理对', () => {
+    expect(utf8ByteLength('abc')).assertEqual(3);
+    expect(utf8ByteLength('é')).assertEqual(2);
+    expect(utf8ByteLength('中')).assertEqual(3);
+    expect(utf8ByteLength('😀')).assertEqual(4);
+    expect(utf8ByteLength('aé中😀')).assertEqual(1 + 2 + 3 + 4);
+    expect(utf8ByteLength('')).assertEqual(0);
+    expect(MAX_EXCLUDE_NAME_BYTES).assertEqual(512);
+    expect(MAX_EXCLUDE_NAMES).assertEqual(1024);
+  });
+
+  it('单项超过 512 UTF-8 字节被拒绝，恰好 512 字节可通过', () => {
+    const okName = 'é'.repeat(256); // 512 字节
+    const tooLong = 'é'.repeat(257); // 514 字节
+    expect(utf8ByteLength(okName)).assertEqual(512);
+    expect(utf8ByteLength(tooLong)).assertEqual(514);
+    expect(ExcludePolicy.checkAddCustom([], [], tooLong).ok).assertFalse();
+    expect(ExcludePolicy.checkAddCustom([], [], okName).ok).assertTrue();
+  });
+
+  it('授权根上级目录段名（如 Users）被拒绝，且仅 ASCII 忽略大小写', () => {
+    const ancestors = ExcludePolicy.ancestorSegmentsOf('/storage/Users/currentUser');
+    expect(ancestors).assertArray(['storage', 'Users']);
+    expect(ExcludePolicy.ancestorSegmentsOf('/u')).assertArray([]);
+    expect(ExcludePolicy.isRootAncestorName('Users', ancestors)).assertTrue();
+    expect(ExcludePolicy.isRootAncestorName('users', ancestors)).assertTrue();
+    expect(ExcludePolicy.isRootAncestorName('currentUser', ancestors)).assertFalse();
+    expect(ExcludePolicy.checkAddCustom([], [], 'Users', ancestors).ok).assertFalse();
+    expect(ExcludePolicy.checkAddCustom([], [], 'users', ancestors).ok).assertFalse();
+    expect(ExcludePolicy.checkAddCustom([], [], 'Ärger', ['ärger']).ok).assertTrue();
+  });
+
+  it('生效名单总量达到 1024 项后拒绝继续添加', () => {
+    const base = ExcludePolicy.effectiveNames([], []).length;
+    const fill: string[] = [];
+    for (let i = 0; i < MAX_EXCLUDE_NAMES - base - 1; i++) {
+      fill.push(`x${i}`);
+    }
+    expect(ExcludePolicy.checkAddCustom(fill, [], 'newone').ok).assertTrue();
+    fill.push('newone');
+    const rejected = ExcludePolicy.checkAddCustom(fill, [], 'another');
+    expect(rejected.ok).assertFalse();
+    expect(rejected.reason.length > 0).assertTrue();
+  });
+});
+
+describe('ExcludePolicy / 保存前整表校验与旧数据清理', () => {
+  const ROOT = '/storage/Users/currentUser';
+
+  it('validateCustomNames 拒绝空名、超长、根上级段、重复与超总量', () => {
+    expect(ExcludePolicy.validateCustomNames([''], [], ROOT).ok).assertFalse();
+    expect(ExcludePolicy.validateCustomNames(['é'.repeat(257)], [], ROOT).ok).assertFalse();
+    expect(ExcludePolicy.validateCustomNames(['Users'], [], ROOT).ok).assertFalse();
+    expect(ExcludePolicy.validateCustomNames(['Temp', 'temp'], [], ROOT).ok).assertFalse();
+    expect(ExcludePolicy.validateCustomNames(['Temp', 'temp'], [], ROOT).reason.includes('重复')).assertTrue();
+    expect(ExcludePolicy.validateCustomNames(['mytemp', 'build'], [], ROOT).ok).assertTrue();
+
+    const base = ExcludePolicy.effectiveNames([], []).length;
+    const over: string[] = [];
+    for (let i = 0; i < MAX_EXCLUDE_NAMES - base + 1; i++) {
+      over.push(`y${i}`);
+    }
+    expect(ExcludePolicy.validateCustomNames(over, [], ROOT).ok).assertFalse();
+  });
+
+  it('sanitizeCustomNames 丢弃历史非法项并保持有效项原顺序', () => {
+    const cleaned = ExcludePolicy.sanitizeCustomNames(
+      ['', 'ok', 'Users', 'ok2', 'OK', 'é'.repeat(257), '  spaced  ', 'ok3'],
+      ROOT,
+      []
+    );
+    expect(cleaned).assertArray(['ok', 'ok2', 'spaced', 'ok3']);
+  });
+
 });

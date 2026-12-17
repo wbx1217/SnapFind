@@ -2,7 +2,8 @@ import {
   TREEMAP_ANIM_MORPH, TREEMAP_ANIM_ZOOM_OUT, TREEMAP_MAX_SCALE
 } from '../common/constants/AppConfig';
 import {
-  easeInOutCubic, easeOutCubic, lerpRect, lerpView, TileRect, ViewTransform, zoomAt
+  CameraPair, clampCameraForViewport, easeInOutCubic, easeOutCubic, lerpRect, lerpView, TileRect,
+  ViewTransform, zoomAt
 } from '../domain/TreemapViewport';
 
 /** 动画需要的瓦片最小载荷；组件传 TreemapTile[] 即可（结构化兼容）。 */
@@ -73,6 +74,11 @@ export class TreemapAnimator {
 
   get animating(): boolean {
     return this.anim !== null;
+  }
+
+  /** 当前是否处于形变（morph）动画：此期间命中矩形是插值旧布局，画布应禁用命中测试（P3-12）。 */
+  get morphing(): boolean {
+    return this.anim !== null && this.anim.kind === TREEMAP_ANIM_MORPH;
   }
 
   /** 推进一帧；返回 true 表示还需要下一帧。 */
@@ -222,5 +228,23 @@ export class TreemapAnimator {
     this.mouseY = 0;
     this.sweepX = 0;
     this.sweepY = 0;
+  }
+
+  /**
+   * 视口尺寸变化（拖窗口 / 收起分栏，P2-24）：
+   * - 丢弃按旧视口尺寸计算的进行中动画（其起止相机已不适用）；
+   * - 当前相机与目标相机成对按新视口夹紧，旧 origin 越界时自动收回，避免裁剪跳过全部瓦片导致白屏；
+   * - 返回夹紧后的当前相机，供画布回写 zoomScale 并让 bakedView 失效后重画。
+   */
+  onViewportChanged(width: number, height: number, maxScale: number): ViewTransform {
+    if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
+      return copyView(this.view);
+    }
+    this.anim = null;
+    const pair: CameraPair = clampCameraForViewport(this.view, this.targetView, width, height, maxScale);
+    this.view = copyView(pair.view);
+    this.targetView = copyView(pair.target);
+    this.downSteps = 0;
+    return copyView(this.view);
   }
 }

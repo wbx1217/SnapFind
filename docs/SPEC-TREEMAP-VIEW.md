@@ -19,7 +19,7 @@
    - 键位提示收敛至左下角，**不新增底部状态栏**。
 
 ### 1.2 非目标（Non-Goals，严禁越界实现）
-- ❌ 不实现应用内删除 / 移动到回收站 / 批量清理功能（保持只读分析，避免误删与上架权限摩擦）。
+- ❌ 本视图不提供应用内删除 / 移动到回收站 / 复制文件 / 批量清理功能（保持只读分析；删除与复制文件由主工作台与全局快搜提供，Treemap 通过 `ResultContextMenu` 的能力开关 `allowDelete=false` / `allowCopyFile=false` 隐藏这两项，避免出现点了没反应的死菜单）。
 - ❌ 不引入 SQLite / Protobuf 额外缓存，不重写扫描器。
 - ❌ 不修改 `MetaCell` 内存布局（继续沿用逻辑 `size`，不采集 `st_blocks`）。
 - ❌ 不实现 SSH 远程目录或整盘 `df` 剩余空间统计。
@@ -210,8 +210,8 @@ export function computeTreemap(
   - 向上滚动：以光标为中心放大；超过 `1.85×` 且光标下存在子目录时，自动触发下钻进入该目录并进入 `320ms` 冷却防连跳；
   - 向下滚动：平滑缩小；若已在 `1.0×` 且继续向下滚动累积超过阈值，自动退回上一层父目录；
   - 放大态（`scale > 1.03`）在面包屑旁显示 `1.x× 重置` 小胶囊，点击或按 `0` / `Esc` 归位。
-- **右键菜单与预览复用**：
-  - 右键点击瓦片：选中该瓦片，将 `TreemapTile` 映射为 `ResultItem`（或最小菜单载荷），复用现有 [ResultContextMenu.ets](file:///d:/Harmony/file-search/fileSearch_ohos/entry/src/main/ets/components/ResultContextMenu.ets) 与 `FileActionService`（打开文件/文件夹、快速预览、打开目录、复制路径、分享）；`isOthers === true` 瓦片仅支持进入父目录或无操作，不弹文件动作。
+- **右键菜单与预览复用（只读）**：
+  - 右键点击瓦片：选中该瓦片，将 `TreemapTile` 映射为 `ResultItem`（或最小菜单载荷），复用现有 [ResultContextMenu.ets](file:///d:/Harmony/file-search/fileSearch_ohos/entry/src/main/ets/components/ResultContextMenu.ets) 与 `FileActionService`（打开文件/文件夹、快速预览、打开目录、复制路径、分享）；Treemap 只读分析，**不提供「复制文件」与「删除/移入回收站」**（`ResultContextMenu` 的 `allowDelete` / `allowCopyFile` 能力开关置 `false`，空组整组省略）；`isOthers === true` 瓦片仅支持进入父目录或无操作，不弹文件动作。
 - **2in1 键盘规范（严格遵守 AGC 兼容性要求）**：
   - 仅在 `!searchInputFocused && !customExtFocused` 且 **无 `Ctrl` / `Alt` / `Meta` 修饰键** 时响应：`Backspace` 返回上一层、`Enter` 下钻目录或打开文件、`Space` 触发快速预览、`0` 重置缩放、`Esc` 优先重置缩放再清除分类筛选。
   - 严禁调用 `getModifierKeyState('Meta')`（会抛 401），Meta 键统一检查 `event.metaKey !== 0`。

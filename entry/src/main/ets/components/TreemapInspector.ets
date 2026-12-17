@@ -165,7 +165,12 @@ export struct TreemapInspector {
         : (this.vm.hoveredId === item.path ? AppColor.rowHover : Color.Transparent)
     )
     .onHover((isHover: boolean) => {
-      this.vm.onHover(isHover ? item.path : '');
+      if (isHover) {
+        this.vm.onHover(item.path);
+      } else if (this.vm.hoveredId === item.path) {
+        // 只有当前悬停项仍是自己时才清空：相邻行快速切换时，迟到的 leave 不能把新行的悬停清掉（P2-23）。
+        this.vm.onHover('');
+      }
     })
     .onClick(() => {
       this.onInteract();

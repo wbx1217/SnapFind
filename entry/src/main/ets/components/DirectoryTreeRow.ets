@@ -2,6 +2,10 @@ import { AppColor, AppRadius, AppSpace, AppText } from '../common/theme/AppTheme
 import { TreeNode } from '../data/model/TreeNode';
 import { STATE_CHECKED, STATE_PARTIAL } from '../viewmodel/DirectoryTreeViewModel';
 
+/** 缩进步长与最大缩进层数：超过 6 层后不再继续右移，保证复选框与目录名永远可见（P2-25）。 */
+const INDENT_STEP: number = 18;
+const MAX_INDENT_LEVELS: number = 6;
+
 /** 目录树顶层授权根容器行（不可勾选、不可折叠，独立模板避免与子目录行混用复用池）。 */
 @ComponentV2
 export struct DirectoryTreeRootRow {
@@ -37,6 +41,10 @@ export struct DirectoryTreeRootRow {
 @ComponentV2
 export struct DirectoryTreeRow {
   @Require @Param node: TreeNode;
+  /** 正在读取该目录的子目录（异步加载让出一帧后显示，P2-35）。 */
+  @Param loading: boolean = false;
+  /** 该目录读取失败：行内显示失败提示，再点该行可重试。 */
+  @Param loadFailed: boolean = false;
   @Event onExpandNode: (node: TreeNode) => void = (): void => {};
   @Event onCheckboxNode: (node: TreeNode) => void = (): void => {};
 
@@ -47,10 +55,16 @@ export struct DirectoryTreeRow {
     this.hovered = false;
   }
 
+  /** 深目录缩进封顶：14 层时不会把复选框推到 250vp 外的裁剪区，名称用省略号收尾。 */
+  private indentWidth(): number {
+    const level: number = Math.min(Math.max(0, this.node.depth - 1), MAX_INDENT_LEVELS);
+    return level * INDENT_STEP;
+  }
+
   build() {
     Row() {
       Row() {
-        Row().width(Math.max(0, this.node.depth - 1) * 18)
+        Row().width(this.indentWidth())
 
         Stack() {
           if (!this.node.loaded || this.node.hasChildren) {
@@ -101,7 +115,21 @@ export struct DirectoryTreeRow {
           .textOverflow({ overflow: TextOverflow.Ellipsis })
           .margin({ left: 6 })
 
-        if (this.node.blocked) {
+        if (this.loading) {
+          Text('读取中…')
+            .fontSize(11)
+            .fontColor(AppColor.textTertiary)
+            .maxLines(1)
+            .margin({ left: AppSpace.xs })
+            .flexShrink(0)
+        } else if (this.loadFailed) {
+          Text('读取失败')
+            .fontSize(11)
+            .fontColor(AppColor.warning)
+            .maxLines(1)
+            .margin({ left: AppSpace.xs })
+            .flexShrink(0)
+        } else if (this.node.blocked) {
           Text('已排除')
             .fontSize(11)
             .fontColor(AppColor.textTertiary)
