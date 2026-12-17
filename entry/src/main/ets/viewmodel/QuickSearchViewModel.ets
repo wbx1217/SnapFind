@@ -75,6 +75,7 @@ export class QuickSearchViewModel {
   @Trace toastText: string = '';
 
   imeComposing: boolean = false;
+  private lastOpenAt: number = 0;
   private seqGate: SearchSeqGate = new SearchSeqGate();
   private toastTimer: number = -1;
   private onSelectAllCb: (() => void) | null = null;
@@ -346,34 +347,87 @@ export class QuickSearchViewModel {
     if (!item) {
       return;
     }
+    await this.executeActionForItem(ctx, item, actionKey);
+  }
+
+  /**
+   * 对指定命中项执行动作：
+   * - 打开/定位/预览/分享统一使用主工作台 Context（EntryAbility），防止系统「无可用打开方式」等弹窗被截断在迷你快速搜索窗内；
+   * - 打开/定位先收起快速搜索窗再拉起目标应用。
+   */
+  async executeActionForItem(
+    ctx: common.UIAbilityContext | undefined,
+    item: SearchHit,
+    actionKey: string
+  ): Promise<void> {
     this.closeActionMenu();
     const isFolder = (item.kind & KIND_FOLDER) !== 0;
+    const actionCtx: common.UIAbilityContext | undefined =
+      QuickLauncherCoordinator.getMainContext() ?? ctx;
 
     if (actionKey === 'open') {
-      if (ctx) {
-        await FileActionService.openFile(ctx, item.path, isFolder);
+      const now = Date.now();
+      if (now - this.lastOpenAt < 400) {
+        return;
+      }
+      this.lastOpenAt = now;
+      if (item.failed || !FileActionService.fileExists(item.path)) {
+        this.showToast(isFolder ? '文件夹不存在，可能已被移动或删除' : '文件不存在，可能已被移动或删除');
+        return;
       }
       QuickLauncherCoordinator.hideQuickSearch('executed');
+      if (actionCtx) {
+        await FileActionService.openFile(actionCtx, item.path, isFolder);
+      }
     } else if (actionKey === 'preview') {
-      if (ctx && !isFolder) {
+      if (isFolder) {
+        return;
+      }
+      if (item.failed || !FileActionService.fileExists(item.path)) {
+        this.showToast('文件不存在，可能已被移动或删除');
+        return;
+      }
+      if (actionCtx) {
         QuickLauncherCoordinator.holdDismiss();
-        await FileActionService.previewFile(ctx, item.path, item.name);
-        QuickLauncherCoordinator.releaseDismiss();
+        try {
+          const ok = await FileActionService.previewFile(actionCtx, item.path, item.name);
+          if (!ok) {
+            this.showToast('当前文件不支持快速预览');
+          }
+        } finally {
+          QuickLauncherCoordinator.releaseDismiss();
+        }
       }
     } else if (actionKey === 'copyFile') {
       const msg = await FileActionService.copyFileWithMessage(item.path, isFolder, item.failed);
       this.showToast(msg);
     } else if (actionKey === 'locate') {
-      if (ctx) {
-        await FileActionService.locateParent(ctx, item.path);
+      if (item.failed || !FileActionService.fileExists(item.path)) {
+        this.showToast('文件不存在，可能已被移动或删除');
+        return;
       }
       QuickLauncherCoordinator.hideQuickSearch('executed');
+      if (actionCtx) {
+        await FileActionService.locateParent(actionCtx, item.path, isFolder);
+      }
     } else if (actionKey === 'copyPath') {
       const ok = await FileActionService.copyPath(item.path);
       this.showToast(ok ? '已复制路径' : '复制路径失败');
     } else if (actionKey === 'copyName') {
       const ok = await FileActionService.copyPath(item.name);
       this.showToast(ok ? '已复制文件名' : '复制失败');
+    } else if (actionKey === 'share') {
+      if (isFolder) {
+        return;
+      }
+      if (item.failed || !FileActionService.fileExists(item.path)) {
+        this.showToast('文件不存在，可能已被移动或删除');
+        return;
+      }
+      QuickLauncherCoordinator.hideQuickSearch('executed');
+      if (actionCtx) {
+        await FileActionService.shareFile(actionCtx, item.path, item.name);
+      }
     } else if (actionKey === 'delete') {
       const res = await FileActionService.moveToTrash(item.path);
       if (res === 'ok') {
@@ -393,6 +447,8 @@ export class QuickSearchViewModel {
   }
 
   handoffToMain(): void {
+    // 阻断 Ctrl+Enter 紧随其后的 TextInput.onSubmit 误触发打开文件
+    this.lastOpenAt = Date.now();
     this.closeActionMenu();
     const payload = buildHandoffPayload(this.query, this.tokens, this.typeMask);
     QuickLauncherCoordinator.handoffToMain(payload);

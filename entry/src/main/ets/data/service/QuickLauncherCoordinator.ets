@@ -1,4 +1,4 @@
-import { common, Want } from '@kit.AbilityKit';
+import { common, StartOptions, Want } from '@kit.AbilityKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { display, window } from '@kit.ArkUI';
 import { hilog } from '@kit.PerformanceAnalysisKit';
@@ -85,6 +85,11 @@ export class QuickLauncherCoordinator {
 
   static isCloseToTrayEnabled(): boolean {
     return QuickLauncherCoordinator.closeToTray;
+  }
+
+  /** 提供主工作台 UIAbilityContext，确保文件打开/系统错误弹窗等宿主在大窗口而非迷你浮窗内。 */
+  static getMainContext(): common.UIAbilityContext | null {
+    return QuickLauncherCoordinator.mainContext;
   }
 
   static getActiveHotkeySpec(): HotkeySpec | null {
@@ -216,6 +221,21 @@ export class QuickLauncherCoordinator {
     QuickLauncherCoordinator.startQuickSearchAbility();
   }
 
+  static pauseHotkeyForRecording(): void {
+    QuickLauncherCoordinator.hotkeyService.unregister();
+  }
+
+  static async resumeHotkeyAfterRecording(): Promise<void> {
+    if (QuickLauncherCoordinator.hotkeyService.getActiveSpec() !== null) {
+      return;
+    }
+    await QuickLauncherCoordinator.hotkeyService.registerBest(
+      QuickLauncherCoordinator.customHotkey,
+      () => QuickLauncherCoordinator.toggleQuickSearch()
+    );
+    QuickLauncherCoordinator.trayService.updateHotkeyLabel(QuickLauncherCoordinator.hotkeyService.getActiveLabel());
+  }
+
   private static startQuickSearchAbility(): void {
     const ctx = QuickLauncherCoordinator.mainContext;
     if (!ctx) {
@@ -225,7 +245,23 @@ export class QuickLauncherCoordinator {
       bundleName: ctx.abilityInfo.bundleName,
       abilityName: 'QuickSearchAbility'
     };
-    ctx.startAbility(want).catch((err: BusinessError) => {
+    const options: StartOptions = {};
+    try {
+      const disp = display.getDefaultDisplaySync();
+      const density = disp.densityPixels > 0 ? disp.densityPixels : 2;
+      const widthPx = Math.round(QUICK_WINDOW_WIDTH_VP * density);
+      const heightPx = Math.round(QUICK_HEIGHT_ZERO_VP * density);
+      options.windowWidth = widthPx;
+      options.windowHeight = heightPx;
+      options.windowLeft = Math.max(0, Math.round((disp.width - widthPx) / 2));
+      options.windowTop = Math.max(48, Math.round(disp.height * 0.2));
+      options.minWindowWidth = QUICK_WINDOW_WIDTH_VP;
+      options.maxWindowWidth = QUICK_WINDOW_WIDTH_VP;
+      options.minWindowHeight = QUICK_HEIGHT_ZERO_VP;
+    } catch (_err) {
+      // ignore display query failure, QuickSearchAbility will resize as fallback
+    }
+    ctx.startAbility(want, options).catch((err: BusinessError) => {
       hilog.error(LOG_DOMAIN, TAG, 'startAbility(QuickSearchAbility) failed: code=%{public}d', err.code);
     });
   }

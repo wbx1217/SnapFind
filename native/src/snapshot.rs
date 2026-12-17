@@ -8,11 +8,9 @@
 use crate::model::{
     join_dir_name, CompactEntry, DirMeta, IndexBuilder, IndexStore, MetaCell, UniqueName,
 };
-use rustc_hash::FxHashMap;
 use std::fs;
 use std::io::Write;
 use std::path::Path;
-use std::sync::Arc;
 
 const MAGIC: &[u8; 4] = b"FSSR";
 /// 格式版本 3：目录分组 + 目录时间戳 + 预构建唯一名/拼音池。
@@ -286,17 +284,17 @@ where
         Some(u64::from_le_bytes(slice.try_into().ok()?))
     };
 
-    // 1. 解码目录表
+    // 1. 解码目录表（直接压平入单段 dir_arena，零 Arc<str> 堆分配与零 HashMap 开销）
     let dir_count = read_u32(payload, &mut cur)? as usize;
     if dir_count > payload.len() / DIR_FIXED {
         return None;
     }
-    let mut dirs: Vec<Arc<str>> = Vec::with_capacity(dir_count);
+    let mut dir_arena: Vec<u8> = Vec::with_capacity(dir_count.saturating_mul(48));
+    let mut dir_str_offsets: Vec<u32> = Vec::with_capacity(dir_count + 1);
+    dir_str_offsets.push(0);
     let mut dir_metas: Vec<DirMeta> = Vec::with_capacity(dir_count);
-    let mut dir_by_path: FxHashMap<Arc<str>, u32> =
-        FxHashMap::with_capacity_and_hasher(dir_count, Default::default());
     let mut dir_scratch = String::with_capacity(128);
-    for d in 0..dir_count {
+    for _ in 0..dir_count {
         let dm = read_i64(payload, &mut cur)?;
         let dc = read_i64(payload, &mut cur)?;
         let prefix_len = read_u16(payload, &mut cur)? as usize;
@@ -308,9 +306,8 @@ where
         cur += suffix_len;
         dir_scratch.truncate(prefix_len);
         dir_scratch.push_str(suffix);
-        let arc: Arc<str> = Arc::from(dir_scratch.as_str());
-        dir_by_path.insert(Arc::clone(&arc), d as u32);
-        dirs.push(arc);
+        dir_arena.extend_from_slice(dir_scratch.as_bytes());
+        dir_str_offsets.push(dir_arena.len() as u32);
         dir_metas.push(DirMeta::new(dm, dc));
     }
 
@@ -423,9 +420,9 @@ where
         }
 
         let store = IndexStore::from_snapshot_v3(
-            dirs,
+            dir_arena,
+            dir_str_offsets,
             dir_metas,
-            dir_by_path,
             dir_offsets,
             dir_docs,
             unique_names,
@@ -450,7 +447,9 @@ where
         if doc_count > (payload.len() - cur) / ENTRY_FIXED {
             return None;
         }
-        let dir_str = dirs[d].as_ref();
+        let ds = dir_str_offsets[d] as usize;
+        let de = dir_str_offsets[d + 1] as usize;
+        let dir_str = std::str::from_utf8(&dir_arena[ds..de]).ok()?;
         let (dm, dc) = dir_metas[d].load();
         let mut mapped_dir: Option<u32> = None;
         for _ in 0..doc_count {

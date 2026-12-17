@@ -8,7 +8,6 @@ import { ResultItem } from '../data/model/ResultItem';
 import { FileActionService } from '../data/service/FileActionService';
 import { ResultContextMenu } from './ResultContextMenu';
 
-const HOVER_FADE_IN_MS: number = 80;
 /** 仅对首屏视口内前 14 条应用错峰入场动效，超出首屏的滚动复用行零延迟，保证 120Hz 满帧滚动。 */
 const STAGGER_VISIBLE_LIMIT: number = 14;
 const STAGGER_STEP_MS: number = 18;
@@ -37,6 +36,7 @@ export struct ResultRow {
   @Event onRequestDelete: (item: ResultItem) => void = (_item: ResultItem): void => {};
 
   @Local hovered: boolean = false;
+  @Local hoverScale: number = 1.0;
   @Local enterScale: number = 1;
   @Local enterOpacity: number = 1;
   @Local enterOffsetY: number = 0;
@@ -71,6 +71,7 @@ export struct ResultRow {
     if (itemChanged) {
       if (this.hovered) {
         this.hovered = false;
+        this.hoverScale = 1.0;
         this.onHoverChanged(false);
       }
       this.lastClickAt = 0;
@@ -315,8 +316,9 @@ export struct ResultRow {
           ? AppColor.rowSelected
           : (this.hovered ? AppColor.rowHover : Color.Transparent)
       )
+      // 恒定 0.6vp 边框宽度（仅切颜色），彻底消除悬停/选中时内容向内收缩抖动
       .border({
-        width: this.contextMenuFocused || this.selected ? 0.6 : 0,
+        width: 0.6,
         color: this.contextMenuFocused || this.selected ? AppColor.glassBorder : Color.Transparent,
       })
       .shadow(this.contextMenuFocused ? {
@@ -332,7 +334,8 @@ export struct ResultRow {
         color: Color.Transparent,
         offsetY: 0,
       }))
-      .scale(this.contextMenuFocused ? { x: 1.009, y: 1.009 } : { x: 1, y: 1 })
+      .scale(this.contextMenuFocused ? { x: 1.012, y: 1.012 } : { x: this.hoverScale, y: this.hoverScale })
+      .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.988 })
 
       Divider()
         .width('100%')
@@ -344,21 +347,19 @@ export struct ResultRow {
     }
     .width('100%')
     .padding({ left: 8, right: 16 })
-    .zIndex(this.contextMenuFocused ? 2 : 0)
+    .zIndex(this.contextMenuFocused || this.hovered ? 2 : (this.selected ? 1 : 0))
     .scale({ x: this.enterScale, y: this.enterScale })
     .opacity(this.enterOpacity * (this.contextMenuDimmed ? 0.48 : 1))
     .translate({ y: this.enterOffsetY })
     .onHover((isHover: boolean) => {
       this.onHoverChanged(isHover);
-      if (!isHover) {
-        this.hovered = false;
-        return;
-      }
+      this.hovered = isHover;
+      // ArkUI animateTo 可随时打断：快速划过时直接从当前插值回弹到 1.0
       this.getUIContext().animateTo({
-        duration: HOVER_FADE_IN_MS,
-        curve: Curve.Sharp,
+        duration: isHover ? 120 : 100,
+        curve: Curve.EaseOut,
       }, () => {
-        this.hovered = true;
+        this.hoverScale = isHover ? 1.011 : 1.0;
       });
     })
     .onClick(() => {

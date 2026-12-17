@@ -91,6 +91,17 @@ struct QuickSearch {
     }, 48);
   }
 
+  private readModifier(event: KeyEvent, name: string, fallback: boolean): boolean {
+    try {
+      if (event.getModifierKeyState !== undefined) {
+        return event.getModifierKeyState([name]);
+      }
+    } catch (_err) {
+      // ignore
+    }
+    return fallback;
+  }
+
   private handleKeyEvent(event: KeyEvent): void {
     if (event.keyCode === KeyCode.KEYCODE_CTRL_LEFT || event.keyCode === KeyCode.KEYCODE_CTRL_RIGHT) {
       this.ctrlPressed = event.type === KeyType.Down;
@@ -107,26 +118,32 @@ struct QuickSearch {
       return;
     }
 
+    const ctrl = this.readModifier(event, 'Ctrl', this.ctrlPressed);
+    const shift = this.readModifier(event, 'Shift', this.shiftPressed);
+
     if (event.keyCode === KeyCode.KEYCODE_ESCAPE) {
       if (this.vm.actionMenuOpen) {
         this.vm.closeActionMenu();
       } else {
         QuickLauncherCoordinator.hideQuickSearch('escape');
       }
+      event.stopPropagation();
       return;
     }
 
     if (event.keyCode === KeyCode.KEYCODE_DPAD_DOWN) {
       this.vm.moveSelection(1);
+      event.stopPropagation();
       return;
     }
     if (event.keyCode === KeyCode.KEYCODE_DPAD_UP) {
       this.vm.moveSelection(-1);
+      event.stopPropagation();
       return;
     }
 
     if (event.keyCode === KeyCode.KEYCODE_ENTER || event.keyCode === KeyCode.KEYCODE_NUMPAD_ENTER) {
-      if (this.ctrlPressed) {
+      if (ctrl) {
         this.vm.handoffToMain();
       } else if (this.vm.actionMenuOpen) {
         const actions = this.vm.getActiveActions();
@@ -137,24 +154,30 @@ struct QuickSearch {
       } else {
         this.vm.executeAction(this.getHostCtx(), 'open');
       }
+      event.stopPropagation();
       return;
     }
 
     if (event.keyCode === KeyCode.KEYCODE_DEL && this.vm.query.length === 0 && this.vm.tokens.length > 0) {
       this.vm.popLastToken();
+      event.stopPropagation();
       return;
     }
 
-    if (this.ctrlPressed) {
+    if (ctrl) {
       if (event.keyCode === KeyCode.KEYCODE_K) {
         this.vm.toggleActionMenu();
+        event.stopPropagation();
       } else if (event.keyCode === KeyCode.KEYCODE_P) {
         this.vm.executeAction(this.getHostCtx(), 'preview');
+        event.stopPropagation();
       } else if (event.keyCode === KeyCode.KEYCODE_C) {
-        if (this.shiftPressed) {
+        if (shift) {
           this.vm.executeAction(this.getHostCtx(), 'copyPath');
+          event.stopPropagation();
         } else if (this.vm.hits.length > 0) {
           this.vm.executeAction(this.getHostCtx(), 'copyFile');
+          event.stopPropagation();
         }
       }
     }
@@ -163,7 +186,7 @@ struct QuickSearch {
   build() {
     Stack({ alignContent: Alignment.BottomEnd }) {
       Column() {
-        // 顶部单行毛玻璃搜索容器（零态唯一可见区域）
+        // 顶部单行毛玻璃搜索容器
         Row({ space: 10 }) {
           SymbolGlyph($r('sys.symbol.magnifyingglass'))
             .fontSize(20)
@@ -186,6 +209,7 @@ struct QuickSearch {
                 .borderRadius(AppRadius.pill)
                 .onClick(() => {
                   this.vm.removeToken(tok.id);
+                  this.focusInput();
                 })
               }, (tok: QueryToken) => tok.id)
             }
@@ -193,7 +217,7 @@ struct QuickSearch {
 
           TextInput({
             text: this.vm.query,
-            placeholder: '搜索文件、拼音或 ext:pdf…',
+            placeholder: '搜索文件名，支持拼音、分词与模糊匹配',
             controller: this.inputController
           })
             .id(QUICK_INPUT_ID)
@@ -204,7 +228,9 @@ struct QuickSearch {
             .placeholderColor(AppColor.textTertiary)
             .backgroundColor(Color.Transparent)
             .caretColor(AppColor.brand)
-            .onChange((val: string) => {
+            .onChange((val: string, previewText?: PreviewText) => {
+              // 输入法组字态由 previewText 判定：组字期间 Enter/Esc/空格不触发打开、收起或胶囊提取
+              this.vm.imeComposing = previewText !== undefined && previewText.value.length > 0;
               this.vm.onInputChange(val);
             })
             .onEditChange((isEditing: boolean) => {
@@ -219,19 +245,44 @@ struct QuickSearch {
             })
 
           if (this.vm.hasInput()) {
-            SymbolGlyph($r('sys.symbol.xmark_circle_fill'))
-              .fontSize(16)
-              .fontColor([AppColor.textTertiary])
-              .onClick(() => {
-                this.vm.resetToZero();
-                this.focusInput();
-              })
+            Stack() {
+              SymbolGlyph($r('sys.symbol.xmark_circle_fill'))
+                .fontSize(16)
+                .fontColor([AppColor.textTertiary])
+            }
+            .width(28)
+            .height(28)
+            .borderRadius(14)
+            .hoverEffect(HoverEffect.Highlight)
+            .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.92 })
+            .onClick(() => {
+              this.vm.resetToZero();
+              this.focusInput();
+            })
           }
         }
         .width('100%')
-        .height(60)
-        .padding({ left: 18, right: 16 })
+        .height(56)
+        .padding({ left: 16, right: 16 })
         .alignItems(VerticalAlign.Center)
+
+        // 零态极简留白提示（完整填满系统最小窗口高度，彻底消除下方裸露灰影）
+        if (this.vm.visualPhase === 'zero') {
+          Column() {
+            Divider().strokeWidth(0.5).color(AppColor.divider)
+            Column() {
+              Text('输入文件名或拼音开始搜索，支持空格分词与模糊匹配')
+                .fontSize(12)
+                .fontColor(AppColor.textTertiary)
+            }
+            .width('100%')
+            .layoutWeight(1)
+            .justifyContent(FlexAlign.Center)
+            .alignItems(HorizontalAlign.Center)
+          }
+          .width('100%')
+          .layoutWeight(1)
+        }
 
         // 渐进展开区（零态完全隐藏）
         if (this.vm.visualPhase !== 'zero') {
@@ -248,8 +299,11 @@ struct QuickSearch {
                   .padding({ left: 10, right: 10, top: 4, bottom: 4 })
                   .backgroundColor(this.vm.typeMask === opt.mask ? AppColor.rowSelected : Color.Transparent)
                   .borderRadius(AppRadius.pill)
+                  .hoverEffect(HoverEffect.Highlight)
+                  .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.95 })
                   .onClick(() => {
                     this.vm.selectScope(opt.mask);
+                    this.focusInput();
                   })
               }, (opt: ScopeOption) => opt.label)
 
@@ -273,7 +327,7 @@ struct QuickSearch {
                   .fontColor(AppColor.textSecondary)
               }
               .width('100%')
-              .height(68)
+              .layoutWeight(1)
               .justifyContent(FlexAlign.Center)
               .alignItems(HorizontalAlign.Center)
             } else {
@@ -301,19 +355,20 @@ struct QuickSearch {
                       this.vm.selectedIndex = idx;
                       this.vm.executeAction(this.getHostCtx(), 'open');
                     },
-                    onOpenActions: () => {
+                    onContextAction: (target: SearchHit, actionKey: string) => {
                       this.vm.selectedIndex = idx;
-                      this.vm.openActionMenu();
+                      this.vm.executeActionForItem(this.getHostCtx(), target, actionKey);
                     }
                   })
                 }, (item: SearchHit) => item.path)
               }
               .width('100%')
+              .layoutWeight(1)
               .padding({ left: 8, right: 8, top: 6, bottom: 6 })
 
               Divider().strokeWidth(0.5).color(AppColor.divider)
 
-              // 底部极简提示与无损移交入口
+              // 底部极简提示与无损移交入口（始终稳稳吸底）
               Row({ space: 12 }) {
                 Text('Enter 打开  ·  Ctrl+K 操作')
                   .fontSize(11)
@@ -323,17 +378,22 @@ struct QuickSearch {
                   .fontSize(11.5)
                   .fontWeight(FontWeight.Medium)
                   .fontColor(AppColor.textEmphasize)
+                  .padding({ left: 8, right: 8, top: 4, bottom: 4 })
+                  .borderRadius(6)
+                  .hoverEffect(HoverEffect.Highlight)
+                  .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
                   .onClick(() => {
                     this.vm.handoffToMain();
                   })
               }
               .width('100%')
               .height(34)
-              .padding({ left: 16, right: 16 })
+              .padding({ left: 16, right: 10 })
               .alignItems(VerticalAlign.Center)
             }
           }
           .width('100%')
+          .layoutWeight(1)
           .transition(TransitionEffect.OPACITY.animation({ duration: 160, curve: Curve.EaseOut }))
         }
       }
@@ -342,6 +402,7 @@ struct QuickSearch {
       .backgroundBlurStyle(BlurStyle.COMPONENT_ULTRA_THICK)
       .borderRadius(16)
       .border({ width: 0.5, color: AppColor.cardBorder })
+      .clip(true)
 
       // 次级动作浮层（Ctrl+K 或右键呼出）
       if (this.vm.actionMenuOpen) {

@@ -9,7 +9,12 @@ use std::sync::Arc;
 /// - `pack_gen(gen) | INHERITED_BIT`：本代经目录 `dir_mtime` 剪枝可信继承（对排序/筛选/Treemap 有效，视口水合仍会实时升级）；
 /// - `pack_gen(gen)`：本代经真实 `statx`/`fstatat` 或水合确认（live-verified）；
 /// - `pack_gen(gen) | FAILED_BIT`：本代 stat 失败。
-const GEN_MASK: u32 = 0x3FFF_FFFF;
+const SEQ_MASK: u32 = 0x0000_00FF;
+const SEQ_WRITE_BIT: u32 = 0x0000_0001;
+const GEN_SHIFT: u32 = 8;
+const GEN_RAW_MASK: u32 = 0x003F_FFFF;
+const GEN_FIELD_MASK: u32 = GEN_RAW_MASK << GEN_SHIFT;
+const STATE_MASK: u32 = !SEQ_MASK;
 const INHERITED_BIT: u32 = 0x4000_0000;
 const FAILED_BIT: u32 = 0x8000_0000;
 
@@ -18,32 +23,42 @@ fn pack_gen(gen: u64) -> u32 {
     if gen == 0 {
         return 0;
     }
-    let lo = (gen as u32) & GEN_MASK;
-    if lo == 0 { 1 } else { lo }
+    let lo = (gen as u32) & GEN_RAW_MASK;
+    let non_zero = if lo == 0 { 1 } else { lo };
+    non_zero << GEN_SHIFT
 }
 
-/// 元数据格：`size` / `mtime` 用 seqlock + 原子状态位承载，使校准与水合可以
-/// 「锁外 stat、无撕裂读、verified 与 failed 严格互斥」。
+#[inline]
+fn clamp_mtime_u32(mtime: i64) -> u32 {
+    if mtime <= 0 {
+        0
+    } else if mtime >= i64::from(u32::MAX) {
+        u32::MAX
+    } else {
+        mtime as u32
+    }
+}
+
+/// 16 字节紧致元数据格：`size`（8B）+ `mtime`（4B，覆盖 1970~2106 年）+ `word`（4B，合一 seqlock 与状态位）。
 ///
-/// 布局保持 24 字节，20 万条仍仅占 4.8MB 且贴合 64B 缓存行。
+/// 相比 24B 方案：120 万条直降 **9.6 MB**，且 4 条严格塞满一条 64B CPU 缓存行。
 #[derive(Debug)]
 pub struct MetaCell {
     size: AtomicU64,
-    mtime: AtomicI64,
-    /// 单字同时表达 `verified`（最高位 0）与 `failed`（最高位 1），保证数学上互斥。
-    state: AtomicU32,
-    /// 奇数为写进行中、偶数为稳定态；保证 `load()` 永不读到撕裂的 `(size, mtime)`。
-    seq: AtomicU32,
+    mtime: AtomicU32,
+    /// `[FAILED:1][INHERITED:1][GEN:22][SEQ:8]`：保证 `verified`/`failed` 互斥且 `(size, mtime)` 无撕裂读。
+    word: AtomicU32,
 }
+
+const _: () = assert!(std::mem::size_of::<MetaCell>() == 16);
 
 impl MetaCell {
     /// 新建。`state = 0` 表示从未确认过。
     pub fn new(size: u64, mtime: i64) -> Self {
         Self {
             size: AtomicU64::new(size),
-            mtime: AtomicI64::new(mtime),
-            state: AtomicU32::new(0),
-            seq: AtomicU32::new(0),
+            mtime: AtomicU32::new(clamp_mtime_u32(mtime)),
+            word: AtomicU32::new(0),
         }
     }
 
@@ -52,9 +67,8 @@ impl MetaCell {
     pub fn new_restored(size: u64, mtime: i64, ever_verified: bool) -> Self {
         Self {
             size: AtomicU64::new(size),
-            mtime: AtomicI64::new(mtime),
-            state: AtomicU32::new(if ever_verified { INHERITED_BIT } else { 0 }),
-            seq: AtomicU32::new(0),
+            mtime: AtomicU32::new(clamp_mtime_u32(mtime)),
+            word: AtomicU32::new(if ever_verified { INHERITED_BIT } else { 0 }),
         }
     }
 
@@ -67,39 +81,38 @@ impl MetaCell {
         };
         Self {
             size: AtomicU64::new(size),
-            mtime: AtomicI64::new(mtime),
-            state: AtomicU32::new(st),
-            seq: AtomicU32::new(0),
+            mtime: AtomicU32::new(clamp_mtime_u32(mtime)),
+            word: AtomicU32::new(st),
         }
     }
 
-    /// 原子写入：通过 `seq` 自旋短锁串行化同格极罕见的并发写（校准与水合撞同文件），
+    /// 原子写入：通过 `word` 低 8 位 seqlock 串行化同格极罕见的并发写（校准与水合撞同文件），
     /// 保证读者看到的 `(size, mtime)` 始终成对一致，且写入后 `state` 为 verified。
     pub fn store(&self, size: u64, mtime: i64, gen: u64) {
-        let mut s = self.seq.load(Ordering::Relaxed);
-        loop {
-            if s & 1 != 0 {
+        let mut cur = self.word.load(Ordering::Relaxed);
+        let locked = loop {
+            if (cur & SEQ_WRITE_BIT) != 0 {
                 std::hint::spin_loop();
-                s = self.seq.load(Ordering::Relaxed);
+                cur = self.word.load(Ordering::Relaxed);
                 continue;
             }
-            match self.seq.compare_exchange_weak(
-                s,
-                s.wrapping_add(1),
+            let next_seq = (cur.wrapping_add(1)) & SEQ_MASK;
+            let writing = (cur & STATE_MASK) | next_seq;
+            match self.word.compare_exchange_weak(
+                cur,
+                writing,
                 Ordering::AcqRel,
                 Ordering::Relaxed,
             ) {
-                Ok(_) => break,
-                Err(next) => s = next,
+                Ok(_) => break writing,
+                Err(next) => cur = next,
             }
-        }
-        // Release fence 确保后续 Relaxed 写 size/mtime 不会重排到奇数 seq 之前，
-        // 防止读者在 seq 变奇前读到半写入的数据。
+        };
         std::sync::atomic::fence(Ordering::Release);
         self.size.store(size, Ordering::Relaxed);
-        self.mtime.store(mtime, Ordering::Relaxed);
-        self.state.store(pack_gen(gen), Ordering::Release);
-        self.seq.store(s.wrapping_add(2), Ordering::Release);
+        self.mtime.store(clamp_mtime_u32(mtime), Ordering::Relaxed);
+        let done_seq = (locked.wrapping_add(1)) & SEQ_MASK;
+        self.word.store(pack_gen(gen) | done_seq, Ordering::Release);
     }
 
     /// 标记「本轮已尝试过，但 stat 失败」，保留原有 size/mtime 不清零。
@@ -110,15 +123,25 @@ impl MetaCell {
             return;
         }
         let failed = g | FAILED_BIT;
-        let mut cur = self.state.load(Ordering::Acquire);
-        while cur != g {
-            let cur_gen = cur & GEN_MASK;
+        let mut cur = self.word.load(Ordering::Acquire);
+        loop {
+            if (cur & SEQ_WRITE_BIT) != 0 {
+                std::hint::spin_loop();
+                cur = self.word.load(Ordering::Acquire);
+                continue;
+            }
+            let cur_state = cur & STATE_MASK;
+            if cur_state == g {
+                return;
+            }
+            let cur_gen = cur & GEN_FIELD_MASK;
             if cur_gen > g {
                 return;
             }
-            match self.state.compare_exchange_weak(
+            let next_word = failed | (cur & SEQ_MASK);
+            match self.word.compare_exchange_weak(
                 cur,
-                failed,
+                next_word,
                 Ordering::Release,
                 Ordering::Acquire,
             ) {
@@ -132,16 +155,16 @@ impl MetaCell {
     #[inline]
     pub fn load(&self) -> (u64, i64) {
         loop {
-            let s1 = self.seq.load(Ordering::Acquire);
-            if s1 & 1 != 0 {
+            let w1 = self.word.load(Ordering::Acquire);
+            if (w1 & SEQ_WRITE_BIT) != 0 {
                 std::hint::spin_loop();
                 continue;
             }
             let size = self.size.load(Ordering::Relaxed);
-            let mtime = self.mtime.load(Ordering::Relaxed);
+            let mtime = i64::from(self.mtime.load(Ordering::Relaxed));
             std::sync::atomic::fence(Ordering::Acquire);
-            let s2 = self.seq.load(Ordering::Relaxed);
-            if s1 == s2 {
+            let w2 = self.word.load(Ordering::Relaxed);
+            if (w1 & SEQ_MASK) == (w2 & SEQ_MASK) && (w2 & SEQ_WRITE_BIT) == 0 {
                 return (size, mtime);
             }
         }
@@ -154,7 +177,7 @@ impl MetaCell {
         if g == 0 {
             return false;
         }
-        let s = self.state.load(Ordering::Acquire);
+        let s = self.word.load(Ordering::Acquire) & STATE_MASK;
         s == g || s == (g | INHERITED_BIT)
     }
 
@@ -162,28 +185,28 @@ impl MetaCell {
     #[inline]
     pub fn is_live_verified(&self, gen: u64) -> bool {
         let g = pack_gen(gen);
-        g != 0 && self.state.load(Ordering::Acquire) == g
+        g != 0 && (self.word.load(Ordering::Acquire) & STATE_MASK) == g
     }
 
     /// 该条是否曾在任意代被成功确认过（供 Snapshot V3 落盘与下次增量剪枝判定）。
     #[inline]
     pub fn is_ever_verified(&self) -> bool {
-        let s = self.state.load(Ordering::Acquire);
-        (s & FAILED_BIT) == 0 && ((s & GEN_MASK) != 0 || (s & INHERITED_BIT) != 0)
+        let s = self.word.load(Ordering::Acquire) & STATE_MASK;
+        (s & FAILED_BIT) == 0 && ((s & GEN_FIELD_MASK) != 0 || (s & INHERITED_BIT) != 0)
     }
 
     /// 本代是否已尝试过 stat 但失败。
     #[inline]
     pub fn is_failed(&self, gen: u64) -> bool {
         let g = pack_gen(gen);
-        g != 0 && self.state.load(Ordering::Acquire) == (g | FAILED_BIT)
+        g != 0 && (self.word.load(Ordering::Acquire) & STATE_MASK) == (g | FAILED_BIT)
     }
 
     /// 本代是否已处理过（实测校验、继承或失败都算）。
     #[inline]
     pub fn is_attempted(&self, gen: u64) -> bool {
         let g = pack_gen(gen);
-        g != 0 && (self.state.load(Ordering::Acquire) & GEN_MASK) == g
+        g != 0 && (self.word.load(Ordering::Acquire) & GEN_FIELD_MASK) == g
     }
 
     /// 本代是否已真实触盘尝试过（实测校验或失败；继承态返回 false，让视口水合实时升级）。
@@ -193,7 +216,7 @@ impl MetaCell {
         if g == 0 {
             return false;
         }
-        let s = self.state.load(Ordering::Acquire);
+        let s = self.word.load(Ordering::Acquire) & STATE_MASK;
         s == g || s == (g | FAILED_BIT)
     }
 }
@@ -304,21 +327,24 @@ pub struct CompactEntry {
 
 /// 不可变命名空间 + 无锁原子元数据存储。
 ///
-/// 采用「唯一小写名池 + 32-bit char_mask + 按需拼音池 + 16B CompactEntry + 24B MetaCell」：
-/// - 跨目录同名文件（`index.ts`、`README.md` 等）共享唯一名与拼音拼写，大幅抵消拼音索引内存；
+/// 采用「扁平目录字节池 + 唯一小写名池 + 32-bit char_mask + 按需拼音池 + 16B CompactEntry + 16B MetaCell」：
+/// - 所有目录路径压入单段 `dir_arena`（零独立 `Arc<str>` 堆分配、丢弃 `FxHashMap`，改用 4B/目录的有序索引二分查找）；
+/// - 跨目录同名文件（`index.ts`、`README.md` 等）共享唯一名与拼音拼写；
 /// - 搜索时只需 `Arc::clone(&store)` **1 次**（O(1)）；
 /// - `dir_offsets`/`dir_docs` 天然按目录聚合，直接给阶段 2 与 `hydrate_paths` 提供 O(1) 目录定位。
 pub struct IndexStore {
-    /// 去重后的父目录路径表。
-    pub dirs: Vec<Arc<str>>,
-    /// 目录级原子时间戳 `(dir_mtime, dir_ctime)`，与 `dirs` 等长。
+    /// 连续存放全部去重父目录路径（UTF-8），零独立堆分配。
+    dir_arena: Vec<u8>,
+    /// 每个 `dir_id` 在 `dir_arena` 中的字节偏移（长 `dir_count + 1`）。
+    dir_str_offsets: Vec<u32>,
+    /// 按 `dir_path` 字典序排列的 `dir_id` 索引（4B/目录），替代原 `FxHashMap<Arc<str>, u32>`。
+    dir_sorted_ids: Vec<u32>,
+    /// 目录级原子时间戳 `(dir_mtime, dir_ctime)`，与目录数等长。
     pub dir_metas: Vec<DirMeta>,
     /// 若由 Snapshot V3 恢复，记录快照落盘时刻（Unix 秒），供 `racy-git` 2 秒防竞争窗口判定。
     pub saved_at_sec: i64,
     /// 快照配置指纹是否与当前扫描配置一致（不一致时禁用目录剪枝）。
     pub config_matches_snapshot: bool,
-    /// 父目录路径 → `dir_id`。
-    dir_by_path: FxHashMap<Arc<str>, u32>,
     /// CSR 目录→子条目索引：`dir_docs[dir_offsets[d]..dir_offsets[d+1]]` 是目录 `d` 下的全部 `doc_id`。
     dir_offsets: Vec<u32>,
     dir_docs: Vec<u32>,
@@ -332,18 +358,39 @@ pub struct IndexStore {
     pinyin_arena: Vec<u8>,
     /// 紧凑条目数组（16B/条）。
     pub entries: Vec<CompactEntry>,
-    /// 对应的无锁元数据数组（24B/条，校准与水合可直接原子写回）。
+    /// 对应的无锁元数据数组（16B/条，校准与水合可直接原子写回）。
     pub metas: Vec<MetaCell>,
+}
+
+fn build_dir_sorted_ids(dir_arena: &[u8], dir_str_offsets: &[u32]) -> Vec<u32> {
+    let n = dir_str_offsets.len().saturating_sub(1);
+    let mut ids: Vec<u32> = (0..n as u32).collect();
+    ids.sort_unstable_by(|&a, &b| {
+        let sa = dir_slice(dir_arena, dir_str_offsets, a);
+        let sb = dir_slice(dir_arena, dir_str_offsets, b);
+        sa.cmp(sb)
+    });
+    ids.shrink_to_fit();
+    ids
+}
+
+#[inline]
+fn dir_slice<'a>(dir_arena: &'a [u8], dir_str_offsets: &[u32], dir_id: u32) -> &'a [u8] {
+    let i = dir_id as usize;
+    let start = dir_str_offsets[i] as usize;
+    let end = dir_str_offsets[i + 1] as usize;
+    &dir_arena[start..end]
 }
 
 impl IndexStore {
     pub fn empty() -> Self {
         Self {
-            dirs: Vec::new(),
+            dir_arena: Vec::new(),
+            dir_str_offsets: vec![0],
+            dir_sorted_ids: Vec::new(),
             dir_metas: Vec::new(),
             saved_at_sec: 0,
             config_matches_snapshot: false,
-            dir_by_path: FxHashMap::default(),
             dir_offsets: vec![0],
             dir_docs: Vec::new(),
             unique_names: Vec::new(),
@@ -393,26 +440,39 @@ impl IndexStore {
     /// 供 Snapshot V3 直接组装已构建完成的 `IndexStore`（零哈希去重、零拼音重算、零排序）。
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn from_snapshot_v3(
-        dirs: Vec<Arc<str>>,
-        dir_metas: Vec<DirMeta>,
-        dir_by_path: FxHashMap<Arc<str>, u32>,
-        dir_offsets: Vec<u32>,
-        dir_docs: Vec<u32>,
-        unique_names: Vec<UniqueName>,
-        lower_arena: Vec<u8>,
-        orig_arena: Vec<u8>,
-        pinyin_arena: Vec<u8>,
-        entries: Vec<CompactEntry>,
-        metas: Vec<MetaCell>,
+        mut dir_arena: Vec<u8>,
+        mut dir_str_offsets: Vec<u32>,
+        mut dir_metas: Vec<DirMeta>,
+        mut dir_offsets: Vec<u32>,
+        mut dir_docs: Vec<u32>,
+        mut unique_names: Vec<UniqueName>,
+        mut lower_arena: Vec<u8>,
+        mut orig_arena: Vec<u8>,
+        mut pinyin_arena: Vec<u8>,
+        mut entries: Vec<CompactEntry>,
+        mut metas: Vec<MetaCell>,
         saved_at_sec: i64,
         config_matches_snapshot: bool,
     ) -> Self {
+        dir_arena.shrink_to_fit();
+        dir_str_offsets.shrink_to_fit();
+        dir_metas.shrink_to_fit();
+        dir_offsets.shrink_to_fit();
+        dir_docs.shrink_to_fit();
+        unique_names.shrink_to_fit();
+        lower_arena.shrink_to_fit();
+        orig_arena.shrink_to_fit();
+        pinyin_arena.shrink_to_fit();
+        entries.shrink_to_fit();
+        metas.shrink_to_fit();
+        let dir_sorted_ids = build_dir_sorted_ids(&dir_arena, &dir_str_offsets);
         Self {
-            dirs,
+            dir_arena,
+            dir_str_offsets,
+            dir_sorted_ids,
             dir_metas,
             saved_at_sec,
             config_matches_snapshot,
-            dir_by_path,
             dir_offsets,
             dir_docs,
             unique_names,
@@ -480,7 +540,10 @@ impl IndexStore {
     /// 估算 `IndexStore` 核心向量/字节池占用的堆内存（用于性能与内存回归测试）。
     #[cfg(test)]
     pub fn approx_heap_bytes(&self) -> usize {
-        self.dirs.capacity() * std::mem::size_of::<Arc<str>>()
+        self.dir_arena.capacity()
+            + self.dir_str_offsets.capacity() * std::mem::size_of::<u32>()
+            + self.dir_sorted_ids.capacity() * std::mem::size_of::<u32>()
+            + self.dir_metas.capacity() * std::mem::size_of::<DirMeta>()
             + self.dir_offsets.capacity() * std::mem::size_of::<u32>()
             + self.dir_docs.capacity() * std::mem::size_of::<u32>()
             + self.unique_names.capacity() * std::mem::size_of::<UniqueName>()
@@ -503,12 +566,14 @@ impl IndexStore {
 
     #[inline]
     pub fn dir_count(&self) -> usize {
-        self.dirs.len()
+        self.dir_str_offsets.len().saturating_sub(1)
     }
 
     #[inline]
     pub fn dir_path(&self, dir_id: u32) -> &str {
-        self.dirs[dir_id as usize].as_ref()
+        let slice = dir_slice(&self.dir_arena, &self.dir_str_offsets, dir_id);
+        // SAFETY: 写入 `dir_arena` 时只从合法 `&str` 写入。
+        unsafe { std::str::from_utf8_unchecked(slice) }
     }
 
     /// 返回目录 `dir_id` 下的全部 `doc_id` 切片。
@@ -568,10 +633,14 @@ impl IndexStore {
         iter_a.cmp(iter_b)
     }
 
-    /// 按目录路径查找 `dir_id`。
+    /// 按目录路径查找 `dir_id`（在有序 `dir_sorted_ids` 上二分查找，省去整个目录 HashMap）。
     #[inline]
     pub fn dir_id_of(&self, dir_path: &str) -> Option<u32> {
-        self.dir_by_path.get(dir_path).copied()
+        let needle = dir_path.as_bytes();
+        self.dir_sorted_ids
+            .binary_search_by(|&id| dir_slice(&self.dir_arena, &self.dir_str_offsets, id).cmp(needle))
+            .ok()
+            .map(|pos| self.dir_sorted_ids[pos])
     }
 
     /// 按完整路径查找 `doc_id`：先查 `dir_by_path`（仅几千目录），再在已排序的单目录切片上二分查找 O(log K)。
@@ -962,8 +1031,26 @@ impl IndexBuilder {
             );
         }
 
-        self.dirs.shrink_to_fit();
-        self.dir_by_path.shrink_to_fit();
+        // 将临时 `Vec<Arc<str>>` 目录表压平为连续 `dir_arena` + `dir_str_offsets`，并释放 `dir_by_path`。
+        let total_dir_bytes: usize = self.dirs.iter().map(|d| d.len()).sum();
+        let mut dir_arena = Vec::with_capacity(total_dir_bytes);
+        let mut dir_str_offsets = Vec::with_capacity(self.dirs.len() + 1);
+        dir_str_offsets.push(0);
+        for d in &self.dirs {
+            dir_arena.extend_from_slice(d.as_bytes());
+            dir_str_offsets.push(dir_arena.len() as u32);
+        }
+        drop(self.dirs);
+        drop(self.dir_by_path);
+
+        dir_arena.shrink_to_fit();
+        dir_str_offsets.shrink_to_fit();
+        let dir_sorted_ids = build_dir_sorted_ids(&dir_arena, &dir_str_offsets);
+
+        let mut dir_offsets = dir_offsets;
+        let mut dir_docs = dir_docs;
+        dir_offsets.shrink_to_fit();
+        dir_docs.shrink_to_fit();
         self.unique_names.shrink_to_fit();
         self.lower_arena.shrink_to_fit();
         self.orig_arena.shrink_to_fit();
@@ -971,18 +1058,20 @@ impl IndexBuilder {
         self.entries.shrink_to_fit();
         self.metas.shrink_to_fit();
 
-        let dir_metas: Vec<DirMeta> = self
+        let mut dir_metas: Vec<DirMeta> = self
             .dir_metas
             .into_iter()
             .map(|(m, c)| DirMeta::new(m, c))
             .collect();
+        dir_metas.shrink_to_fit();
 
         IndexStore {
-            dirs: self.dirs,
+            dir_arena,
+            dir_str_offsets,
+            dir_sorted_ids,
             dir_metas,
             saved_at_sec: 0,
             config_matches_snapshot: false,
-            dir_by_path: self.dir_by_path,
             dir_offsets,
             dir_docs,
             unique_names: self.unique_names,

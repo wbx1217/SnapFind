@@ -1,19 +1,16 @@
 import { KeyCode } from '@kit.InputKit';
 import { AppColor, AppRadius } from '../common/theme/AppTheme';
-import {
-  formatSingleKeyLabel,
-  isMetaKey,
-  isModifierKey,
-  normalizeModifierKey,
-  validateHotkeySpec
-} from '../domain/QuickLauncherPolicy';
+import { HotkeyRecorder, RECORDER_HINT, RecorderKeyInput, RecorderOutcome } from '../domain/HotkeyRecorder';
+import { HOTKEY_PRESETS, HotkeySpec } from '../domain/QuickLauncherPolicy';
 import { QuickLauncherCoordinator } from '../data/service/QuickLauncherCoordinator';
 
 const RECORDER_FOCUS_ID: string = 'hotkey_recorder_anchor';
+/** 刚进入录制的短暂宽限：避免点击「录制」瞬间的焦点切换被误判为失焦取消。 */
+const BLUR_GRACE_MS: number = 350;
 
 /**
  * 闪搜偏好设置抽屉（纯 ArkUI V2）：
- * - 全局热键一键录制与实时系统冲突校验；
+ * - 快速搜索热键：「常用组合」一键切换（保证任何环境都能改）+「录制」自定义；
  * - 「关闭主窗口隐藏到托盘」开关。
  */
 @ComponentV2
@@ -25,14 +22,19 @@ export struct LauncherSettingsSheet {
   @Local usingCustom: boolean = QuickLauncherCoordinator.isUsingCustomHotkey();
   @Local closeToTray: boolean = QuickLauncherCoordinator.isCloseToTrayEnabled();
   @Local recording: boolean = false;
-  @Local liveHint: string = '';
+  @Local liveHint: string = RECORDER_HINT;
   @Local feedbackText: string = '';
   @Local feedbackIsError: boolean = false;
 
-  private heldModifiers: Set<number> = new Set<number>();
+  private recorder: HotkeyRecorder = new HotkeyRecorder();
+  private recordStartAt: number = 0;
 
   aboutToAppear(): void {
     this.syncFromCoordinator();
+  }
+
+  aboutToDisappear(): void {
+    this.cancelRecording(true);
   }
 
   private syncFromCoordinator(): void {
@@ -43,84 +45,95 @@ export struct LauncherSettingsSheet {
 
   private startRecording(): void {
     this.recording = true;
-    this.heldModifiers.clear();
-    this.liveHint = '请按下组合键（如 Alt + Q）';
+    this.recordStartAt = Date.now();
+    this.recorder.reset();
+    this.liveHint = RECORDER_HINT;
     this.feedbackText = '';
     this.feedbackIsError = false;
+    // 录制期间暂挂当前全局热键，避免按下原热键时被系统抢先消费
+    QuickLauncherCoordinator.pauseHotkeyForRecording();
     setTimeout(() => {
       try {
         this.getUIContext().getFocusController().requestFocus(RECORDER_FOCUS_ID);
       } catch (_err) {
         // ignore
       }
-    }, 24);
+    }, 30);
   }
 
-  private cancelRecording(): void {
+  /** 结束录制；resumeHotkey 为 true 时恢复被暂挂的全局热键（取消/失焦/离开页面）。 */
+  private cancelRecording(resumeHotkey: boolean): void {
+    if (!this.recording) {
+      return;
+    }
     this.recording = false;
-    this.heldModifiers.clear();
-    this.liveHint = '';
+    this.recorder.reset();
+    this.liveHint = RECORDER_HINT;
+    if (resumeHotkey) {
+      QuickLauncherCoordinator.resumeHotkeyAfterRecording().then(() => {
+        this.syncFromCoordinator();
+      });
+    }
+  }
+
+  private readModifier(event: KeyEvent, name: string): boolean {
+    try {
+      if (event.getModifierKeyState !== undefined) {
+        return event.getModifierKeyState([name]);
+      }
+    } catch (_err) {
+      // ignore
+    }
+    return false;
   }
 
   private handleRecorderKey(event: KeyEvent): void {
     if (!this.recording) {
       return;
     }
-    const code = event.keyCode;
-    const normalizedMod = normalizeModifierKey(code);
-
-    if (normalizedMod !== null) {
-      if (event.type === KeyType.Down) {
-        this.heldModifiers.add(normalizedMod);
-      } else {
-        this.heldModifiers.delete(normalizedMod);
-      }
-      const preview: string[] = [];
-      this.heldModifiers.forEach((m: number) => preview.push(formatSingleKeyLabel(m)));
-      this.liveHint = preview.length > 0 ? `${preview.join(' + ')} + …` : '请按下组合键（如 Alt + Q）';
+    const input: RecorderKeyInput = {
+      keyCode: event.keyCode,
+      isDown: event.type === KeyType.Down,
+      ctrl: this.readModifier(event, 'Ctrl'),
+      alt: this.readModifier(event, 'Alt'),
+      shift: this.readModifier(event, 'Shift')
+    };
+    const out: RecorderOutcome = this.recorder.feed(input);
+    if (out.kind === 'ignored') {
       return;
     }
-
-    if (event.type !== KeyType.Down) {
-      return;
-    }
-
-    if (code === KeyCode.KEYCODE_ESCAPE) {
-      this.cancelRecording();
-      event.stopPropagation();
-      return;
-    }
-
-    if (isModifierKey(code) || isMetaKey(code)) {
-      return;
-    }
-
-    const preKeys: number[] = [];
-    this.heldModifiers.forEach((m: number) => preKeys.push(m));
-    const validation = validateHotkeySpec(preKeys, code);
-    if (!validation.ok || !validation.spec) {
-      this.feedbackIsError = true;
-      this.feedbackText = validation.reason ? validation.reason : '不支持的组合键';
-      return;
-    }
-
-    const spec = validation.spec;
-    this.cancelRecording();
-    QuickLauncherCoordinator.updateCustomHotkey(spec).then((res) => {
-      this.syncFromCoordinator();
-      if (res.ok) {
-        this.feedbackIsError = false;
-        this.feedbackText = `已生效：${spec.label}`;
-      } else {
-        this.feedbackIsError = true;
-        this.feedbackText = res.errorMessage ? res.errorMessage : '热键注册失败';
-      }
-    });
     event.stopPropagation();
+    if (out.kind === 'preview') {
+      this.liveHint = out.label;
+    } else if (out.kind === 'cancelled') {
+      this.cancelRecording(true);
+    } else if (out.kind === 'rejected') {
+      this.feedbackIsError = true;
+      this.feedbackText = out.reason;
+    } else if (out.kind === 'captured' && out.spec !== null) {
+      this.cancelRecording(false);
+      this.applySpec(out.spec);
+    }
+  }
+
+  /** 应用一个热键（录制结果或常用组合）。失败时回滚并恢复原热键，保证全局热键永不丢失。 */
+  private async applySpec(spec: HotkeySpec): Promise<void> {
+    const res = await QuickLauncherCoordinator.updateCustomHotkey(spec);
+    if (!res.ok) {
+      await QuickLauncherCoordinator.resumeHotkeyAfterRecording();
+    }
+    this.syncFromCoordinator();
+    if (res.ok) {
+      this.feedbackIsError = false;
+      this.feedbackText = `已生效：${spec.label}`;
+    } else {
+      this.feedbackIsError = true;
+      this.feedbackText = res.errorMessage ? res.errorMessage : '热键注册失败，已保留原热键';
+    }
   }
 
   private async handleResetHotkey(): Promise<void> {
-    this.cancelRecording();
+    this.cancelRecording(false);
     const res = await QuickLauncherCoordinator.resetDefaultHotkey();
     this.syncFromCoordinator();
     if (res.ok && res.activeSpec) {
@@ -151,7 +164,7 @@ export struct LauncherSettingsSheet {
         .borderRadius(8)
         .hoverEffect(HoverEffect.Highlight)
         .onClick(() => {
-          this.cancelRecording();
+          this.cancelRecording(true);
           this.onClose();
         })
       }
@@ -164,7 +177,7 @@ export struct LauncherSettingsSheet {
 
       Column({ space: 22 }) {
         // 全局快速搜索热键
-        Column({ space: 10 }) {
+        Column({ space: 12 }) {
           Text('快速搜索热键')
             .fontSize(13)
             .fontWeight(FontWeight.Medium)
@@ -175,6 +188,7 @@ export struct LauncherSettingsSheet {
             .fontColor(AppColor.textSecondary)
             .lineHeight(18)
 
+          // 当前热键 + 录制
           Row({ space: 10 }) {
             Row() {
               Text(this.recording ? this.liveHint : this.activeHotkeyLabel)
@@ -184,6 +198,7 @@ export struct LauncherSettingsSheet {
             }
             .id(RECORDER_FOCUS_ID)
             .focusable(true)
+            .focusOnTouch(true)
             .layoutWeight(1)
             .height(36)
             .padding({ left: 12, right: 12 })
@@ -195,10 +210,13 @@ export struct LauncherSettingsSheet {
             })
             .alignItems(VerticalAlign.Center)
             .onClick(() => {
-              if (this.recording) {
-                this.cancelRecording();
-              } else {
+              if (!this.recording) {
                 this.startRecording();
+              }
+            })
+            .onBlur(() => {
+              if (this.recording && Date.now() - this.recordStartAt > BLUR_GRACE_MS) {
+                this.cancelRecording(true);
               }
             })
             .onKeyEvent((event: KeyEvent) => {
@@ -214,11 +232,35 @@ export struct LauncherSettingsSheet {
               .borderRadius(AppRadius.field)
               .onClick(() => {
                 if (this.recording) {
-                  this.cancelRecording();
+                  this.cancelRecording(true);
                 } else {
                   this.startRecording();
                 }
               })
+          }
+          .width('100%')
+
+          // 常用组合：录制不可用时的可靠兜底
+          Text('常用组合')
+            .fontSize(12)
+            .fontColor(AppColor.textTertiary)
+          Flex({ wrap: FlexWrap.Wrap }) {
+            ForEach(HOTKEY_PRESETS, (preset: HotkeySpec) => {
+              Text(preset.label)
+                .fontSize(12)
+                .fontWeight(this.activeHotkeyLabel === preset.label ? FontWeight.Medium : FontWeight.Normal)
+                .fontColor(this.activeHotkeyLabel === preset.label ? AppColor.textEmphasize : AppColor.textSecondary)
+                .padding({ left: 11, right: 11, top: 6, bottom: 6 })
+                .margin({ right: 8, bottom: 8 })
+                .borderRadius(AppRadius.pill)
+                .backgroundColor(this.activeHotkeyLabel === preset.label ? AppColor.rowSelected : AppColor.rowHover)
+                .hoverEffect(HoverEffect.Highlight)
+                .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+                .onClick(() => {
+                  this.cancelRecording(false);
+                  this.applySpec(preset);
+                })
+            }, (preset: HotkeySpec) => preset.label)
           }
           .width('100%')
 
@@ -279,8 +321,12 @@ export struct LauncherSettingsSheet {
     }
     .width(this.sheetWidth)
     .height('100%')
+    .focusable(true)
     .backgroundBlurStyle(BlurStyle.COMPONENT_ULTRA_THICK)
     .border({ width: { left: 0.5 }, color: AppColor.divider })
     .shadow({ radius: 24, color: AppColor.sheetShadow, offsetX: -4, offsetY: 0 })
+    .onKeyEvent((event: KeyEvent) => {
+      this.handleRecorderKey(event);
+    })
   }
 }

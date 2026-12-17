@@ -14,7 +14,6 @@ import {
 } from '../common/constants/SearchKinds';
 import { PreferenceStore } from '../data/repository/PreferenceStore';
 import { SearchRepository } from '../data/repository/SearchRepository';
-import { SoundFeedbackService } from '../data/service/SoundFeedbackService';
 import { RootWatcherService } from '../data/service/RootWatcherService';
 import { ResultItem } from '../data/model/ResultItem';
 import { SearchSeqGate } from '../domain/SearchSeqGate';
@@ -182,8 +181,6 @@ export class SearchViewModel {
   private authInFlight: Promise<boolean> | null = null;
   /** 最近一次搜索的原始命中集（上限 MAX_RESULTS），切换显示条数时直接切片，免跨 NAPI 重查。 */
   private lastRawHits: SearchHit[] = [];
-  /** 扫描完成时的轻柔提示音服务。 */
-  private soundFeedback: SoundFeedbackService | null = null;
   /** 异步搜索序号门禁（Stale-while-revalidate）。 */
   private searchGate: SearchSeqGate = new SearchSeqGate();
   /** 顶层高频目录浅层监听器。 */
@@ -195,7 +192,6 @@ export class SearchViewModel {
     // 清掉也只是下次启动慢一点，语义正好对得上。
     this.cacheDir = context.cacheDir;
     this.filesDir = context.filesDir;
-    this.soundFeedback = new SoundFeedbackService(context);
     this.rootWatcher = new RootWatcherService(() => {
       if (!this.destroyed) {
         this.doSearch(false);
@@ -288,10 +284,6 @@ export class SearchViewModel {
     if (this.pendingBgRefreshTimer >= 0) {
       clearTimeout(this.pendingBgRefreshTimer);
       this.pendingBgRefreshTimer = -1;
-    }
-    if (this.soundFeedback !== null) {
-      this.soundFeedback.release();
-      this.soundFeedback = null;
     }
     if (this.rootWatcher !== null) {
       this.rootWatcher.stopAll();
@@ -731,13 +723,6 @@ export class SearchViewModel {
       return true;
     }
     return this.authorizeRoot();
-  }
-
-  /** 触发扫描完成轻柔提示音（由状态胶囊在「扫描完成 + 绿色打勾」出现瞬间同步调用，保证音画零偏差）。 */
-  playScanDoneSound(): void {
-    if (this.soundFeedback !== null) {
-      this.soundFeedback.playScanDone();
-    }
   }
 
   /**

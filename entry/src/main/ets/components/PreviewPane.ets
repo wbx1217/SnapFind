@@ -226,10 +226,6 @@ export struct PreviewPane {
               .alignItems(HorizontalAlign.Center)
               .padding({ top: AppSpace.xs, bottom: AppSpace.xs })
 
-              Divider()
-                .strokeWidth(0.5)
-                .color(AppColor.divider)
-
               // 苹果 Finder 简介风格纯平属性列表（无灰底卡片嵌套，仅以发丝线自然分隔）
               Column() {
                 this.metaRow('类型', this.extLabelOf(this.item))

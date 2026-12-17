@@ -16,6 +16,7 @@ export const KEY_ALT_RIGHT: number = 2046;
 export const KEY_SHIFT_LEFT: number = 2047;
 export const KEY_SHIFT_RIGHT: number = 2048;
 export const KEY_SPACE: number = 2050;
+export const KEY_ESCAPE: number = 2070;
 export const KEY_CTRL_LEFT: number = 2072;
 export const KEY_CTRL_RIGHT: number = 2073;
 export const KEY_META_LEFT: number = 2076;
@@ -117,6 +118,11 @@ export function formatHotkeyLabel(preKeys: number[], finalKey: number): string {
   return parts.join(' + ');
 }
 
+/** 普通输入键（字母/数字/空格）：只配 Shift 作为全局热键会劫持系统级大写输入。 */
+function isTypingKey(code: number): boolean {
+  return (code >= KEY_A && code <= KEY_Z) || (code >= KEY_0 && code <= KEY_9) || code === KEY_SPACE;
+}
+
 export function validateHotkeySpec(preKeys: number[], finalKey: number): HotkeyValidationResult {
   if (!Number.isInteger(finalKey) || finalKey <= 0) {
     return { ok: false, reason: '请按下有效的快捷键主键' };
@@ -134,6 +140,9 @@ export function validateHotkeySpec(preKeys: number[], finalKey: number): HotkeyV
   if (canonical.length > 4) {
     return { ok: false, reason: '最多支持 4 个修饰键' };
   }
+  if (canonical.length === 1 && canonical[0] === KEY_SHIFT_LEFT && isTypingKey(finalKey)) {
+    return { ok: false, reason: '仅 Shift 会与日常输入冲突，请加上 Ctrl 或 Alt' };
+  }
   const spec: HotkeySpec = {
     preKeys: canonical,
     finalKey,
@@ -146,6 +155,15 @@ export const DEFAULT_HOTKEY_CANDIDATES: HotkeySpec[] = [
   { preKeys: [KEY_ALT_LEFT], finalKey: KEY_SPACE, label: 'Alt + Space' },
   { preKeys: [KEY_ALT_LEFT], finalKey: KEY_Q, label: 'Alt + Q' },
   { preKeys: [KEY_CTRL_LEFT, KEY_ALT_LEFT], finalKey: KEY_Q, label: 'Ctrl + Alt + Q' }
+];
+
+/** 设置页「常用组合」一键切换：录制不可用（如模拟器）时的兜底入口。 */
+export const HOTKEY_PRESETS: HotkeySpec[] = [
+  { preKeys: [KEY_ALT_LEFT], finalKey: KEY_SPACE, label: 'Alt + Space' },
+  { preKeys: [KEY_ALT_LEFT], finalKey: KEY_Q, label: 'Alt + Q' },
+  { preKeys: [KEY_CTRL_LEFT, KEY_ALT_LEFT], finalKey: KEY_Q, label: 'Ctrl + Alt + Q' },
+  { preKeys: [KEY_CTRL_LEFT, KEY_ALT_LEFT], finalKey: KEY_SPACE, label: 'Ctrl + Alt + Space' },
+  { preKeys: [KEY_CTRL_LEFT, KEY_SHIFT_LEFT], finalKey: KEY_SPACE, label: 'Ctrl + Shift + Space' }
 ];
 
 export function hotkeysConflict(a: RawHotkey, b: RawHotkey): boolean {

@@ -477,10 +477,8 @@ fn build_tree(store: &IndexStore, roots: &[String], overlay: Option<&Overlay>) -
         .iter()
         .filter(|root| {
             store.dir_id_of(root).is_some()
-                || store
-                    .dirs
-                    .iter()
-                    .any(|dir| is_same_or_under(dir.as_ref(), root))
+                || (0..store.dir_count())
+                    .any(|d| is_same_or_under(store.dir_path(d as u32), root))
         })
         .cloned()
         .collect();

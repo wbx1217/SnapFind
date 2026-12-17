@@ -56,6 +56,14 @@ export default class QuickSearchAbility extends UIAbility {
         hilog.warn(LOG_DOMAIN, TAG, 'setWindowDecorVisible failed: %{public}d', e.code);
       }
 
+      // 参照 Spotlight / Raycast 范式隐藏全部系统三键（通过 Esc / 失焦 / 热键收起，避免与输入框清空按钮冲突）
+      try {
+        win.setWindowTitleButtonVisible(false, false, false);
+      } catch (err) {
+        const e = err as BusinessError;
+        hilog.warn(LOG_DOMAIN, TAG, 'setWindowTitleButtonVisible failed: %{public}d', e.code);
+      }
+
       try {
         win.setWindowBackgroundColor('#00000000');
       } catch (err) {

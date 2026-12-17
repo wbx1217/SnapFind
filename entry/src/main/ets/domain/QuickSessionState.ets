@@ -15,10 +15,10 @@ export interface HandoffPayload {
 }
 
 export const QUICK_MAX_HITS: number = 7;
-export const QUICK_WINDOW_WIDTH_VP: number = 640;
+export const QUICK_WINDOW_WIDTH_VP: number = 560;
 export const QUICK_REMEMBER_WINDOW_MS: number = 10_000;
 
-export const QUICK_HEIGHT_ZERO_VP: number = 60;
+export const QUICK_HEIGHT_ZERO_VP: number = 56;
 const QUICK_SCOPE_BAR_VP: number = 36;
 const QUICK_EMPTY_BODY_VP: number = 68;
 const QUICK_SIMILAR_BANNER_VP: number = 26;

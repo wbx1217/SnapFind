@@ -124,6 +124,12 @@ struct Index {
     this.vm.onStatus(this.statusListener);
     QuickLauncherCoordinator.setMainCallbacks(
       (payload: HandoffPayload) => {
+        // 移交回主窗时自动收起所有抽屉与弹层，确保用户第一时间看到搜索结果
+        this.showScopeSheet = false;
+        this.showHelpSheet = false;
+        this.showSettingsSheet = false;
+        this.showQuickActions = false;
+        this.closeDeleteDialog();
         this.viewMode = 0;
         this.vm.applyHandoff(payload);
         setTimeout(() => {
@@ -1502,8 +1508,8 @@ struct Index {
               TextInput({
                 text: this.vm.query,
                 placeholder: this.viewMode === 1
-                  ? '在空间分布中筛选…'
-                  : '搜索文件名、拼音或目录…',
+                  ? '在空间分布中筛选文件…'
+                  : '搜索文件名，支持拼音、分词与模糊匹配',
                 controller: this.searchController,
               })
                 .id(MAIN_SEARCH_ID)
@@ -1597,9 +1603,7 @@ struct Index {
                 }
                 return ok;
               },
-              onDoneReveal: () => {
-                this.vm.playScanDoneSound();
-              },
+              onDoneReveal: () => {},
             })
 
             // 右侧详情栏开关（列表模式控制 PreviewPane，空间分布模式控制 TreemapInspector）
