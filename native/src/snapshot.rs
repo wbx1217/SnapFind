@@ -366,13 +366,16 @@ fn open_and_validate_ro(ro_path: PathBuf, expected_ro_id: u64) -> Option<Validat
     }
 
     let mut table = [(0usize, 0usize); SECTION_COUNT];
+    let mut prev_end = align8(RO_HEADER_LEN);
     for i in 0..SECTION_COUNT {
         let base = 48 + i * 16;
         let off = usize::try_from(u64::from_le_bytes(bytes[base..base + 8].try_into().ok()?)).ok()?;
         let len = usize::try_from(u64::from_le_bytes(bytes[base + 8..base + 16].try_into().ok()?)).ok()?;
-        if off < RO_HEADER_LEN || off % 8 != 0 || off.checked_add(len)? > t_start {
+        let end = off.checked_add(len)?;
+        if off < prev_end || off % 8 != 0 || end > t_start {
             return None;
         }
+        prev_end = align8(end);
         table[i] = (off, len);
     }
 
@@ -387,10 +390,11 @@ fn open_and_validate_ro(ro_path: PathBuf, expected_ro_id: u64) -> Option<Validat
     let pinyin_arena = RoBytes::from_mapped(Arc::clone(&guard), table[8].0, table[8].1)?;
     let entries = RoSlice::<CompactEntry>::from_mapped(Arc::clone(&guard), table[9].0, table[9].1)?;
 
-    // 关键结构计数与端点一致性校验（O(1)）
-    if dir_str_offsets.len() != dir_count + 1
+    // 关键结构计数与端点一致性校验（O(1)，防整数溢出）
+    let dir_offsets_expected = dir_count.checked_add(1)?;
+    if dir_str_offsets.len() != dir_offsets_expected
         || dir_sorted_ids.len() != dir_count
-        || dir_offsets.len() != dir_count + 1
+        || dir_offsets.len() != dir_offsets_expected
         || dir_docs.len() != entry_count
         || unique_names.len() != unique_count
         || entries.len() != entry_count

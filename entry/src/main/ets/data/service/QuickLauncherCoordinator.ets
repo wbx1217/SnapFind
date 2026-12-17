@@ -34,6 +34,7 @@ export class QuickLauncherCoordinator {
   private static quickContext: common.UIAbilityContext | null = null;
   private static quickWindow: window.Window | null = null;
   private static quickVisible: boolean = false;
+  private static mainHiddenInTray: boolean = false;
   private static closeToTray: boolean = true;
   private static customHotkey: HotkeySpec | null = null;
   private static lastHeightVp: number = QUICK_HEIGHT_ZERO_VP;
@@ -302,10 +303,13 @@ export class QuickLauncherCoordinator {
           QuickLauncherCoordinator.quickWindow.minimize().catch(() => {});
         }
       });
-      return;
-    }
-    if (QuickLauncherCoordinator.quickWindow) {
+    } else if (QuickLauncherCoordinator.quickWindow) {
       QuickLauncherCoordinator.quickWindow.minimize().catch(() => {});
+    }
+
+    // 主窗仍在托盘隐藏时，收起快速搜索窗后重新预约 15 秒闲置内存回收
+    if (QuickLauncherCoordinator.mainHiddenInTray) {
+      QuickLauncherCoordinator.scheduleIdleTrim();
     }
   }
 
@@ -351,6 +355,8 @@ export class QuickLauncherCoordinator {
   }
 
   static openMainWindow(): void {
+    QuickLauncherCoordinator.mainHiddenInTray = false;
+    QuickLauncherCoordinator.cancelIdleTrim();
     const ctx = QuickLauncherCoordinator.mainContext;
     if (!ctx) {
       return;
@@ -368,6 +374,7 @@ export class QuickLauncherCoordinator {
   }
 
   static hideMainToTray(): void {
+    QuickLauncherCoordinator.mainHiddenInTray = true;
     QuickLauncherCoordinator.scheduleIdleTrim();
     const ctx = QuickLauncherCoordinator.mainContext;
     if (ctx) {

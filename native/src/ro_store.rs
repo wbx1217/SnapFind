@@ -107,7 +107,7 @@ impl MmapGuard {
         }
     }
 
-    #[cfg(test)]
+    /// 标记底层文件在所有只读引用释放后自动删除。
     pub fn mark_delete_on_drop(&self) {
         self.delete_on_drop.store(true, Ordering::Release);
     }

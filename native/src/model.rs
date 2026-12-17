@@ -437,6 +437,11 @@ impl IndexStore {
         self.ro_id
     }
 
+    #[inline]
+    pub(crate) fn mmap_guard_cloned(&self) -> Option<Arc<MmapGuard>> {
+        self.mmap_guard.as_ref().map(Arc::clone)
+    }
+
     #[cfg(test)]
     #[inline]
     pub(crate) fn mmap_guard(&self) -> Option<&Arc<MmapGuard>> {

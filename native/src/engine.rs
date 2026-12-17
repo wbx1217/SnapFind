@@ -356,9 +356,13 @@ impl SearchEngine {
                 self.saved_config_hash.store(hash, Ordering::Release);
                 if let Some(mapped) = maybe_mapped {
                     let new_ro_id = mapped.ro_id();
+                    let guard_ref = mapped.mmap_guard_cloned();
                     let swapped = self.index.swap_mapped_store(&store.metas, mapped);
                     if swapped {
                         snapshot::cleanup_stale_files(&path, new_ro_id);
+                    } else if let Some(g) = guard_ref {
+                        // 落盘期间已有更新一代提交：标记本次过期的 .ro 文件在释放后自动清理
+                        g.mark_delete_on_drop();
                     }
                     crate::log_info!(
                         "snapshot v4 saved {} entries in {}ms (mapped_swap={})",
