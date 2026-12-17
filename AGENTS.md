@@ -1,4 +1,4 @@
-# SnapFind (`fileSearch_ohos`) — Agent Navigation
+模拟器测试冷启动的时候,扫描完成# SnapFind (`fileSearch_ohos`) — Agent Navigation
 
 Git root is `fileSearch_ohos/` (not the outer workspace folder).
 
