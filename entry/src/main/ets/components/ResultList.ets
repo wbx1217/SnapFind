@@ -29,11 +29,16 @@ export struct ResultList {
 
   @Local hoveredIndex: number = -1;
   @Local contextMenuPath: string = '';
+  private scrollResetTimer: number = -1;
 
-  @Monitor('scrollResetToken')
-  onScrollReset(): void {
-    this.hoveredIndex = -1;
-    this.contextMenuPath = '';
+  aboutToDisappear(): void {
+    if (this.scrollResetTimer >= 0) {
+      clearTimeout(this.scrollResetTimer);
+      this.scrollResetTimer = -1;
+    }
+  }
+
+  private scrollListsToTop(): void {
     try {
       this.listScroller.scrollToIndex(0);
     } catch (err) {
@@ -47,6 +52,21 @@ export struct ResultList {
       const e = err as BusinessError;
       hilog.debug(LOG_DOMAIN, LOG_TAG, `similar scroll reset skipped: ${e.code}`);
     }
+  }
+
+  @Monitor('scrollResetToken')
+  onScrollReset(): void {
+    this.hoveredIndex = -1;
+    this.contextMenuPath = '';
+    this.scrollListsToTop();
+    // 延迟一帧再置顶一次：确保 Repeat 完成新数组布局后视口稳稳回到第 0 项，不会停在旧锚点。
+    if (this.scrollResetTimer >= 0) {
+      clearTimeout(this.scrollResetTimer);
+    }
+    this.scrollResetTimer = setTimeout((): void => {
+      this.scrollResetTimer = -1;
+      this.scrollListsToTop();
+    }, 16) as number;
     // 列表已在 index 0 时 scrollToIndex(0) 不会触发 onScrollIndex，这里主动水合新首屏。
     this.vm.hydrateVisible(0, VISIBLE_GUESS);
     this.vm.hydrateSimilarVisible(0, VISIBLE_GUESS);
@@ -416,7 +436,6 @@ export struct ResultList {
           .width('100%')
           .layoutWeight(1)
           .padding({ top: 4, bottom: 4 })
-          .maintainVisibleContentPosition(true)
           .onHover((isHover: boolean) => {
             if (!isHover) {
               this.hoveredIndex = -1;
@@ -436,7 +455,7 @@ export struct ResultList {
             Divider().strokeWidth(0.5).color(AppColor.divider)
             Row({ space: 8 }) {
               SymbolGlyph(
-                !this.isSimilarHeaderInteractive()
+                !this.isSimilarHeaderInteractive() || (this.vm.similarState === 'collapsed' && this.vm.similarCheckedEmpty)
                   ? $r('sys.symbol.info_circle')
                   : (this.vm.similarState === 'expanded'
                     ? $r('sys.symbol.chevron_down')
@@ -445,11 +464,15 @@ export struct ResultList {
                 .fontSize(13)
                 .fontColor([AppColor.iconSecondary])
               Text(
-                this.vm.similarState === 'auto_fallback'
-                  ? `未找到完全匹配，以下为相似结果（${this.vm.similarHits.length} 项）`
-                  : (this.vm.similarState === 'expanded'
-                    ? `相似结果（${this.vm.similarHits.length} 项）`
-                    : '相似结果（点击或按回车展开）')
+                this.vm.similarLoading
+                  ? '正在查找相似结果…'
+                  : (this.vm.similarState === 'auto_fallback'
+                    ? `未找到完全匹配，以下为相似结果（${this.vm.similarHits.length} 项）`
+                    : (this.vm.similarState === 'expanded'
+                      ? `相似结果（${this.vm.similarHits.length} 项）`
+                      : (this.vm.similarCheckedEmpty
+                        ? '暂无更多相似结果'
+                        : '相似结果（点击或按回车展开）')))
               )
                 .fontSize(AppText.caption)
                 .fontColor(AppColor.textSecondary)

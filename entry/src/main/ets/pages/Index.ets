@@ -18,7 +18,6 @@ import { Breadcrumb, buildBreadcrumbs, parentPathOf } from '../domain/TreemapVie
 import { DirectoryScopeSheet } from '../components/DirectoryScopeSheet';
 import { HelpGuideSheet } from '../components/HelpGuideSheet';
 import { LauncherSettingsSheet } from '../components/LauncherSettingsSheet';
-import { IndexStatusPill } from '../components/IndexStatusPill';
 import { PreviewPane } from '../components/PreviewPane';
 import { ResultList } from '../components/ResultList';
 import { SearchFilterBar } from '../components/SearchFilterBar';
@@ -537,6 +536,8 @@ struct Index {
       this.treemapVm.onWindowWidthChanged(this.windowWidth);
     } else {
       this.treemapVm.setActive(false);
+      // 离开空间分布模式后立即释放 Rust 侧聚合树缓存与 mmap 干净页，避免内存长期停在高位。
+      SearchRepository.trimMemory();
     }
   }
 
@@ -1557,6 +1558,19 @@ struct Index {
       onTreemapRoot: (path: string) => {
         this.treemapRootChanged(path);
       },
+      onRescan: (): boolean => {
+        const ok: boolean = this.vm.rescan();
+        if (!ok) {
+          // 仅真实失败给失败提示；节流给中性提示；扫描中/校准中/未授权/空范围不打扰。
+          const reason: string = this.vm.rescanBlockedReason;
+          if (reason === 'failed') {
+            this.showToast('刷新触发失败，请稍后重试');
+          } else if (reason === 'throttled') {
+            this.showToast('刷新太频繁，请稍后再试');
+          }
+        }
+        return ok;
+      },
     })
   }
 
@@ -1950,7 +1964,6 @@ struct Index {
                   }
                   this.searchInputFocused = true;
                   this.showRecentSearches = true;
-                  this.vm.refreshWatchedRoots();
                 })
                 .onBlur(() => {
                   this.searchInputFocused = false;
@@ -1996,8 +2009,7 @@ struct Index {
                   .fontColor([AppColor.iconSecondary])
                   .flexShrink(0)
                   .onClick(() => {
-                    this.vm.onQueryChanged('');
-                    this.vm.clearQueryTokens();
+                    this.vm.clearSearchInput();
                     this.treemapVm.onQueryChanged('');
                   })
               }
@@ -2028,34 +2040,8 @@ struct Index {
           .justifyContent(FlexAlign.Start)
           .alignItems(VerticalAlign.Center)
 
-          // 右侧：一体化索引状态/重扫翻页胶囊 + 详情开关（列表与空间分布共用）+ 目录管理
+          // 右侧：详情开关（列表与空间分布共用）+ 目录范围 + 指南 + 设置（顶栏保持安静整洁）
           Row({ space: this.windowWidth >= BP_NARROW ? AppSpace.sm : 4 }) {
-            IndexStatusPill({
-              authorized: this.vm.authorized,
-              selectedCount: this.vm.selectedCount,
-              scanning: this.vm.scanning,
-              calibrating: this.vm.calibrating,
-              indexedCount: this.vm.indexedCount,
-              scanError: this.vm.scanError,
-              failedCount: this.vm.failedCount,
-              lastScanSucceeded: this.vm.lastScanSucceeded,
-              rescanCooldownActive: this.vm.rescanCooldownActive,
-              compact: this.windowWidth < BP_NARROW,
-              onRescan: (): boolean => {
-                const ok: boolean = this.vm.rescan();
-                if (!ok) {
-                  // 仅真实失败给失败提示；节流给中性提示；扫描中/未授权/空范围不打扰。
-                  const reason: string = this.vm.rescanBlockedReason;
-                  if (reason === 'failed') {
-                    this.showToast('刷新触发失败，请稍后重试');
-                  } else if (reason === 'throttled') {
-                    this.showToast('刷新太频繁，请稍后再试');
-                  }
-                }
-                return ok;
-              },
-            })
-
             // 右侧详情栏开关（列表模式控制 PreviewPane，空间分布模式控制 TreemapInspector）。
             // 窄窗下详情栏强制自动收起，开关一并隐藏，避免点了也无法显示。
             if (this.canShowDetailPane()) {
@@ -2414,16 +2400,12 @@ struct Index {
           Column() {
             LauncherSettingsSheet({
               sheetWidth: this.settingsSheetWidth(),
-              frecencyEnabled: this.vm.frecencyEnabled,
-              onToggleFrecency: (enabled: boolean) => {
-                if (!this.disposed && this.vm.frecencyEnabled !== enabled) {
-                  this.vm.toggleFrecencyEnabled();
-                }
-              },
-              onClearFrecency: () => {
-                if (!this.disposed) {
-                  this.vm.clearFrecencyHistory();
-                  this.showToast('已清除常用度记录');
+              canRebuildIndex: this.vm.authorized && this.vm.selectedCount > 0 && !this.vm.scanning && !this.vm.calibrating,
+              indexBusy: this.vm.scanning || this.vm.calibrating,
+              onRebuildIndex: () => {
+                if (this.vm.rebuildIndex()) {
+                  this.closeSettingsSheet();
+                  this.showToast('已开始全盘重建索引');
                 }
               },
               onClose: () => {

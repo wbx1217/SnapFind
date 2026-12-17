@@ -11,10 +11,10 @@ import { QuickLauncherCoordinator } from '../data/service/QuickLauncherCoordinat
 @ComponentV2
 export struct LauncherSettingsSheet {
   @Param sheetWidth: number = 380;
-  @Param frecencyEnabled: boolean = true;
+  @Param canRebuildIndex: boolean = false;
+  @Param indexBusy: boolean = false;
   @Event onClose: () => void = () => {};
-  @Event onToggleFrecency: (enabled: boolean) => void = (_enabled: boolean): void => {};
-  @Event onClearFrecency: () => void = (): void => {};
+  @Event onRebuildIndex: () => void = () => {};
 
   @Local activeHotkeyLabel: string = QuickLauncherCoordinator.getActiveHotkeyLabel();
   @Local usingNonDefault: boolean = QuickLauncherCoordinator.isUsingNonDefaultHotkey();
@@ -24,7 +24,6 @@ export struct LauncherSettingsSheet {
   @Local feedbackText: string = '';
   @Local feedbackIsError: boolean = false;
   @Local switching: boolean = false;
-  @Local clearFrecencyArmed: boolean = false;
   private disposed: boolean = false;
   private traySyncTimer: number = -1;
 
@@ -289,15 +288,15 @@ export struct LauncherSettingsSheet {
 
           Divider().strokeWidth(0.5).color(AppColor.divider)
 
-          // 搜索偏好：常用度加权与本地记录清理（此前只有 VM 方法无 UI 入口）
+          // 索引维护：全盘重建（低频兜底入口；顶栏刷新默认走增量扫描）
           Column({ space: 10 }) {
             Row({ space: 12 }) {
               Column({ space: 4 }) {
-                Text('常用度加权排序')
+                Text('全盘重建索引')
                   .fontSize(13)
                   .fontWeight(FontWeight.Medium)
                   .fontColor(AppColor.textPrimary)
-                Text('根据您最近打开、预览、定位或复制的文件，在相关度相同时优先展示常用文件。')
+                Text('顶栏刷新默认使用快速增量更新。如遇到老目录文件大小或内容未同步，可在此强制全量重新扫描。')
                   .fontSize(12)
                   .fontColor(AppColor.textSecondary)
                   .lineHeight(17)
@@ -305,55 +304,22 @@ export struct LauncherSettingsSheet {
               .layoutWeight(1)
               .alignItems(HorizontalAlign.Start)
 
-              Toggle({ type: ToggleType.Switch, isOn: this.frecencyEnabled })
-                .selectedColor(AppColor.brand)
-                .onChange((isOn: boolean) => {
-                  this.onToggleFrecency(isOn);
+              Text(this.indexBusy ? '扫描中…' : '重建索引')
+                .fontSize(12)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(this.canRebuildIndex ? AppColor.textEmphasize : AppColor.textTertiary)
+                .padding({ left: 12, right: 12, top: 6, bottom: 6 })
+                .borderRadius(8)
+                .backgroundColor(AppColor.rowHover)
+                .border({ width: 0.5, color: AppColor.cardBorder })
+                .enabled(this.canRebuildIndex)
+                .hoverEffect(this.canRebuildIndex ? HoverEffect.Highlight : HoverEffect.None)
+                .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+                .onClick(() => {
+                  if (this.canRebuildIndex) {
+                    this.onRebuildIndex();
+                  }
                 })
-            }
-            .width('100%')
-            .alignItems(VerticalAlign.Center)
-
-            Row({ space: 8 }) {
-              Text('常用度记录仅保存在本机，不包含文件内容。')
-                .fontSize(11.5)
-                .fontColor(AppColor.textTertiary)
-                .lineHeight(16)
-                .layoutWeight(1)
-
-              if (this.clearFrecencyArmed) {
-                Text('取消')
-                  .fontSize(11.5)
-                  .fontColor(AppColor.textSecondary)
-                  .padding({ left: 6, right: 6, top: 3, bottom: 3 })
-                  .borderRadius(6)
-                  .hoverEffect(HoverEffect.Highlight)
-                  .onClick(() => {
-                    this.clearFrecencyArmed = false;
-                  })
-                Text('确认清除')
-                  .fontSize(11.5)
-                  .fontWeight(FontWeight.Medium)
-                  .fontColor(AppColor.danger)
-                  .padding({ left: 6, right: 6, top: 3, bottom: 3 })
-                  .borderRadius(6)
-                  .hoverEffect(HoverEffect.Highlight)
-                  .onClick(() => {
-                    this.clearFrecencyArmed = false;
-                    this.onClearFrecency();
-                  })
-              } else {
-                Text('清除记录')
-                  .fontSize(11.5)
-                  .fontWeight(FontWeight.Medium)
-                  .fontColor(AppColor.textEmphasize)
-                  .padding({ left: 6, right: 6, top: 3, bottom: 3 })
-                  .borderRadius(6)
-                  .hoverEffect(HoverEffect.Highlight)
-                  .onClick(() => {
-                    this.clearFrecencyArmed = true;
-                  })
-              }
             }
             .width('100%')
             .alignItems(VerticalAlign.Center)

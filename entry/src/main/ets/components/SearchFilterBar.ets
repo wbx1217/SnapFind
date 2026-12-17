@@ -1,8 +1,7 @@
 import { SymbolGlyphModifier } from '@kit.ArkUI';
 import { DISPLAY_COUNT_OPTIONS } from '../common/constants/AppConfig';
-import { KIND_FOLDER, SORT_MTIME, SORT_NAME, SORT_RELEVANCE, SORT_SIZE } from '../common/constants/SearchKinds';
+import { KIND_FOLDER, SORT_MTIME, SORT_NAME, SORT_SIZE } from '../common/constants/SearchKinds';
 import { AppColor, AppRadius, AppSpace, AppText } from '../common/theme/AppTheme';
-import { KIND_CATEGORIES, KindCategorySpec } from '../common/util/FileKindIcon';
 import { extsMatchMask } from '../domain/ExtTable';
 import { SIZE_FILTER_OPTIONS, SizeFilterOption, sizeFilterLabel } from '../domain/QueryTokens';
 import { SearchViewModel } from '../viewmodel/SearchViewModel';
@@ -36,21 +35,13 @@ export struct SearchFilterBar {
     }
   }
 
-  private basePresets(): string[] {
-    const found: KindCategorySpec | undefined = KIND_CATEGORIES.find(
-      (c: KindCategorySpec): boolean => c.mask === this.vm.activeMask
-    );
-    return found !== undefined ? found.presetExts : [];
-  }
-
-  /** 仅纯自定义后缀显示删除叉号，避免用户在输入框输入预设后缀（如 mp4）后预设胶囊长出无效叉号。 */
   private isRemovableCustom(ext: string): boolean {
-    return this.vm.customExts.includes(ext) && !this.basePresets().includes(ext);
+    return this.vm.customExts.includes(ext);
   }
 
-  private currentPresets(): string[] {
-    const merged: string[] = this.basePresets().slice();
-    // 仅展示与当前分类相容的自定义后缀（例如在「音频」添加的自定义后缀不乱入「视频」栏）。
+  /** 仅展示用户自定义后缀（与当前分类相容）以及当前生效的后缀过滤，不展示任何预设推荐后缀。 */
+  private currentExtChips(): string[] {
+    const merged: string[] = [];
     for (const c of this.vm.customExts) {
       if (!merged.includes(c) && extsMatchMask([c], this.vm.activeMask)) {
         merged.push(c);
@@ -75,9 +66,6 @@ export struct SearchFilterBar {
   }
 
   private sortFieldSymbol(): Resource {
-    if (this.vm.sortOrder.field === SORT_RELEVANCE) {
-      return $r('sys.symbol.star');
-    }
     if (this.vm.sortOrder.field === SORT_NAME) {
       return $r('sys.symbol.textformat');
     }
@@ -88,9 +76,6 @@ export struct SearchFilterBar {
   }
 
   private sortFieldColors(): ResourceColor[] {
-    if (this.vm.sortOrder.field === SORT_RELEVANCE) {
-      return ['#0A59F7', '#38BDF8'];
-    }
     if (this.vm.sortOrder.field === SORT_NAME) {
       return ['#7C3AED', '#A78BFA'];
     }
@@ -143,15 +128,6 @@ export struct SearchFilterBar {
   @Builder
   private sortMenu() {
     Menu() {
-      MenuItem({
-        content: '推荐',
-        symbolEndIcon: this.checkIcon(this.vm.sortOrder.field === SORT_RELEVANCE),
-      })
-        .contentFontColor(this.menuTextColor(this.vm.sortOrder.field === SORT_RELEVANCE))
-        .onClick(() => {
-          this.onInteract();
-          this.vm.onSortChanged(SORT_RELEVANCE);
-        })
       MenuItem({
         content: '修改时间',
         labelInfo: this.vm.sortOrder.field === SORT_MTIME
@@ -293,62 +269,64 @@ export struct SearchFilterBar {
                 .fontSize(AppText.caption)
                 .fontColor(AppColor.textTertiary)
             } else {
-              // 「全部」复位胶囊（鸿蒙通透中性玻璃选中态，告别蓝底蓝框）
-              Row() {
-                Text('全部')
-                  .fontSize(AppText.caption)
-                  .fontWeight(this.vm.extFilter.length === 0 ? FontWeight.Medium : FontWeight.Regular)
-                  .fontColor(this.vm.extFilter.length === 0 ? AppColor.textPrimary : AppColor.textSecondary)
-              }
-              .padding({ left: 10, right: 10, top: 5, bottom: 5 })
-              .borderRadius(AppRadius.pill)
-              .backgroundColor(this.vm.extFilter.length === 0 ? AppColor.rowSelected : AppColor.subtleSurface)
-              .border({
-                width: this.vm.extFilter.length === 0 ? 0.6 : 0,
-                color: AppColor.glassBorder,
-              })
-              .hoverEffect(HoverEffect.Highlight)
-              .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
-              .onClick(() => {
-                this.onInteract();
-                this.vm.clearExts();
-              })
-
-              // 动态推荐 + 用户自定义胶囊
-              ForEach(this.currentPresets(), (ext: string) => {
-                Row({ space: 4 }) {
-                  Text(`.${ext}`)
+              if (this.currentExtChips().length > 0) {
+                // 「全部」复位胶囊
+                Row() {
+                  Text('全部')
                     .fontSize(AppText.caption)
-                    .fontWeight(this.vm.extFilter.includes(ext) ? FontWeight.Medium : FontWeight.Regular)
-                    .fontColor(this.vm.extFilter.includes(ext) ? AppColor.textPrimary : AppColor.textSecondary)
-
-                  if (this.isRemovableCustom(ext)) {
-                    Stack() {
-                      SymbolGlyph($r('sys.symbol.xmark'))
-                        .fontSize(10)
-                        .fontColor([this.vm.extFilter.includes(ext) ? AppColor.iconPrimary : AppColor.textTertiary])
-                    }
-                    .padding({ left: 4, right: 2, top: 2, bottom: 2 })
-                    .onClick(() => {
-                      this.onInteract();
-                      this.vm.removeCustomExt(ext);
-                    })
-                  }
+                    .fontWeight(this.vm.extFilter.length === 0 ? FontWeight.Medium : FontWeight.Regular)
+                    .fontColor(this.vm.extFilter.length === 0 ? AppColor.textPrimary : AppColor.textSecondary)
                 }
-                .padding({ left: 10, right: this.isRemovableCustom(ext) ? 8 : 10, top: 5, bottom: 5 })
+                .padding({ left: 10, right: 10, top: 5, bottom: 5 })
                 .borderRadius(AppRadius.pill)
-                .backgroundColor(this.vm.extFilter.includes(ext) ? AppColor.rowSelected : AppColor.subtleSurface)
+                .backgroundColor(this.vm.extFilter.length === 0 ? AppColor.rowSelected : AppColor.subtleSurface)
                 .border({
-                  width: this.vm.extFilter.includes(ext) ? 0.6 : 0,
+                  width: this.vm.extFilter.length === 0 ? 0.6 : 0,
                   color: AppColor.glassBorder,
                 })
                 .hoverEffect(HoverEffect.Highlight)
                 .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
                 .onClick(() => {
                   this.onInteract();
-                  this.vm.toggleExt(ext);
+                  this.vm.clearExts();
                 })
-              }, (ext: string): string => ext)
+
+                // 用户自定义后缀胶囊
+                ForEach(this.currentExtChips(), (ext: string) => {
+                  Row({ space: 4 }) {
+                    Text(`.${ext}`)
+                      .fontSize(AppText.caption)
+                      .fontWeight(this.vm.extFilter.includes(ext) ? FontWeight.Medium : FontWeight.Regular)
+                      .fontColor(this.vm.extFilter.includes(ext) ? AppColor.textPrimary : AppColor.textSecondary)
+
+                    if (this.isRemovableCustom(ext)) {
+                      Stack() {
+                        SymbolGlyph($r('sys.symbol.xmark'))
+                          .fontSize(10)
+                          .fontColor([this.vm.extFilter.includes(ext) ? AppColor.iconPrimary : AppColor.textTertiary])
+                      }
+                      .padding({ left: 4, right: 2, top: 2, bottom: 2 })
+                      .onClick(() => {
+                        this.onInteract();
+                        this.vm.removeCustomExt(ext);
+                      })
+                    }
+                  }
+                  .padding({ left: 10, right: this.isRemovableCustom(ext) ? 8 : 10, top: 5, bottom: 5 })
+                  .borderRadius(AppRadius.pill)
+                  .backgroundColor(this.vm.extFilter.includes(ext) ? AppColor.rowSelected : AppColor.subtleSurface)
+                  .border({
+                    width: this.vm.extFilter.includes(ext) ? 0.6 : 0,
+                    color: AppColor.glassBorder,
+                  })
+                  .hoverEffect(HoverEffect.Highlight)
+                  .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+                  .onClick(() => {
+                    this.onInteract();
+                    this.vm.toggleExt(ext);
+                  })
+                }, (ext: string): string => ext)
+              }
 
               // 内联「+ 自定义后缀」输入框
               Row({ space: 4 }) {

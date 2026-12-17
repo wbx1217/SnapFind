@@ -4,6 +4,7 @@ import {
   KIND_CATEGORIES, KindCategorySpec, scanRootColors, scanRootLabel, scanRootSymbol,
 } from '../common/util/FileKindIcon';
 import { SearchViewModel } from '../viewmodel/SearchViewModel';
+import { IndexStatusPill } from './IndexStatusPill';
 
 /**
  * 左侧鸿蒙 PC 毛玻璃侧边栏：
@@ -22,6 +23,7 @@ export struct SearchSidebar {
   @Event onEditScope: () => void = (): void => {};
   @Event onTreemapCategory: (mask: number) => void = (_mask: number): void => {};
   @Event onTreemapRoot: (path: string) => void = (_path: string): void => {};
+  @Event onRescan: () => boolean = (): boolean => true;
 
   @Local hoveredMask: number = -1;
   @Local hoveredRootPath: string = '';
@@ -125,10 +127,25 @@ export struct SearchSidebar {
       .align(Alignment.Top)
       .scrollBar(BarState.Off)
       .layoutWeight(1)
+
+      // 左下角极简静默状态标：无分割线，仅保留轻留白，悬停才浮现增量刷新入口。
+      IndexStatusPill({
+        authorized: this.vm.authorized,
+        selectedCount: this.vm.selectedCount,
+        scanning: this.vm.scanning,
+        calibrating: this.vm.calibrating,
+        indexedCount: this.vm.indexedCount,
+        scanError: this.vm.scanError,
+        failedCount: this.vm.failedCount,
+        lastScanSucceeded: this.vm.lastScanSucceeded,
+        rescanCooldownActive: this.vm.rescanCooldownActive,
+        onRescan: (): boolean => this.onRescan(),
+      })
+        .margin({ top: AppSpace.xs })
     }
     .width(this.sidebarWidth)
     .height('100%')
-    .padding(AppSpace.md)
+    .padding({ left: AppSpace.md, right: AppSpace.md, top: AppSpace.md, bottom: AppSpace.sm })
     .backgroundBlurStyle(BlurStyle.COMPONENT_THICK, {
       policy: BlurStyleActivePolicy.ALWAYS_ACTIVE,
     })

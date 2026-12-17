@@ -16,7 +16,6 @@ export const KIND_OTHER: number = 1 << 7;
 export const SORT_NAME: number = 0;
 export const SORT_MTIME: number = 1;
 export const SORT_SIZE: number = 2;
-export const SORT_RELEVANCE: number = 3;
 
 /** 搜索模式：0 = 主结果（字面 + 拼音），1 = 仅相似结果（严格排除主结果命中）。 */
 export const SEARCH_MODE_PRIMARY: number = 0;
@@ -33,10 +32,10 @@ export class SortOrder {
   }
 
   /**
-   * 默认排序：智能相关度（有搜索词时按匹配度 + 常用度 + 路径权重；空查询自动回退「最近修改」）。
+   * 默认排序：最近修改时间优先（降序）。
    */
   static defaultOrder(): SortOrder {
-    return new SortOrder(SORT_RELEVANCE, false);
+    return new SortOrder(SORT_MTIME, false);
   }
 
   static of(field: number, asc: boolean): SortOrder {
@@ -63,8 +62,7 @@ export class SortOrder {
     if (
       field !== SORT_NAME &&
       field !== SORT_MTIME &&
-      field !== SORT_SIZE &&
-      field !== SORT_RELEVANCE
+      field !== SORT_SIZE
     ) {
       return fallback;
     }
@@ -78,8 +76,6 @@ export class SortOrder {
   /** 菜单文案。 */
   label(): string {
     switch (this.field) {
-      case SORT_RELEVANCE:
-        return '智能相关度';
       case SORT_MTIME:
         return this.asc ? '修改时间（最早）' : '修改时间（最近）';
       case SORT_SIZE:

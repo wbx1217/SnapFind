@@ -10,8 +10,6 @@ const STORE_NAME: string = 'filesearch_prefs';
 const KEY_DISPLAY_COUNT: string = 'display_count';
 /** 排序方式，编码为 `field:asc`（如 `1:0` 表示按时间降序）。 */
 const KEY_SORT_ORDER: string = 'sort_order';
-/** 是否开启常用度（Frecency）排序加权。 */
-const KEY_FRECENCY_ENABLED: string = 'frecency_enabled';
 /** 是否已向用户展示过首次使用指南（含手动打开过）。 */
 const KEY_ONBOARDING_GUIDE_SHOWN: string = 'onboarding_guide_shown';
 /** 最近搜索历史（JSON 字符串数组）。 */
@@ -86,18 +84,6 @@ export class PreferenceStore {
     }
   }
 
-  async readFrecencyEnabled(fallback: boolean): Promise<boolean> {
-    if (this.store === null) {
-      return fallback;
-    }
-    try {
-      const raw = await this.store.get(KEY_FRECENCY_ENABLED, fallback);
-      return typeof raw === 'boolean' ? raw : fallback;
-    } catch (_err) {
-      return fallback;
-    }
-  }
-
   /** 读取是否已展示过首次使用指南。 */
   async readOnboardingGuideShown(fallback: boolean): Promise<boolean> {
     if (this.store === null) {
@@ -160,7 +146,7 @@ export class PreferenceStore {
   }
 
   /** 串行写偏好并 flush。失败静默：下次启动回到默认值，不影响当前会话。 */
-  save(displayCount: number, order: SortOrder, frecencyEnabled: boolean = true): Promise<void> {
+  save(displayCount: number, order: SortOrder): Promise<void> {
     if (this.store === null) {
       return Promise.resolve();
     }
@@ -170,7 +156,6 @@ export class PreferenceStore {
       try {
         await target.put(KEY_DISPLAY_COUNT, displayCount);
         await target.put(KEY_SORT_ORDER, encoded);
-        await target.put(KEY_FRECENCY_ENABLED, frecencyEnabled);
         await target.flush();
       } catch (_err) {
         hilog.warn(LOG_DOMAIN, LOG_TAG, `save prefs failed`);

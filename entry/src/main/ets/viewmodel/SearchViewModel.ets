@@ -16,12 +16,10 @@ import {
   SEARCH_MODE_PRIMARY,
   SEARCH_MODE_SIMILAR_ONLY,
   SORT_NAME,
-  SORT_RELEVANCE,
   SortOrder,
 } from '../common/constants/SearchKinds';
 import { PreferenceStore } from '../data/repository/PreferenceStore';
 import { SearchRepository } from '../data/repository/SearchRepository';
-import { RootWatcherService } from '../data/service/RootWatcherService';
 import { QuickLauncherCoordinator } from '../data/service/QuickLauncherCoordinator';
 import { ResultItem } from '../data/model/ResultItem';
 import { SearchSeqGate } from '../domain/SearchSeqGate';
@@ -177,8 +175,6 @@ export class SearchViewModel {
   /** 上次后台校准耗时（ms），用于 hilog 诊断。 */
   @Trace calibrationCostMs: number = 0;
 
-  /** 是否启用常用度（Frecency）加权排序。 */
-  @Trace frecencyEnabled: boolean = true;
   /** 搜索框内已提交的语法条件 Token 胶囊（单数据源）。 */
   @Trace queryTokens: QueryToken[] = [];
   /** 中文输入法是否处于组合态（防止半截拼音误转 Token）。 */
@@ -187,6 +183,10 @@ export class SearchViewModel {
   @Trace similarState: SimilarSectionState = 'hidden';
   /** 相似结果列表（仅在展开或主结果为 0 自动兜底时加载）。 */
   @Trace similarHits: ResultItem[] = [];
+  /** 相似结果是否正在加载中。 */
+  @Trace similarLoading: boolean = false;
+  /** 用户手动点击展开相似结果后已确认无更多相似命中（用于界面明确反馈而非无反应）。 */
+  @Trace similarCheckedEmpty: boolean = false;
   /** 键盘光标是否停靠在「相似结果」折叠行上。 */
   @Trace similarFocused: boolean = false;
   /** 本次含元数据条件（size:/dm:）查询时后端元数据是否仍在校准中。 */
@@ -208,8 +208,6 @@ export class SearchViewModel {
   private engineStarted: boolean = false;
   /** 应用沙箱缓存目录，供 Rust 侧读写索引快照。空串表示禁用快照。 */
   private cacheDir: string = '';
-  /** 应用沙箱 files 目录，供 Rust 侧持久化 frecency.json。 */
-  private filesDir: string = '';
   /** 上次真正提交给引擎的扫描参数，用于判断本次是否需要重扫。 */
   private appliedConfig: ScanConfig | null = null;
   private lastIndexedCount: number = -1;
@@ -237,8 +235,6 @@ export class SearchViewModel {
   private lastRawHits: SearchHit[] = [];
   /** 异步搜索序号门禁（Stale-while-revalidate）。 */
   private searchGate: SearchSeqGate = new SearchSeqGate();
-  /** 顶层高频目录浅层监听器。 */
-  private rootWatcher: RootWatcherService | null = null;
 
   // ── 内部状态机（非 UI 观察）────────────────────────────────────────────────────────────
   /** 最近一次「重新扫描」触发的 800ms 冷却定时器。 */
@@ -260,7 +256,6 @@ export class SearchViewModel {
   /** 配置变更窗口内被丢弃的用户查询：提交后以 userInitiated 语义重放（滚动回顶等）。 */
   private deferredUserSearch: boolean = false;
   /** 用户是否在冷启动异步读盘期间改过对应偏好/历史（P3-07：防止旧值覆盖新值）。 */
-  private userSetFrecency: boolean = false;
   private userSetRecentSearches: boolean = false;
   /** 已经呈递过的激活失败提示来源值；来源清空后才允许同一文案再次提示（配合 UI 去重）。 */
   private lastMirroredActivationNotice: string = '';
@@ -281,10 +276,6 @@ export class SearchViewModel {
     // 快照固定放沙箱 cacheDir：它是「可重建数据」，系统空间紧张时允许清理，
     // 清掉也只是下次启动慢一点，语义正好对得上。
     this.cacheDir = context.cacheDir;
-    this.filesDir = context.filesDir;
-    this.rootWatcher = new RootWatcherService(() => {
-      this.handleExternalRefresh();
-    });
 
     // 先恢复用户偏好，再启动引擎：否则第一次查询会用错排序/数量，
     // 用户会看到列表闪一下再变。
@@ -302,10 +293,6 @@ export class SearchViewModel {
       if (!this.destroyed && !this.userSetSortOrder) {
         this.sortOrder = persistedSort;
       }
-      const persistedFrecency: boolean = await prefs.readFrecencyEnabled(true);
-      if (!this.destroyed && !this.userSetFrecency) {
-        this.frecencyEnabled = persistedFrecency;
-      }
       const persistedGuideShown: boolean = await prefs.readOnboardingGuideShown(false);
       if (!this.destroyed) {
         this.onboardingGuideShown = this.userMarkedGuideShown || persistedGuideShown;
@@ -317,8 +304,7 @@ export class SearchViewModel {
       if (!this.destroyed && !this.userSetRecentSearches) {
         this.recentSearches = persistedRecent;
       }
-      SearchRepository.setFrecencyEnabled(this.frecencyEnabled);
-      if (this.userSetDisplayCount || this.userSetSortOrder || this.userSetFrecency) {
+      if (this.userSetDisplayCount || this.userSetSortOrder) {
         this.persistPrefs();
       }
     }
@@ -404,7 +390,7 @@ export class SearchViewModel {
     if (this.prefs === null) {
       return;
     }
-    this.prefs.save(this.displayCount, this.sortOrder, this.frecencyEnabled);
+    this.prefs.save(this.displayCount, this.sortOrder);
   }
 
   /** 从目录页返回时重新读勾选结果，只有扫描参数真正变化才会重扫。 */
@@ -465,10 +451,6 @@ export class SearchViewModel {
       clearTimeout(this.activationNoticeClearTimer);
       this.activationNoticeClearTimer = -1;
     }
-    if (this.rootWatcher !== null) {
-      this.rootWatcher.stopAll();
-      this.rootWatcher = null;
-    }
   }
 
   onQueryChanged(value: string): void {
@@ -524,6 +506,17 @@ export class SearchViewModel {
     if (this.queryTokens.length === 0) {
       return;
     }
+    this.queryTokens = [];
+    this.doSearch(true);
+  }
+
+  /** 原子清空搜索词与条件胶囊并立即执行搜索（避免点击叉号时防抖/IME 竞态残留旧结果）。 */
+  clearSearchInput(): void {
+    if (this.query.length === 0 && this.queryTokens.length === 0) {
+      return;
+    }
+    this.isComposingIme = false;
+    this.query = '';
     this.queryTokens = [];
     this.doSearch(true);
   }
@@ -648,6 +641,8 @@ export class SearchViewModel {
   private invalidateForUserSearch(): void {
     this.similarSeq++;
     this.similarInFlight = false;
+    this.similarLoading = false;
+    this.similarCheckedEmpty = false;
     this.similarCancelledRetries = 0;
     this.similarState = 'hidden';
     this.similarHits = [];
@@ -715,11 +710,13 @@ export class SearchViewModel {
     }
     if (next === 'expanded') {
       this.similarCancelledRetries = 0;
+      this.similarCheckedEmpty = false;
       this.similarState = next;
       this.fetchSimilarHits(false);
     } else {
       this.similarSeq++;
       this.similarInFlight = false;
+      this.similarLoading = false;
       this.similarCancelledRetries = 0;
       this.similarHits = [];
       this.similarState = next;
@@ -747,16 +744,19 @@ export class SearchViewModel {
     }
     // 本方法会以新 simSeq 取代任何旧相似请求；旧请求晚到时因 simSeq 不匹配直接返回，不再改动标志。
     this.similarInFlight = false;
+    this.similarLoading = false;
     if (!this.engineStarted || this.selectedCount === 0) {
       this.similarSeq++;
       this.similarHits = [];
       this.similarState = SimilarListModel.resolveAfterFetch(autoFallback, 0);
+      this.similarCheckedEmpty = !autoFallback;
       this.similarFocused = false;
       this.reconcileSelectionWithVisible();
       return;
     }
     const simSeq: number = ++this.similarSeq;
     this.similarInFlight = true;
+    this.similarLoading = true;
     const fullQuery: string = this.fullComposedQuery();
     const exts: string[] = this.extFilter.length > 0 ? this.extFilter.slice() : [];
     const maskSnapshot: number = this.activeMask;
@@ -776,6 +776,7 @@ export class SearchViewModel {
         return;
       }
       this.similarInFlight = false;
+      this.similarLoading = false;
       if (Boolean(simResult.cancelled)) {
         // T9：不能因被取消就把用户显式展开的相似区折叠（否则后续主结果看到 prev=collapsed 永不重拉）。
         // 保留 expanded / auto_fallback 意图：在途主查询会在 applyPrimaryResult 中按 prev 状态重新发起；
@@ -796,6 +797,7 @@ export class SearchViewModel {
       this.similarHits = items;
       // P3-03：以纯状态机落定，0 命中不会留在 expanded / auto_fallback。
       this.similarState = SimilarListModel.resolveAfterFetch(autoFallback, items.length);
+      this.similarCheckedEmpty = !autoFallback && items.length === 0;
       this.similarCancelledRetries = 0;
       // 相似结果成功落定（含失败后的重试成功）：清掉先前的搜索/相似错误提示。
       this.searchError = '';
@@ -812,6 +814,7 @@ export class SearchViewModel {
         return;
       }
       this.similarInFlight = false;
+      this.similarLoading = false;
       const e = err as BusinessError;
       hilog.error(LOG_DOMAIN, LOG_TAG, `similar search failed: ${e.code ?? 0} ${e.message ?? ''}`);
       // P2-04：保留既有相似命中（若有）；auto_fallback 且无命中时回落 hidden 让错误空态可见。
@@ -828,13 +831,6 @@ export class SearchViewModel {
       this.reconcileSelectionWithVisible();
       this.flushPendingBackgroundRefresh();
     });
-  }
-
-  refreshWatchedRoots(): void {
-    if (this.destroyed || !this.engineStarted || this.rootWatcher === null) {
-      return;
-    }
-    this.rootWatcher.refreshAllNow();
   }
 
   /**
@@ -1453,7 +1449,7 @@ export class SearchViewModel {
     if (this.selectedCount === 0) {
       return 'empty';
     }
-    if (this.scanning) {
+    if (this.scanning || this.calibrating) {
       return 'scanning';
     }
     if (this.rescanCooldownActive
@@ -1485,16 +1481,21 @@ export class SearchViewModel {
   }
 
   /**
-   * 用户主动「重新扫描」：不做配置比对，强制重新遍历（P3-02）。
-   *
-   * 连点保护：扫描中、或距上次成功触发不足 800ms 冷却，直接返回 false 并把原因写入
-   * `rescanBlockedReason`（'scanning' / 'throttled' / 'empty' / 'unauthorized' / 'failed'），
-   * 由 UI 区分「无需提示」「中性提示」「真正失败」。
-   *
-   * **校准期间可以重扫**：名字阶段只有 1.5~6.4 秒，校准要 18~38 秒，把按钮在 30 多秒里锁死
-   * 没有道理（这正是拆分两个阶段的目的）。换代会让旧校准线程在下一个批次边界自行退出。
+   * 用户主动「刷新索引」（顶栏胶囊 / 托盘菜单）：走快速增量扫描（保留冷目录剪枝）。
+   * 扫描或校准期间、或距上次触发不足 800ms 冷却时忽略。
    */
   rescan(): boolean {
+    return this.triggerManualScan(false);
+  }
+
+  /**
+   * 偏好设置「重建索引」：强制全量重新遍历所有已选目录（忽略冷目录剪枝），用于修复偶发内容/大小未同步。
+   */
+  rebuildIndex(): boolean {
+    return this.triggerManualScan(true);
+  }
+
+  private triggerManualScan(forceFull: boolean): boolean {
     if (this.destroyed) {
       return false;
     }
@@ -1502,10 +1503,10 @@ export class SearchViewModel {
     const blocked: string = this.rescanBlockedReasonFor(now);
     if (blocked.length > 0) {
       this.rescanBlockedReason = blocked;
-      hilog.info(LOG_DOMAIN, LOG_TAG, `rescan ignored: ${blocked}`);
+      hilog.info(LOG_DOMAIN, LOG_TAG, `manual scan ignored (forceFull=${forceFull}): ${blocked}`);
       return false;
     }
-    const started: boolean = this.applyScanConfig(true);
+    const started: boolean = this.applyScanConfig(true, forceFull);
     if (started) {
       this.lastRescanAt = now;
       this.startRescanCooldown();
@@ -1518,19 +1519,11 @@ export class SearchViewModel {
   }
 
   /**
-   * 唯一的扫描入口：冷启动、目录页返回、重新授权、重新扫描四条路径都收敛到这里。
-   * 返回 true 表示确实向引擎提交了一轮新的扫描。
-   *
-   * 语义（P1-05 / P1-07 / P2-01 / P3-02）：
-   * - 空范围（含引擎从未启动过）：无条件提交 `updateRoots([])` 清除旧索引，清空本地结果/门禁，
-   *   标记「本轮扫描非成功」，通知状态观察者（Treemap 清空）—— 绝不保留本地假成功或可搜旧索引；
-   * - 非空且范围/排除有变化：视为查询域失效 —— 立即清空旧结果与旧在途请求，提交新配置后立刻
-   *   按新过滤重查；由于 Rust 新 store 在扫描提交前仍可能是旧索引，提交前的结果一律不上屏，
-   *   等扫描结束（commit / 部分失败 commit）后再重查；全部根失败（旧 store 被保留）不重查；
-   * - 非空且配置未变：引擎已启动则 no-op；引擎未启动（首次/重新授权）即使 appliedConfig 相同也必须启动；
-   * - `appliedConfig` 只在原生调用成功后更新：提交失败时保持上次成功值，下次同配置仍会重试。
+   * 唯一的扫描入口：冷启动、目录页返回、重新授权、增量刷新、全盘重建五条路径都收敛到这里。
+   * - `triggerEvenIfUnchanged`: 配置未变时是否仍发起扫描（手动刷新/重建为 true，目录页无改动关闭为 false）；
+   * - `forceFull`: 是否强制全盘重建（跳过冷目录剪枝）；默认 false 优先走增量扫描。
    */
-  private applyScanConfig(force: boolean): boolean {
+  private applyScanConfig(triggerEvenIfUnchanged: boolean, forceFull: boolean = false): boolean {
     if (this.destroyed || this.rootManager === null) {
       this.rescanBlockedReason = 'failed';
       return false;
@@ -1539,9 +1532,6 @@ export class SearchViewModel {
 
     if (next.isEmpty()) {
       // 空范围：无论引擎是否启动过都必须清掉引擎里的旧索引（P1-05）。
-      if (this.rootWatcher !== null) {
-        this.rootWatcher.stopAll();
-      }
       let updateFailed: boolean = false;
       try {
         SearchRepository.updateRoots([], next.excludeNames, next.excludePaths);
@@ -1581,7 +1571,7 @@ export class SearchViewModel {
 
     const applied: ScanConfig | null = this.appliedConfig;
     const configChanged: boolean = applied === null || !applied.equals(next);
-    if (!force && this.engineStarted && !configChanged) {
+    if (!triggerEvenIfUnchanged && this.engineStarted && !configChanged) {
       // 用户只进目录页看一眼又退出来：配置相同且引擎已在跑，不重复遍历整棵树。
       hilog.info(LOG_DOMAIN, LOG_TAG, `scan config unchanged (${next.describe()}), skip rescan`);
       return false;
@@ -1589,7 +1579,7 @@ export class SearchViewModel {
 
     if (this.engineStarted) {
       try {
-        SearchRepository.updateRoots(next.roots, next.excludeNames, next.excludePaths, force);
+        SearchRepository.updateRoots(next.roots, next.excludeNames, next.excludePaths, forceFull);
       } catch (err) {
         const e = err as BusinessError;
         hilog.error(LOG_DOMAIN, LOG_TAG, `update roots failed: ${e.code ?? 0} ${e.message ?? ''}`);
@@ -1621,8 +1611,7 @@ export class SearchViewModel {
           next.excludeNames,
           next.excludePaths,
           this.cacheDir,
-          this.filesDir,
-          force
+          forceFull
         );
       } catch (err) {
         const e = err as BusinessError;
@@ -1633,7 +1622,6 @@ export class SearchViewModel {
         this.rescanBlockedReason = 'failed';
         return false;
       }
-      SearchRepository.setFrecencyEnabled(this.frecencyEnabled);
       this.engineStarted = true;
       this.appliedConfig = next;
       // 首次/重新启动即建立（或变更）主索引作用域：同样让快搜缓存失效，避免跨授权残留。
@@ -1645,9 +1633,6 @@ export class SearchViewModel {
       this.doSearch(false);
     }
 
-    if (this.rootWatcher !== null) {
-      this.rootWatcher.syncRoots(sortScanRoots(next.roots, this.authorizedPath));
-    }
     this.markScanStart();
     // 乐观置位：不等 NAPI 回调。点了「重新扫描」要立刻看到按钮置灰 + 转圈，
     // 否则会有几百毫秒的「点了没反应」。真实状态由轮询纠正。
@@ -1671,6 +1656,8 @@ export class SearchViewModel {
   private clearResults(): void {
     this.similarSeq++;
     this.similarInFlight = false;
+    this.similarLoading = false;
+    this.similarCheckedEmpty = false;
     this.similarCancelledRetries = 0;
     // 清空/重建列表由调用方决定后续查询；旧用户查询若需重放，由调用方以 doSearch(true) 重新发起。
     this.userQueryReplayPending = false;
@@ -1725,9 +1712,6 @@ export class SearchViewModel {
       this.lastScanSucceeded = false;
       this.statusFailureCount = 0;
       this.stopProgressPolling();
-      if (this.rootWatcher !== null) {
-        this.rootWatcher.stopAll();
-      }
     }
     this.refreshRescanBlockedReason();
   }
@@ -1795,18 +1779,14 @@ export class SearchViewModel {
   }
 
   /**
-   * 页面重新可见（P3-06）：恢复 500ms 状态轮询与根目录监听，做一次状态对账、浅刷新与后台重查。
-   * 由 Index 的 onPageShow 调用；后台/隐藏期间不轮询、不挂 watcher，避免持续跨 NAPI 唤醒。
+   * 页面重新可见（P3-06）：恢复 500ms 状态轮询，做一次状态对账与视图重查。
+   * 由 Index 的 onPageShow 调用；后台/隐藏期间不轮询，避免持续跨 NAPI 唤醒。
    */
   onPageShow(): void {
     if (this.destroyed) {
       return;
     }
     this.pageHidden = false;
-    const appliedCfg: ScanConfig | null = this.appliedConfig;
-    if (this.rootWatcher !== null && appliedCfg !== null && !appliedCfg.isEmpty()) {
-      this.rootWatcher.syncRoots(sortScanRoots(appliedCfg.roots, this.authorizedPath));
-    }
     if (this.engineStarted) {
       // 隐藏期间可能已扫完/校准结束/出错：先对账一次；observeStatus 会按需转发 Treemap 并重查。
       const status: EngineStatus = SearchRepository.status();
@@ -1818,8 +1798,6 @@ export class SearchViewModel {
         this.startProgressPolling();
       }
     }
-    // 回前台兜底浅刷新高频目录（hmdfs 跨进程复制可能丢 inotify 事件）。
-    this.refreshWatchedRoots();
     if (this.bgRefreshPending || this.userQueryReplayPending) {
       this.flushPendingBackgroundRefresh();
     } else if (this.engineStarted && this.authorized && this.selectedCount > 0
@@ -1831,16 +1809,13 @@ export class SearchViewModel {
     this.refreshRescanBlockedReason();
   }
 
-  /** 页面隐藏/退后台（P3-06）：暂停 500ms 轮询与 watcher；恢复时由 onPageShow 补状态与刷新。 */
+  /** 页面隐藏/退后台（P3-06）：暂停 500ms 轮询；恢复时由 onPageShow 补状态与刷新。 */
   onPageHide(): void {
     if (this.destroyed) {
       return;
     }
     this.pageHidden = true;
     this.stopProgressPolling();
-    if (this.rootWatcher !== null) {
-      this.rootWatcher.stopAll();
-    }
   }
 
   /**
@@ -2105,9 +2080,7 @@ export class SearchViewModel {
    */
   onSortChanged(field: number): void {
     this.userSetSortOrder = true;
-    if (field === SORT_RELEVANCE) {
-      this.sortOrder = SortOrder.of(SORT_RELEVANCE, false);
-    } else if (this.sortOrder.field === field) {
+    if (this.sortOrder.field === field) {
       this.sortOrder = SortOrder.of(field, !this.sortOrder.asc);
     } else {
       // 名称 A→Z 符合直觉；大小与时间「大的、新的在前」才是用户要的。
@@ -2116,24 +2089,6 @@ export class SearchViewModel {
     }
     this.doSearch(true);
     this.persistPrefs();
-  }
-
-  toggleFrecencyEnabled(): void {
-    this.userSetFrecency = true;
-    this.frecencyEnabled = !this.frecencyEnabled;
-    SearchRepository.setFrecencyEnabled(this.frecencyEnabled);
-    this.persistPrefs();
-    if (this.sortOrder.field === SORT_RELEVANCE && this.query.trim().length > 0) {
-      // 常用度加权改变排序结果：按用户主动改排序处理（失效旧选中、回顶）。
-      this.doSearch(true);
-    }
-  }
-
-  clearFrecencyHistory(): void {
-    SearchRepository.clearFrecency();
-    if (this.sortOrder.field === SORT_RELEVANCE && this.query.trim().length > 0) {
-      this.doSearch(true);
-    }
   }
 
   /**
@@ -2334,31 +2289,6 @@ export class SearchViewModel {
       this.lastIndexedCount = status.count;
     }
     this.forwardStatus(status);
-  }
-
-  /**
-   * watcher 浅刷新回调（P2-07 / P3-05）：先对账一次最新状态，转发 Treemap 并在 revision 变化时
-   * 触发一次后台重查；status 暂时读不到时仍合并一次后台重查。
-   * 注意：observeStatus 在 namesChanged 时已触发 doSearch(false)，不要重复触发。
-   */
-  private handleExternalRefresh(): void {
-    if (this.destroyed) {
-      return;
-    }
-    const status: EngineStatus = SearchRepository.status();
-    if (status.revision >= 0) {
-      const beforeRevision: number = this.lastRevision;
-      const beforeCount: number = this.lastIndexedCount;
-      this.observeStatus(status);
-      const observedChange: boolean = beforeRevision >= 0
-        && (status.revision !== beforeRevision || status.count !== beforeCount);
-      if (!observedChange && !this.searchInFlight && !this.userSearchInFlight) {
-        // revision 未变化/尚无基线（例如仅 Overlay 内容变化）：仍补一次合并式后台重查。
-        this.doSearch(false);
-      }
-    } else {
-      this.doSearch(false);
-    }
   }
 
   /**

@@ -8,7 +8,6 @@ import { hilog } from '@kit.PerformanceAnalysisKit';
 import { filePreview } from '@kit.PreviewKit';
 import { harmonyShare, systemShare } from '@kit.ShareKit';
 import { LOG_DOMAIN, LOG_TAG } from '../../common/constants/AppConfig';
-import { SearchEngineBridge } from '../native/SearchEngineBridge';
 
 export type TrashResult = 'ok' | 'not_found' | 'no_permission' | 'unsupported' | 'failed';
 
@@ -23,15 +22,6 @@ export interface CopyFileTarget {
  * 所有关键路径均输出 hilog，方便真机与模拟器排查权限或系统拉起问题。
  */
 export class FileActionService {
-  private static safeRecordVisit(path: string, isDir: boolean): void {
-    try {
-      SearchEngineBridge.recordVisit(path, isDir);
-    } catch (err) {
-      const e = err as BusinessError;
-      hilog.warn(LOG_DOMAIN, LOG_TAG, `recordVisit ignored: code=${e.code}`);
-    }
-  }
-
   /** 规范化路径：合并多余双斜杠并去掉尾部斜杠，避免文件管理器报「非法特殊字符」。 */
   private static normalizePath(rawPath: string): string {
     const collapsed: string = rawPath.replace(/\/+/g, '/');
@@ -97,7 +87,6 @@ export class FileActionService {
       }
       hilog.info(LOG_DOMAIN, LOG_TAG, `openFile start: type=${mimeType}`);
       await context.startAbility(want);
-      FileActionService.safeRecordVisit(cleanPath, false);
       return true;
     } catch (err) {
       const e = err as BusinessError;
@@ -112,7 +101,6 @@ export class FileActionService {
           flags: wantConstant.Flags.FLAG_AUTH_READ_URI_PERMISSION,
         };
         await context.startAbility(fallbackWant);
-        FileActionService.safeRecordVisit(cleanPath, false);
         return true;
       } catch (err2) {
         const e2 = err2 as BusinessError;
@@ -143,9 +131,6 @@ export class FileActionService {
       };
       hilog.info(LOG_DOMAIN, LOG_TAG, `openDirectory openLink (hasFocus=${focusName.length > 0})`);
       await context.openLink('filemanager://openDirectory', options);
-      if (focusName.length === 0) {
-        FileActionService.safeRecordVisit(cleanTarget, true);
-      }
       return true;
     } catch (err) {
       const e = err as BusinessError;
@@ -160,9 +145,6 @@ export class FileActionService {
           parameters: params,
         };
         await context.startAbility(fallbackWant);
-        if (focusName.length === 0) {
-          FileActionService.safeRecordVisit(cleanTarget, true);
-        }
         return true;
       } catch (err2) {
         const e2 = err2 as BusinessError;
@@ -189,7 +171,6 @@ export class FileActionService {
       };
       await filePreview.openPreview(context, info);
       hilog.info(LOG_DOMAIN, LOG_TAG, 'previewFile opened');
-      FileActionService.safeRecordVisit(cleanPath, false);
       return true;
     } catch (err) {
       const e = err as BusinessError;
@@ -209,7 +190,6 @@ export class FileActionService {
     isFolder: boolean = false
   ): Promise<boolean> {
     const cleanPath: string = FileActionService.normalizePath(path);
-    FileActionService.safeRecordVisit(cleanPath, isFolder);
     const idx: number = cleanPath.lastIndexOf('/');
     const leaf: string = idx >= 0 ? cleanPath.slice(idx + 1) : cleanPath;
     if (isFolder) {
@@ -373,7 +353,6 @@ export class FileActionService {
         return false;
       }
       await pasteboard.getSystemPasteboard().setUnifiedData(data);
-      FileActionService.safeRecordVisit(FileActionService.normalizePath(path), isFolder);
       hilog.info(LOG_DOMAIN, LOG_TAG, `copyFile ok: isFolder=${isFolder}`);
       return true;
     } catch (err) {

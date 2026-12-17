@@ -33,12 +33,6 @@ const FEATURE_ITEMS: FeatureGuideItem[] = [
     colors: ['#7C3AED', '#A78BFA'],
   },
   {
-    title: '常用优先',
-    desc: '在默认「推荐」排序下，经常打开或预览的文件会自动越搜越靠前。',
-    icon: $r('sys.symbol.star'),
-    colors: ['#D97706', '#F59E0B'],
-  },
-  {
     title: '全局快搜',
     desc: '随时按快捷键唤起悬浮搜索条，关闭主窗默认驻留系统托盘；可在右上角设置中从预设组合切换热键。',
     icon: $r('sys.symbol.bolt_fill'),
