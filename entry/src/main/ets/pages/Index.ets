@@ -128,9 +128,14 @@ struct Index {
     this.treemapVm.onEngineStatus(status);
   };
 
-  private handleDirectorySaved(): void {
+  private async handleDirectorySaved(): Promise<void> {
     hilog.info(LOG_DOMAIN, LOG_TAG, 'handleDirectorySaved callback triggered');
-    this.vm.refreshSelection();
+    // 先等新范围/排除规则真正重载并提交给引擎，再让空间分布按新配置重算；
+    // 否则 refreshNow() 可能仍读到旧 activeRoot/旧扫描参数，只能等下一次轮询纠正。
+    await this.vm.refreshSelection();
+    if (this.disposed) {
+      return;
+    }
     // 范围变化后立即让空间分布按最新索引重算（当前根失效时由 TreemapViewModel 自行回退）。
     this.refreshTreemapAfterMutation();
     try {
@@ -199,10 +204,10 @@ struct Index {
     if (this.disposed || this.vm.searchError.length === 0) {
       return;
     }
-    const detail: string = this.vm.searchError.length > 36
-      ? `${this.vm.searchError.slice(0, 36)}…`
-      : this.vm.searchError;
-    this.showToast(`搜索失败：${detail}`);
+    const raw: string = this.vm.searchError;
+    const detail: string = raw.length > 36 ? `${raw.slice(0, 36)}…` : raw;
+    // 核心层文案本身已是「搜索失败，请稍后重试」，避免再拼成「搜索失败：搜索失败…」。
+    this.showToast(raw.startsWith('搜索失败') ? detail : `搜索失败：${detail}`);
   }
 
   /** 快捷动作层依附于当前选中项：选中项被清空（新查询/删除/列表刷新）时自动收起并归还焦点，避免键位被空层吞掉。 */

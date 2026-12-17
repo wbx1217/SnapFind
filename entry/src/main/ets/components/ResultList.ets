@@ -108,7 +108,9 @@ export struct ResultList {
       return '请在右上角「范围」中勾选要索引的个人目录';
     }
     if (this.vm.searchError.length > 0 && !this.vm.scanning) {
-      return `搜索出错：${this.vm.searchError}`;
+      return this.vm.searchError.startsWith('搜索失败')
+        ? this.vm.searchError
+        : `搜索出错：${this.vm.searchError}`;
     }
     if (this.vm.hasNonQueryFilters()) {
       const labels = this.vm.activeFilterLabels();

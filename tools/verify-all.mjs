@@ -275,7 +275,19 @@ requireStep('[6/7] N-API 契约负向自测（tools/contract-check.selftest.mjs�
   };
   const jbrBin = path.join(devecoRoot, 'jbr', 'bin');
   if (fs.existsSync(jbrBin)) {
-    env.PATH = `${jbrBin}${path.delimiter}${env.PATH || ''}`;
+    // 某些 Windows 启动方式下 process.env 只有 `Path` 没有 `PATH`；
+    // 需要取二者之一作为基线，否则会把 PATH 截成仅 jbr，导致 es2abc 找不到 cmd.exe。
+    const basePath = process.env.PATH || process.env.Path || '';
+    env.PATH = `${jbrBin}${path.delimiter}${basePath}`;
+    // Windows 环境变量键大小写不敏感，但 Node spread 可能只带原始 `Path`；
+    // 同步写回 `Path`，hvigor 的 es2abc 子进程才能真正继承到 Java/cmd.exe 所需 PATH。
+    env.Path = env.PATH;
+  }
+  if (!env.ComSpec && process.platform === 'win32') {
+    const comSpec = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'cmd.exe');
+    if (fs.existsSync(comSpec)) {
+      env.ComSpec = comSpec;
+    }
   }
 
   const res = spawnSync(

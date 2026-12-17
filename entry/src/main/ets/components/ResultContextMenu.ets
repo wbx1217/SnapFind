@@ -207,7 +207,7 @@ export struct ResultContextMenu {
         })
         .shadow({
           radius: 5,
-          color: 'rgba(15, 23, 42, 0.05)',
+          color: AppColor.cardShadow,
           offsetY: 1,
         })
         .opacity(this.pillVisible ? 1 : 0)
