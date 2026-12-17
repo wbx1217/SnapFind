@@ -37,6 +37,9 @@ export class QuickLauncherCoordinator {
   private static quickContext: common.UIAbilityContext | null = null;
   private static quickWindow: window.Window | null = null;
   private static quickVisible: boolean = false;
+  /** 窗口最近一次是否处于 WINDOW_ACTIVE（用于识别“抑制期间失焦，释放抑制后仍失焦”的补收起）。 */
+  private static quickWindowActive: boolean = false;
+  private static pendingBlurTimer: number = -1;
   private static mainHiddenInTray: boolean = false;
   private static closeToTray: boolean = true;
   private static trayReady: boolean = false;
@@ -366,9 +369,11 @@ export class QuickLauncherCoordinator {
   }
 
   static bindQuickWindow(context: common.UIAbilityContext | null, win: window.Window | null): void {
+    QuickLauncherCoordinator.cancelPendingBlurCheck();
     QuickLauncherCoordinator.quickContext = context;
     QuickLauncherCoordinator.quickWindow = win;
     QuickLauncherCoordinator.quickVisible = false;
+    QuickLauncherCoordinator.quickWindowActive = false;
     QuickLauncherCoordinator.desiredHeightVp = QUICK_HEIGHT_ZERO_VP;
     QuickLauncherCoordinator.lastHeightVp = -1;
     QuickLauncherCoordinator.lastDensity = -1;
@@ -377,19 +382,63 @@ export class QuickLauncherCoordinator {
     QuickLauncherCoordinator.sessionState.resetHolds();
   }
 
+  private static cancelPendingBlurCheck(): void {
+    if (QuickLauncherCoordinator.pendingBlurTimer >= 0) {
+      clearTimeout(QuickLauncherCoordinator.pendingBlurTimer);
+      QuickLauncherCoordinator.pendingBlurTimer = -1;
+    }
+  }
+
   static holdDismiss(): void {
+    QuickLauncherCoordinator.cancelPendingBlurCheck();
     QuickLauncherCoordinator.sessionState.holdDismiss();
   }
 
   static releaseDismiss(): void {
     QuickLauncherCoordinator.sessionState.releaseDismiss();
+    // 若在右键菜单/删除弹窗/快速预览期间窗口已失焦（WINDOW_INACTIVE 被抑制），
+    // 释放抑制后延迟 80ms 复核：若焦点回到快搜窗（WINDOW_ACTIVE）则不收起；否则补执行轻点失焦收起。
+    if (
+      QuickLauncherCoordinator.sessionState.shouldDismissOnBlur() &&
+      !QuickLauncherCoordinator.quickWindowActive &&
+      QuickLauncherCoordinator.isQuickWindowShowing()
+    ) {
+      QuickLauncherCoordinator.cancelPendingBlurCheck();
+      QuickLauncherCoordinator.pendingBlurTimer = setTimeout(() => {
+        QuickLauncherCoordinator.pendingBlurTimer = -1;
+        if (
+          QuickLauncherCoordinator.sessionState.shouldDismissOnBlur() &&
+          !QuickLauncherCoordinator.quickWindowActive &&
+          QuickLauncherCoordinator.isQuickWindowShowing()
+        ) {
+          QuickLauncherCoordinator.hideQuickSearch('light_dismiss');
+        }
+      }, 80);
+    }
   }
 
   static shouldDismissOnBlur(): boolean {
     return QuickLauncherCoordinator.sessionState.shouldDismissOnBlur();
   }
 
+  private static isQuickWindowShowing(): boolean {
+    if (QuickLauncherCoordinator.quickVisible) {
+      return true;
+    }
+    const win = QuickLauncherCoordinator.quickWindow;
+    if (!win) {
+      return false;
+    }
+    try {
+      return win.isWindowShowing();
+    } catch (_err) {
+      return false;
+    }
+  }
+
   static notifyQuickActivated(): void {
+    QuickLauncherCoordinator.quickWindowActive = true;
+    QuickLauncherCoordinator.cancelPendingBlurCheck();
     if (QuickLauncherCoordinator.quickVisible) {
       return;
     }
@@ -399,6 +448,14 @@ export class QuickLauncherCoordinator {
     const decision = QuickLauncherCoordinator.sessionState.decideReinvoke(Date.now(), hasInput);
     if (QuickLauncherCoordinator.onQuickActivatedCb) {
       QuickLauncherCoordinator.onQuickActivatedCb(decision);
+    }
+  }
+
+  /** 由 QuickSearchAbility 在 WINDOW_INACTIVE 时调用：同步失焦态并在未受抑制时立即收起。 */
+  static notifyQuickBlurred(): void {
+    QuickLauncherCoordinator.quickWindowActive = false;
+    if (QuickLauncherCoordinator.sessionState.shouldDismissOnBlur()) {
+      QuickLauncherCoordinator.hideQuickSearch('light_dismiss');
     }
   }
 
@@ -460,10 +517,12 @@ export class QuickLauncherCoordinator {
   }
 
   static hideQuickSearch(reason: DismissReason): void {
-    if (!QuickLauncherCoordinator.quickVisible && reason === 'light_dismiss') {
+    QuickLauncherCoordinator.cancelPendingBlurCheck();
+    if (!QuickLauncherCoordinator.isQuickWindowShowing() && reason === 'light_dismiss') {
       return;
     }
     QuickLauncherCoordinator.quickVisible = false;
+    QuickLauncherCoordinator.quickWindowActive = false;
     QuickLauncherCoordinator.sessionState.recordDismiss(reason, Date.now());
     QuickLauncherCoordinator.sessionState.resetHolds();
 
@@ -704,9 +763,11 @@ export class QuickLauncherCoordinator {
     QuickLauncherCoordinator.heightOpSeq += 1;
     QuickLauncherCoordinator.mainHiddenInTray = false;
     const quickCtx = QuickLauncherCoordinator.quickContext;
+    QuickLauncherCoordinator.cancelPendingBlurCheck();
     QuickLauncherCoordinator.quickContext = null;
     QuickLauncherCoordinator.quickWindow = null;
     QuickLauncherCoordinator.quickVisible = false;
+    QuickLauncherCoordinator.quickWindowActive = false;
     if (quickCtx) {
       try {
         await quickCtx.terminateSelf();

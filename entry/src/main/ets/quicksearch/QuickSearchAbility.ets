@@ -116,13 +116,15 @@ export default class QuickSearchAbility extends UIAbility {
           if (eventType === window.WindowEventType.WINDOW_ACTIVE) {
             QuickLauncherCoordinator.notifyQuickActivated();
           } else if (eventType === window.WindowEventType.WINDOW_INACTIVE) {
-            if (QuickLauncherCoordinator.shouldDismissOnBlur()) {
-              QuickLauncherCoordinator.hideQuickSearch('light_dismiss');
-            }
+            QuickLauncherCoordinator.notifyQuickBlurred();
           }
         });
         this.windowEventBound = true;
       }
+
+      // 首次冷启动时 WINDOW_ACTIVE 可能早于 loadContent 回调派发，主动同步一次激活态，
+      // 防止 quickVisible 滞留 false 导致首次点击外部失焦无法收起。
+      QuickLauncherCoordinator.notifyQuickActivated();
     } catch (err) {
       const e = err as BusinessError;
       hilog.error(LOG_DOMAIN, TAG, 'configureWindow failed: code=%{public}d', e.code);
