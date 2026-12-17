@@ -68,8 +68,8 @@ export class RootAuthStore {
 
   /**
    * 清空本地授权记录并 flush。返回是否成功：
-   * 撤销授权必须确认本地记录也删除了才算完成（P2-33 复审 P1），
-   * 不能再像旧实现那样 catch 后静默 resolve，让上层误以为已清空、下次启动又读到旧记录。
+   * 用于系统侧授权失效/被撤销后的陈旧记录清理；失败时不能静默 resolve，
+   * 否则下次启动仍会读到旧记录并反复尝试激活失效 URI。
    */
   clear(): Promise<boolean> {
     const next: Promise<boolean> = this.writeChain.then(async (): Promise<boolean> => {

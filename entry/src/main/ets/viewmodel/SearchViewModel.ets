@@ -1406,35 +1406,6 @@ export class SearchViewModel {
   }
 
   /**
-   * 撤销目录授权（P2-33 / P2-34 撤销入口，UI 已接线）：真正撤销系统持久化权限并清空本地授权与勾选，
-   * 随后清空结果并通知引擎提交空索引（旧范围文件不再可搜）。
-   * `rootManager.revoke()` 返回是否「系统权限已撤销 + 本地记录已清空」：
-   * - 系统撤销失败：rootManager 保持原状态，sync 无变化，返回 false，UI 提示重试；
-   * - 系统已撤销但本地记录清理失败：内存态已清空，仍须 sync 让界面/索引回到未授权，返回 false 供 UI 警告。
-   * - `rootManager.revoke()` 抛错：直接返回 false 且不触碰任何本地状态（保持原授权/结果可继续使用）。
-   */
-  async revokeAuthorization(): Promise<boolean> {
-    if (this.rootManager === null || this.destroyed) {
-      return false;
-    }
-    let cleared: boolean = false;
-    try {
-      cleared = await this.rootManager.revoke();
-    } catch (err) {
-      const e = err as BusinessError;
-      hilog.error(LOG_DOMAIN, LOG_TAG, `revoke authorization failed: ${e.code ?? 0} ${e.message ?? ''}`);
-      // 抛错视为撤销未发生：不 sync、不清结果/索引，保持原授权与原结果（返回 false 由 UI 提示重试）。
-      return false;
-    }
-    if (this.destroyed || this.rootManager === null) {
-      return false;
-    }
-    this.syncSelection();
-    this.applyScanConfig(false);
-    return cleared;
-  }
-
-  /**
    * 进入目录选择页前的守卫：已授权直接放行，未授权先拉起 Picker。
    *
    * 目录页依赖授权根，未授权进去只会看到空白，所以跳转前先在这里挡住。
@@ -1767,7 +1738,7 @@ export class SearchViewModel {
    * 去重约定（与 Index.onActivationNoticeChanged 配合）：
    * - 同一来源提示只呈递一次（`lastMirroredActivationNotice` 记住已呈递值）；
    * - 字段在约 120ms 后自动清空，UI 的 @Monitor 收到「非空 → 空」后重置其本地去重状态；
-   * - 来源本身清空（授权成功/撤销/下次激活成功）后，相同文案的新故障才会再次提示。
+   * - 来源本身清空（授权成功/授权失效清理/下次激活成功）后，相同文案的新故障才会再次提示。
    */
   private mirrorActivationNotice(): void {
     if (this.rootManager === null) {

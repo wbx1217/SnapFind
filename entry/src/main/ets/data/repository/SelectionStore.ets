@@ -170,12 +170,4 @@ export class SelectionStore {
     return task;
   }
 
-  /**
-   * 撤销目录授权时清空已持久化的范围/排除偏好。
-   * 使用 emptySnapshot()（saved=false），下次重新授权同根时回到默认目录选择，
-   * 不把撤销前的勾选与排除规则悄悄带回。
-   */
-  clear(): Promise<boolean> {
-    return this.save(emptySnapshot());
-  }
 }

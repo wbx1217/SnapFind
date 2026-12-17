@@ -1199,28 +1199,6 @@ struct Index {
     }
   }
 
-  /**
-   * 目录范围抽屉内确认「撤销目录授权」后的收尾（P2-33）：
-   * 核心层完成撤销并清空范围后（true = 已清除），立即让空间分布按最新索引重算；
-   * 未清除/异常时给出失败提示。抽屉确认 UI 负责随后调用 onClose 关闭。
-   */
-  private async revokeAuthorizationFromSheet(): Promise<void> {
-    try {
-      const cleared: boolean = await this.vm.revokeAuthorization();
-      if (this.disposed) {
-        return;
-      }
-      this.refreshTreemapAfterMutation();
-      if (!cleared) {
-        this.showToast('撤销目录授权失败，请稍后重试');
-      }
-    } catch (_err) {
-      if (!this.disposed) {
-        this.showToast('撤销目录授权失败，请稍后重试');
-      }
-    }
-  }
-
   private async executeDeleteToTrash(target: ResultItem): Promise<void> {
     if (this.deletingPaths.has(target.path)) {
       return;
@@ -2393,9 +2371,6 @@ struct Index {
               },
               onSaved: () => {
                 this.handleDirectorySaved();
-              },
-              onRevoke: async (): Promise<void> => {
-                await this.revokeAuthorizationFromSheet();
               },
             })
           }
