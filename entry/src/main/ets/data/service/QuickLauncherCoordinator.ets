@@ -74,7 +74,7 @@ export class QuickLauncherCoordinator {
   private static pendingHandoff: HandoffPayload | null = null;
   private static idleTrimTimer: number = -1;
 
-  /** 退后台/隐藏至托盘后延迟 15 秒释放只读 mmap 干净页，兼顾低常驻内存与短时切回零换页。 */
+  /** 退后台/隐藏至托盘后延迟 3 秒释放运行期缓存与只读 mmap 干净页，及时压低常驻 RSS。 */
   static scheduleIdleTrim(): void {
     QuickLauncherCoordinator.cancelIdleTrim();
     QuickLauncherCoordinator.idleTrimTimer = setTimeout(() => {
@@ -82,7 +82,7 @@ export class QuickLauncherCoordinator {
       if (!QuickLauncherCoordinator.quickVisible) {
         SearchRepository.trimMemory();
       }
-    }, 15_000);
+    }, 3_000);
   }
 
   static cancelIdleTrim(): void {
@@ -596,7 +596,7 @@ export class QuickLauncherCoordinator {
    * 目标高度始终记录为最新期望值，由串行几何任务按当时显示器上限夹紧后应用，
    * 避免 setWindowLimits 等异步回调把已展开的窗口压回 56vp。
    */
-  static resizeQuickWindow(heightVp: number, forceCenter: boolean = false): void {
+  static resizeQuickWindow(heightVp: number, forceCenter: boolean = false): Promise<void> {
     const rounded = Number.isFinite(heightVp)
       ? Math.max(QUICK_HEIGHT_ZERO_VP, Math.round(heightVp))
       : QUICK_HEIGHT_ZERO_VP;
@@ -613,6 +613,7 @@ export class QuickLauncherCoordinator {
     }).catch((err: BusinessError) => {
       hilog.warn(LOG_DOMAIN, TAG, 'resizeQuickWindow failed: code=%{public}d', err.code);
     });
+    return QuickLauncherCoordinator.heightOpChain;
   }
 
   private static async applyQuickWindowGeometry(): Promise<void> {

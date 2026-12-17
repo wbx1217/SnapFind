@@ -11,7 +11,7 @@ import {
 } from '../common/constants/SearchKinds';
 import { AppColor, AppRadius } from '../common/theme/AppTheme';
 import { QueryToken } from '../domain/QueryTokens';
-import { ReinvokeDecision } from '../domain/QuickSessionState';
+import { QUICK_HEIGHT_ZERO_VP, ReinvokeDecision } from '../domain/QuickSessionState';
 import { QuickActionMenu } from '../components/QuickActionMenu';
 import { QuickResultRow } from '../components/QuickResultRow';
 import { QuickLauncherCoordinator } from '../data/service/QuickLauncherCoordinator';
@@ -34,7 +34,7 @@ const SCOPE_OPTIONS: ScopeOption[] = [
 /**
  * 闪搜全局快速搜索浮窗（纯 ArkUI V2 极薄视图壳）。
  *
- * - 零态：仅 56vp 单行毛玻璃搜索容器，无热键徽标、无多余推荐列表；
+ * - 零态：72vp 单行舒展搜索容器（对齐 2in1 自由窗冷启动最小高度，零缩放闪烁），无热键徽标、无多余推荐列表；
  * - 展开态：打字后直接显示渐进快筛行 + 单列紧凑 Top-7 列表 + 底部移交提示（无过渡动画）；
  * - 键盘优先：焦点始终留在输入框，支持 ↑↓ / Enter / Ctrl+P / Ctrl+C / Ctrl+Shift+C / Ctrl+K / Ctrl+Enter / Esc。
  */
@@ -43,7 +43,6 @@ const SCOPE_OPTIONS: ScopeOption[] = [
 struct QuickSearch {
   @Local vm: QuickSearchViewModel = new QuickSearchViewModel();
   private inputController: TextInputController = new TextInputController();
-  private resultScroller: Scroller = new Scroller();
   private ctrlPressed: boolean = false;
   private shiftPressed: boolean = false;
   private deleteDialogId: number = -1;
@@ -82,35 +81,6 @@ struct QuickSearch {
 
   private getHostCtx(): common.UIAbilityContext | undefined {
     return this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
-  }
-
-  /** 小屏高度被夹紧时结果区可滚动：键盘/悬停选中项变化时把它滚入视口。 */
-  @Monitor('vm.selectedIndex')
-  onQuickSelectionChanged(): void {
-    this.scrollSelectedIntoView();
-  }
-
-  /** 新一轮结果到达时回到列表顶部，避免沿用上一轮滚动偏移。 */
-  @Monitor('vm.hits')
-  onQuickHitsChanged(): void {
-    try {
-      this.resultScroller.scrollToIndex(0);
-    } catch (_err) {
-      // ignore scroll error before list layout
-    }
-    this.scrollSelectedIntoView();
-  }
-
-  private scrollSelectedIntoView(): void {
-    if (this.vm.hits.length === 0) {
-      return;
-    }
-    const idx: number = Math.max(0, Math.min(this.vm.selectedIndex, this.vm.hits.length - 1));
-    try {
-      this.resultScroller.scrollToIndex(idx, false, ScrollAlign.AUTO);
-    } catch (_err) {
-      // ignore scroll error
-    }
   }
 
   private focusInput(): void {
@@ -358,10 +328,10 @@ struct QuickSearch {
   build() {
     Stack({ alignContent: Alignment.BottomEnd }) {
       Column() {
-        // 顶部单行毛玻璃搜索容器
-        Row({ space: 10 }) {
+        // 顶部单行搜索容器（72vp 舒展比例，与零态窗口高度完全一致，展开结果时输入行零位移）
+        Row({ space: 12 }) {
           SymbolGlyph($r('sys.symbol.magnifyingglass'))
-            .fontSize(20)
+            .fontSize(22)
             .fontColor([AppColor.iconSecondary])
 
           if (this.vm.tokens.length > 0) {
@@ -394,8 +364,8 @@ struct QuickSearch {
           })
             .id(QUICK_INPUT_ID)
             .layoutWeight(1)
-            .height(44)
-            .fontSize(17)
+            .height(48)
+            .fontSize(18)
             .fontColor(AppColor.textPrimary)
             .placeholderColor(AppColor.textTertiary)
             .backgroundColor(Color.Transparent)
@@ -451,8 +421,8 @@ struct QuickSearch {
           }
         }
         .width('100%')
-        .height(56)
-        .padding({ left: 16, right: 16 })
+        .height(QUICK_HEIGHT_ZERO_VP)
+        .padding({ left: 18, right: 16 })
         .alignItems(VerticalAlign.Center)
 
         // 渐进下拉展开区（零态隐藏，输入搜索词后直接显示，无过渡动画）
@@ -514,41 +484,37 @@ struct QuickSearch {
                 .alignItems(VerticalAlign.Center)
               }
 
-              // 结果区改为可滚动 List：当窗口高度被小屏上限（~72% 显示高度）夹紧时，
-              // 7 条以上结果仍可完整滚动查看，不会溢出屏幕底部或被裁掉。
-              List({ space: 0, scroller: this.resultScroller }) {
+              // 最多 7 条命中：直接由内容自然撑开，不使用可滚动 List，也不显示滚动条。
+              Column({ space: 0 }) {
                 ForEach(this.vm.hits, (item: SearchHit, idx: number) => {
-                  ListItem() {
-                    QuickResultRow({
-                      hit: item,
-                      selected: this.vm.selectedIndex === idx,
-                      onHoverSelect: () => {
-                        if (!this.vm.searchPending) {
-                          this.vm.selectedIndex = idx;
-                        }
-                      },
-                      onPrimaryOpen: () => {
-                        if (this.vm.searchPending) {
-                          return;
-                        }
+                  QuickResultRow({
+                    hit: item,
+                    selected: this.vm.selectedIndex === idx,
+                    onHoverSelect: () => {
+                      if (!this.vm.searchPending) {
                         this.vm.selectedIndex = idx;
-                        this.vm.executeAction(this.getHostCtx(), 'open');
-                      },
-                      onContextAction: (target: SearchHit, actionKey: string) => {
-                        if (this.vm.searchPending) {
-                          return;
-                        }
-                        this.vm.selectedIndex = idx;
-                        this.vm.executeActionForItem(this.getHostCtx(), target, actionKey);
                       }
-                    })
-                  }
+                    },
+                    onPrimaryOpen: () => {
+                      if (this.vm.searchPending) {
+                        return;
+                      }
+                      this.vm.selectedIndex = idx;
+                      this.vm.executeAction(this.getHostCtx(), 'open');
+                    },
+                    onContextAction: (target: SearchHit, actionKey: string) => {
+                      if (this.vm.searchPending) {
+                        return;
+                      }
+                      this.vm.selectedIndex = idx;
+                      this.vm.executeActionForItem(this.getHostCtx(), target, actionKey);
+                    }
+                  })
                 }, (item: SearchHit) => item.path)
               }
               .width('100%')
               .layoutWeight(1)
               .padding({ left: 8, right: 8, top: 6, bottom: 6 })
-              .scrollBar(BarState.Auto)
 
               Divider().strokeWidth(0.5).color(AppColor.divider)
 
@@ -581,11 +547,9 @@ struct QuickSearch {
       }
       .width('100%')
       .height('100%')
-      .backgroundBlurStyle(BlurStyle.COMPONENT_ULTRA_THICK, {
-        policy: BlurStyleActivePolicy.ALWAYS_ACTIVE
-      })
+      .backgroundColor(AppColor.surface)
       .borderRadius(16)
-      .border({ width: 0.6, color: AppColor.glassBorder })
+      .border({ width: 0.6, color: AppColor.cardBorder })
       .clip(true)
 
       // 次级动作浮层（Ctrl+K 或右键呼出）
@@ -621,7 +585,7 @@ struct QuickSearch {
           .fontWeight(FontWeight.Medium)
           .fontColor(AppColor.textPrimary)
           .padding({ left: 12, right: 12, top: 6, bottom: 6 })
-          .backgroundBlurStyle(BlurStyle.COMPONENT_THICK)
+          .backgroundColor(AppColor.surface)
           .borderRadius(AppRadius.pill)
           .border({ width: 0.5, color: AppColor.cardBorder })
           .margin({ right: 16, bottom: 40 })

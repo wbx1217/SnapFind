@@ -18,7 +18,8 @@ export const QUICK_MAX_HITS: number = 7;
 export const QUICK_WINDOW_WIDTH_VP: number = 560;
 export const QUICK_REMEMBER_WINDOW_MS: number = 10_000;
 
-export const QUICK_HEIGHT_ZERO_VP: number = 56;
+/** 零态单行高度（vp）：与 HarmonyOS 2in1 自由窗冷启动实测最小初始高度 72vp 对齐，彻底消除首次唤起缩小闪烁。 */
+export const QUICK_HEIGHT_ZERO_VP: number = 72;
 /** 结果区目标高度绝对上限（大屏/高分屏下也不超过该值）。 */
 export const QUICK_MAX_HEIGHT_VP: number = 640;
 /** 结果区高度最多占可用显示高度的比例：小屏（如 1366×768@150%）下避免 7 条结果溢出屏幕底部。 */
@@ -30,8 +31,8 @@ const QUICK_SCOPE_BAR_VP: number = 36;
 const QUICK_EMPTY_BODY_VP: number = 68;
 const QUICK_SIMILAR_BANNER_VP: number = 26;
 const QUICK_ROW_HEIGHT_VP: number = 46;
-/** 列表上下内边距 12vp + 两条 0.5vp 分隔线，避免精确高度比内容少 1vp 导致列表出现 1px 滚动。 */
-const QUICK_LIST_PADDING_VP: number = 13;
+/** 列表上下内边距 12vp + 两条 0.5vp 分隔线 + 外层 0.6vp×2 边框与亚像素余量，确保 7 条结果完全撑开无裁切。 */
+const QUICK_LIST_PADDING_VP: number = 16;
 const QUICK_FOOTER_VP: number = 34;
 
 export function resolveVisualPhase(hasQueryOrTokens: boolean, hitCount: number): QuickVisualPhase {

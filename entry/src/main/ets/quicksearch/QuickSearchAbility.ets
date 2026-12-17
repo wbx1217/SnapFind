@@ -45,53 +45,21 @@ export default class QuickSearchAbility extends UIAbility {
   }
 
   onWindowStageCreate(windowStage: window.WindowStage): void {
-    windowStage.loadContent('pages/QuickSearch', (err) => {
-      if (err.code) {
-        hilog.error(LOG_DOMAIN, TAG, 'loadContent QuickSearch failed: %{public}s', JSON.stringify(err));
-        return;
-      }
-      this.configureWindow(windowStage);
-    });
+    this.prepareWindowAndLoad(windowStage);
   }
 
-  private configureWindow(windowStage: window.WindowStage): void {
+  /**
+   * 关键顺序（HarmonyOS 2in1 WindowManager 实测约束）：
+   * - `loadContent` 之前：先绑定监听 + 强制 `setWindowLimits(72vp, true)` + `resize`，保持首帧高度与零态一致；
+   * - `loadContent` 回调之后：此时 `UIContent` 与默认装饰栏已挂载，必须在这里调用 `setWindowDecorVisible(false)`
+   *   和 `setWindowTitleButtonVisible(false, false, false)`，否则装饰栏会被 `loadContent` 重置回来！
+   */
+  private async prepareWindowAndLoad(windowStage: window.WindowStage): Promise<void> {
+    let win: window.Window | null = null;
     try {
-      const win = windowStage.getMainWindowSync();
+      win = windowStage.getMainWindowSync();
       this.mainWin = win;
       QuickLauncherCoordinator.bindQuickWindow(this.context, win);
-
-      try {
-        win.setWindowDecorVisible(false);
-      } catch (err) {
-        const e = err as BusinessError;
-        hilog.warn(LOG_DOMAIN, TAG, 'setWindowDecorVisible failed: %{public}d', e.code);
-      }
-
-      // 参照 Spotlight / Raycast 范式隐藏全部系统三键（通过 Esc / 失焦 / 热键收起，避免与输入框清空按钮冲突）
-      try {
-        win.setWindowTitleButtonVisible(false, false, false);
-      } catch (err) {
-        const e = err as BusinessError;
-        hilog.warn(LOG_DOMAIN, TAG, 'setWindowTitleButtonVisible failed: %{public}d', e.code);
-      }
-
-      try {
-        win.setWindowBackgroundColor('#00000000');
-      } catch (err) {
-        const e = err as BusinessError;
-        hilog.warn(LOG_DOMAIN, TAG, 'setWindowBackgroundColor failed: %{public}d', e.code);
-      }
-
-      win.setWindowCornerRadius(16).catch((err: BusinessError) => {
-        hilog.warn(LOG_DOMAIN, TAG, 'setWindowCornerRadius failed: %{public}d', err.code);
-      });
-
-      win.setWindowTopmost(true).catch((err: BusinessError) => {
-        hilog.warn(LOG_DOMAIN, TAG, 'setWindowTopmost failed: code=%{public}d', err.code);
-      });
-
-      // 通过 isForcible=true（px 单位，API 15+）突破 2in1 自由窗默认最小高度，解锁至 56vp 单行搜索条。
-      this.applyWindowLimits(true);
 
       if (!this.displayChangeBound) {
         try {
@@ -122,30 +90,58 @@ export default class QuickSearchAbility extends UIAbility {
         this.windowEventBound = true;
       }
 
+      // 通过 isForcible=true（px 单位，API 15+）锁定 2in1 自由窗最小高度至 72vp，与冷启动初始高度完全对齐。
+      await this.applyWindowLimitsAsync(true);
+    } catch (err) {
+      const e = err as BusinessError;
+      hilog.error(LOG_DOMAIN, TAG, 'prepareWindowAndLoad pre-config failed: code=%{public}d', e.code);
+    }
+
+    windowStage.loadContent('pages/QuickSearch', (err) => {
+      if (err.code) {
+        hilog.error(LOG_DOMAIN, TAG, 'loadContent QuickSearch failed: %{public}s', JSON.stringify(err));
+        return;
+      }
+      const targetWin = win ?? this.mainWin;
+      if (targetWin) {
+        try {
+          targetWin.setWindowDecorVisible(false);
+        } catch (e1) {
+          const b1 = e1 as BusinessError;
+          hilog.warn(LOG_DOMAIN, TAG, 'setWindowDecorVisible failed: %{public}d', b1.code);
+        }
+        try {
+          targetWin.setWindowTitleButtonVisible(false, false, false);
+        } catch (e2) {
+          const b2 = e2 as BusinessError;
+          hilog.warn(LOG_DOMAIN, TAG, 'setWindowTitleButtonVisible failed: %{public}d', b2.code);
+        }
+        targetWin.setWindowCornerRadius(16).catch((e3: BusinessError) => {
+          hilog.warn(LOG_DOMAIN, TAG, 'setWindowCornerRadius failed: %{public}d', e3.code);
+        });
+        targetWin.setWindowTopmost(true).catch((e4: BusinessError) => {
+          hilog.warn(LOG_DOMAIN, TAG, 'setWindowTopmost failed: code=%{public}d', e4.code);
+        });
+      }
       // 首次冷启动时 WINDOW_ACTIVE 可能早于 loadContent 回调派发，主动同步一次激活态，
       // 防止 quickVisible 滞留 false 导致首次点击外部失焦无法收起。
       QuickLauncherCoordinator.notifyQuickActivated();
-    } catch (err) {
-      const e = err as BusinessError;
-      hilog.error(LOG_DOMAIN, TAG, 'configureWindow failed: code=%{public}d', e.code);
-    }
+    });
   }
 
   /**
-   * 按窗口当前所在显示器计算宽高限制，并在限制生效后套用**当前期望高度**（而非硬编码 56vp）再居中。
+   * 按窗口当前所在显示器计算宽高限制，并在限制生效后套用**当前期望高度**（而非硬编码 72vp）再居中。
    * 这样用户快速输入已展开到目标高度后，不会被 setWindowLimits 的异步回调压回单行。
    */
   private applyWindowLimits(recenter: boolean): void {
+    this.applyWindowLimitsAsync(recenter);
+  }
+
+  private async applyWindowLimitsAsync(recenter: boolean): Promise<void> {
     const win = this.mainWin;
     if (!win) {
       return;
     }
-    const applyCurrentGeometry = (): void => {
-      QuickLauncherCoordinator.resizeQuickWindow(
-        QuickLauncherCoordinator.getDesiredQuickHeightVp(),
-        recenter
-      );
-    };
     try {
       const disp: display.Display | null = QuickLauncherCoordinator.resolveDisplayForWindow(win);
       const density = disp !== null && disp.densityPixels > 0 ? disp.densityPixels : 2;
@@ -154,22 +150,20 @@ export default class QuickSearchAbility extends UIAbility {
       const minHeightPx = Math.round(QUICK_HEIGHT_ZERO_VP * density);
       const maxHeightVp = computeQuickMaxHeightVp(displayHeightVp);
       const maxHeightPx = Math.round(maxHeightVp * density);
-      win.setWindowLimits({
+      await win.setWindowLimits({
         minWidth: widthPx,
         maxWidth: widthPx,
         minHeight: minHeightPx,
         maxHeight: maxHeightPx
-      }, true).then(() => {
-        applyCurrentGeometry();
-      }).catch((err: BusinessError) => {
-        hilog.warn(LOG_DOMAIN, TAG, 'setWindowLimits failed: code=%{public}d', err.code);
-        applyCurrentGeometry();
-      });
+      }, true);
     } catch (err) {
       const e = err as BusinessError;
-      hilog.warn(LOG_DOMAIN, TAG, 'setWindowLimits threw: code=%{public}d', e.code);
-      applyCurrentGeometry();
+      hilog.warn(LOG_DOMAIN, TAG, 'setWindowLimits failed: code=%{public}d', e.code);
     }
+    await QuickLauncherCoordinator.resizeQuickWindow(
+      QuickLauncherCoordinator.getDesiredQuickHeightVp(),
+      recenter
+    );
   }
 
   onWindowStageDestroy(): void {

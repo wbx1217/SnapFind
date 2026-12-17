@@ -76,9 +76,9 @@ describe('QuickSessionState / 会话记忆、动态高度与失焦门禁', () =>
 });
 
 describe('QuickSessionState / 小屏高度上限与多屏定位（P2-16 / P3-15）', () => {
-  it('浮窗宽度常量为 560vp，零态单行高度 56vp', () => {
+  it('浮窗宽度常量为 560vp，零态单行高度 72vp', () => {
     expect(QUICK_WINDOW_WIDTH_VP).assertEqual(560);
-    expect(QUICK_HEIGHT_ZERO_VP).assertEqual(56);
+    expect(QUICK_HEIGHT_ZERO_VP).assertEqual(72);
     expect(QUICK_MAX_HEIGHT_VP).assertEqual(640);
   });
 
@@ -98,18 +98,18 @@ describe('QuickSessionState / 小屏高度上限与多屏定位（P2-16 / P3-15�
     expect(computeQuickMaxHeightVp(0)).assertEqual(640);
   });
 
-  it('computeWindowHeightVp 不超过传入 maxHeightVp，clampQuickHeightVp 夹在 [56, max]', () => {
+  it('computeWindowHeightVp 不超过传入 maxHeightVp，clampQuickHeightVp 夹在 [72, max]', () => {
     const smallMax = 368;
     expect(computeWindowHeightVp('results', 7, false, smallMax)).assertEqual(smallMax);
     expect(computeWindowHeightVp('results', 7, true, smallMax)).assertEqual(smallMax);
     expect(computeWindowHeightVp('results', 1, false, smallMax) < smallMax).assertTrue();
     expect(computeWindowHeightVp('empty', 0, false, 100)).assertEqual(100);
-    expect(computeWindowHeightVp('zero', 5, false, 100)).assertEqual(56);
+    expect(computeWindowHeightVp('zero', 5, false, 100)).assertEqual(72);
     expect(clampQuickHeightVp(999, 368)).assertEqual(368);
-    expect(clampQuickHeightVp(10, 368)).assertEqual(56);
-    expect(clampQuickHeightVp(Number.NaN, 368)).assertEqual(56);
+    expect(clampQuickHeightVp(10, 368)).assertEqual(72);
+    expect(clampQuickHeightVp(Number.NaN, 368)).assertEqual(72);
     expect(clampQuickHeightVp(200.4, 368)).assertEqual(200);
-    expect(clampQuickHeightVp(200, 10)).assertEqual(56);
+    expect(clampQuickHeightVp(200, 10)).assertEqual(72);
   });
 
   it('尚未发生过收起时输入内容不被全选覆盖；首次唤起仍尊重「无输入则 reset」', () => {
