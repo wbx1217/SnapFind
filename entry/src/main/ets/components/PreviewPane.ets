@@ -150,25 +150,6 @@ export struct PreviewPane {
     }
   }
 
-  @Builder
-  private metaRow(label: string, value: string) {
-    Row({ space: 8 }) {
-      Text(label)
-        .fontSize(AppText.caption)
-        .fontColor(AppColor.textTertiary)
-        .flexShrink(0)
-      Text(value)
-        .fontSize(AppText.caption)
-        .fontColor(AppColor.textPrimary)
-        .textAlign(TextAlign.End)
-        .maxLines(1)
-        .textOverflow({ overflow: TextOverflow.Ellipsis })
-        .layoutWeight(1)
-    }
-    .width('100%')
-    .padding({ top: 10, bottom: 10 })
-  }
-
   private batchSummarySubtitle(): string {
     let totalBytes: bigint = 0n;
     let folderCount: number = 0;
@@ -353,20 +334,64 @@ export struct PreviewPane {
               .padding({ top: AppSpace.xs, bottom: AppSpace.xs })
 
               // 苹果 Finder 简介风格纯平属性列表（无灰底卡片嵌套，仅以发丝线自然分隔）
+              // 注意：直接内联读取 this.item 及其 @Trace 属性，绝不使用按值传参的 @Builder，
+              // 确保 ArkUI V2 在点击切换列表行或视口水合更新元数据时 100% 实时刷新。
               Column() {
-                this.metaRow('类型', this.extLabelOf(this.item))
+                Row({ space: 8 }) {
+                  Text('类型')
+                    .fontSize(AppText.caption)
+                    .fontColor(AppColor.textTertiary)
+                    .flexShrink(0)
+                  Text(this.extLabelOf(this.item))
+                    .fontSize(AppText.caption)
+                    .fontColor(AppColor.textPrimary)
+                    .textAlign(TextAlign.End)
+                    .maxLines(1)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+                    .layoutWeight(1)
+                }
+                .width('100%')
+                .padding({ top: 10, bottom: 10 })
 
                 if ((this.item.hit.kind & KIND_FOLDER) === 0) {
                   Divider()
                     .strokeWidth(0.5)
                     .color(AppColor.divider)
-                  this.metaRow('大小', this.item.shownSize())
+                  Row({ space: 8 }) {
+                    Text('大小')
+                      .fontSize(AppText.caption)
+                      .fontColor(AppColor.textTertiary)
+                      .flexShrink(0)
+                    Text(this.item.shownSize())
+                      .fontSize(AppText.caption)
+                      .fontColor(AppColor.textPrimary)
+                      .textAlign(TextAlign.End)
+                      .maxLines(1)
+                      .textOverflow({ overflow: TextOverflow.Ellipsis })
+                      .layoutWeight(1)
+                  }
+                  .width('100%')
+                  .padding({ top: 10, bottom: 10 })
                 }
 
                 Divider()
                   .strokeWidth(0.5)
                   .color(AppColor.divider)
-                this.metaRow('修改时间', this.item.shownMtime())
+                Row({ space: 8 }) {
+                  Text('修改时间')
+                    .fontSize(AppText.caption)
+                    .fontColor(AppColor.textTertiary)
+                    .flexShrink(0)
+                  Text(this.item.shownMtime())
+                    .fontSize(AppText.caption)
+                    .fontColor(AppColor.textPrimary)
+                    .textAlign(TextAlign.End)
+                    .maxLines(1)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+                    .layoutWeight(1)
+                }
+                .width('100%')
+                .padding({ top: 10, bottom: 10 })
 
                 Divider()
                   .strokeWidth(0.5)
