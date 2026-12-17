@@ -1307,7 +1307,13 @@ export class SearchViewModel {
    * P1-07：授权成功后默认范围已就绪就立即启动扫描（不等目录页保存），
    * 这样用户取消范围抽屉或无改动保存都不会留下「已授权但引擎从未启动」的死状态。
    */
-  async authorizeRoot(): Promise<boolean> {
+  /**
+   * 申请目录授权。
+   * - 首次授权（`startScanImmediately = false`）：只完成授权与默认目录同步，**不立即启动扫描**，
+   *   等待用户在随后弹出的目录选择页点击右上角确认按钮后再由 `refreshSelection()` 触发扫描；
+   * - 写权限补授（`reauthorizeForWrite` 传 `true`）：不弹目录选择页，若范围有变化则立即同步引擎。
+   */
+  async authorizeRoot(startScanImmediately: boolean = false): Promise<boolean> {
     if (this.rootManager === null) {
       return false;
     }
@@ -1329,8 +1335,7 @@ export class SearchViewModel {
         }
       }
       this.syncSelection();
-      if (ok && this.authorized) {
-        // 首次授权：init 启动；重新授权：配置相同为 no-op，根变化则按新范围重扫。
+      if (startScanImmediately && ok && this.authorized) {
         this.applyScanConfig(false);
       }
       return ok;
@@ -1347,7 +1352,7 @@ export class SearchViewModel {
    * RO 回退时 authorize 仍可能返回 true，必须用实际模式判断是否真的拿到写权限。
    */
   async reauthorizeForWrite(): Promise<string> {
-    const ok: boolean = await this.authorizeRoot();
+    const ok: boolean = await this.authorizeRoot(true);
     if (!ok || this.rootManager === null) {
       return '';
     }

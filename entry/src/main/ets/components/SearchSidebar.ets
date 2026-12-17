@@ -27,6 +27,8 @@ export struct SearchSidebar {
 
   @Local hoveredMask: number = -1;
   @Local hoveredRootPath: string = '';
+  @Local rootBounceSeq: number = 0;
+  @Local catBounceSeq: number = 0;
 
   build() {
     Column() {
@@ -74,8 +76,8 @@ export struct SearchSidebar {
                     .renderingStrategy(SymbolRenderingStrategy.MULTIPLE_COLOR)
                     .fontColor(scanRootColors(rootPath))
                     .symbolEffect(
-                      new ScaleSymbolEffect(EffectScope.WHOLE, EffectDirection.UP),
-                      this.isRootActive(rootPath)
+                      new BounceSymbolEffect(EffectScope.WHOLE, EffectDirection.UP),
+                      this.isRootActive(rootPath) ? this.rootBounceSeq : 0
                     )
                   Text(scanRootLabel(rootPath))
                     .fontSize(AppText.body)
@@ -99,7 +101,7 @@ export struct SearchSidebar {
                     ? AppColor.select
                     : (this.hoveredRootPath === rootPath ? AppColor.rowHover : Color.Transparent)
                 )
-                .animation({ duration: 150, curve: Curve.EaseOut })
+                .animation({ duration: 140, curve: Curve.EaseOut })
                 .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.98 })
                 .onHover((isHover: boolean) => {
                   if (isHover) {
@@ -110,6 +112,7 @@ export struct SearchSidebar {
                 })
                 .onClick(() => {
                   this.onInteract();
+                  this.rootBounceSeq += 1;
                   if (this.treemapMode) {
                     this.onTreemapRoot(rootPath);
                   } else {
@@ -168,8 +171,8 @@ export struct SearchSidebar {
         .renderingStrategy(SymbolRenderingStrategy.MULTIPLE_COLOR)
         .fontColor(cat.colors)
         .symbolEffect(
-          new ScaleSymbolEffect(EffectScope.WHOLE, EffectDirection.UP),
-          this.isCategoryActive(cat.mask)
+          new BounceSymbolEffect(EffectScope.WHOLE, EffectDirection.UP),
+          this.isCategoryActive(cat.mask) ? this.catBounceSeq : 0
         )
       Text(cat.label)
         .fontSize(AppText.body)
@@ -186,13 +189,14 @@ export struct SearchSidebar {
         ? AppColor.select
         : (this.hoveredMask === cat.mask ? AppColor.rowHover : Color.Transparent)
     )
-    .animation({ duration: 150, curve: Curve.EaseOut })
+    .animation({ duration: 140, curve: Curve.EaseOut })
     .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.98 })
     .onHover((isHover: boolean) => {
       this.hoveredMask = isHover ? cat.mask : -1;
     })
     .onClick(() => {
       this.onInteract();
+      this.catBounceSeq += 1;
       if (this.treemapMode) {
         this.onTreemapCategory(cat.mask);
       } else {
