@@ -25,6 +25,7 @@ interface MixSegment {
 export struct TreemapInspector {
   @Require @Param vm: TreemapViewModel;
   @Event onInteract: () => void = (): void => {};
+  @Event onSearchInDir: (dirPath: string) => void = (_dirPath: string): void => {};
 
   private lastTopClickAt: number = 0;
   private lastTopClickPath: string = '';
@@ -371,6 +372,33 @@ export struct TreemapInspector {
         })
       }
       .width('100%')
+
+      if (this.selectedIsDir()) {
+        Row({ space: 6 }) {
+          SymbolGlyph($r('sys.symbol.magnifyingglass'))
+            .fontSize(13)
+            .fontColor([AppColor.iconSecondary])
+          Text('在列表中查看此目录')
+            .fontSize(AppText.caption)
+            .fontColor(AppColor.textPrimary)
+            .maxLines(1)
+        }
+        .width('100%')
+        .height(32)
+        .borderRadius(9)
+        .backgroundColor(AppColor.subtleSurface)
+        .border({ width: 0.5, color: AppColor.cardBorder })
+        .justifyContent(FlexAlign.Center)
+        .hoverEffect(HoverEffect.Highlight)
+        .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.97 })
+        .onClick(() => {
+          const path: string = this.selectedPath();
+          if (path.length > 0) {
+            this.onInteract();
+            this.onSearchInDir(path);
+          }
+        })
+      }
     }
   }
 

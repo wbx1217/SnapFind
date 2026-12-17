@@ -285,7 +285,7 @@ export struct PreviewPane {
           .width(52)
           .height(52)
           .borderRadius(16)
-          .backgroundColor(AppColor.subtleSurface)
+          .backgroundColor(AppColor.select)
 
           Text('选择文件查看详情')
             .fontSize(AppText.caption)
@@ -309,7 +309,7 @@ export struct PreviewPane {
                 .width(68)
                 .height(68)
                 .borderRadius(18)
-                .backgroundColor(AppColor.subtleSurface)
+                .backgroundColor(AppColor.select)
 
                 Column({ space: 4 }) {
                   Text(this.item.hit.name)
@@ -447,68 +447,65 @@ export struct PreviewPane {
           .scrollBar(BarState.Off)
           .layoutWeight(1)
 
-          Divider()
-            .strokeWidth(0.5)
-            .color(AppColor.divider)
-
-          // 下部：现代胶囊主操作 + 轻盈中性玻璃次操作 + 4 列无框轻盈工具键
-          Column({ space: 8 }) {
-            // 主操作：干净品牌蓝胶囊
-            Row({ space: 6 }) {
-              SymbolGlyph(this.item.isFolder ? $r('sys.symbol.folder') : $r('sys.symbol.arrow_up_right'))
-                .fontSize(14)
-                .fontColor([AppColor.textOnBrand])
-              Text(this.item.isFolder ? '打开文件夹' : '打开文件')
-                .fontSize(AppText.caption)
-                .fontWeight(FontWeight.Medium)
-                .fontColor(AppColor.textOnBrand)
-                .maxLines(1)
-            }
-            .width('100%')
-            .height(36)
-            .borderRadius(AppRadius.pill)
-            .justifyContent(FlexAlign.Center)
-            .backgroundColor(AppColor.brand)
-            .hoverEffect(HoverEffect.Highlight)
-            .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
-            .onClick(() => {
-              if (this.item !== null) {
-                this.handleOpen(this.item);
-              }
-            })
-
-            // 次操作：快速预览（中性通透玻璃胶囊，仅文件显示）
-            if (!this.item.isFolder) {
-              Row({ space: 6 }) {
-                SymbolGlyph($r('sys.symbol.eye'))
-                  .fontSize(14)
-                  .fontColor([AppColor.iconPrimary])
-                Text('快速预览')
+          // 下部：苹果 Finder 简介风格紧凑双主操作 + 单色轻盈工具键
+          Column({ space: 6 }) {
+            // 主/次操作并排：单行紧凑（32vp），把更多呼吸感留给上方文件信息
+            Row({ space: 8 }) {
+              Row({ space: 5 }) {
+                SymbolGlyph(this.item.isFolder ? $r('sys.symbol.folder') : $r('sys.symbol.arrow_up_right'))
+                  .fontSize(13)
+                  .fontColor([AppColor.textOnBrand])
+                Text(this.item.isFolder ? '打开文件夹' : '打开')
                   .fontSize(AppText.caption)
                   .fontWeight(FontWeight.Medium)
-                  .fontColor(AppColor.textPrimary)
+                  .fontColor(AppColor.textOnBrand)
                   .maxLines(1)
               }
-              .width('100%')
-              .height(34)
-              .borderRadius(AppRadius.pill)
+              .layoutWeight(1)
+              .height(32)
+              .borderRadius(9)
               .justifyContent(FlexAlign.Center)
-              .backgroundColor(AppColor.rowSelected)
-              .border({ width: 0.5, color: AppColor.glassBorder })
+              .backgroundColor(AppColor.brand)
               .hoverEffect(HoverEffect.Highlight)
               .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
               .onClick(() => {
                 if (this.item !== null) {
-                  this.handlePreview(this.item);
+                  this.handleOpen(this.item);
                 }
               })
-            }
 
-            // 4 列无框轻盈工具键（复制 / 定位 / 分享 / 删除）
-            Row({ space: 6 }) {
+              if (!this.item.isFolder) {
+                Row({ space: 5 }) {
+                  SymbolGlyph($r('sys.symbol.eye'))
+                    .fontSize(13)
+                    .fontColor([AppColor.iconPrimary])
+                  Text('预览')
+                    .fontSize(AppText.caption)
+                    .fontWeight(FontWeight.Medium)
+                    .fontColor(AppColor.textPrimary)
+                    .maxLines(1)
+                }
+                .layoutWeight(1)
+                .height(32)
+                .borderRadius(9)
+                .justifyContent(FlexAlign.Center)
+                .backgroundColor(AppColor.rowSelected)
+                .hoverEffect(HoverEffect.Highlight)
+                .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+                .onClick(() => {
+                  if (this.item !== null) {
+                    this.handlePreview(this.item);
+                  }
+                })
+              }
+            }
+            .width('100%')
+
+            // 4 列单色无框轻盈工具键（复制 / 定位 / 分享 / 删除）
+            Row({ space: 4 }) {
               Column({ space: 3 }) {
                 SymbolGlyph($r('sys.symbol.doc_text_on_doc_text'))
-                  .fontSize(16)
+                  .fontSize(15)
                   .fontColor([AppColor.iconPrimary])
                   .symbolEffect(new BounceSymbolEffect(EffectScope.WHOLE, EffectDirection.UP), this.copyBounce)
                 Text('复制')
@@ -516,8 +513,8 @@ export struct PreviewPane {
                   .fontColor(AppColor.textSecondary)
               }
               .layoutWeight(1)
-              .height(48)
-              .borderRadius(10)
+              .height(42)
+              .borderRadius(8)
               .justifyContent(FlexAlign.Center)
               .accessibilityText('复制')
               .backgroundColor(Color.Transparent)
@@ -531,7 +528,7 @@ export struct PreviewPane {
 
               Column({ space: 3 }) {
                 SymbolGlyph($r('sys.symbol.folder'))
-                  .fontSize(16)
+                  .fontSize(15)
                   .renderingStrategy(SymbolRenderingStrategy.MULTIPLE_COLOR)
                   .fontColor(['#D97706', '#F59E0B'])
                   .symbolEffect(new BounceSymbolEffect(EffectScope.WHOLE, EffectDirection.UP), this.locateBounce)
@@ -540,8 +537,8 @@ export struct PreviewPane {
                   .fontColor(AppColor.textSecondary)
               }
               .layoutWeight(1)
-              .height(48)
-              .borderRadius(10)
+              .height(42)
+              .borderRadius(8)
               .justifyContent(FlexAlign.Center)
               .accessibilityText('在文件管理器中定位')
               .backgroundColor(Color.Transparent)
@@ -555,7 +552,7 @@ export struct PreviewPane {
 
               Column({ space: 3 }) {
                 SymbolGlyph($r('sys.symbol.share'))
-                  .fontSize(16)
+                  .fontSize(15)
                   .renderingStrategy(SymbolRenderingStrategy.MULTIPLE_COLOR)
                   .fontColor(['#0284C7', '#38BDF8'])
                   .symbolEffect(new BounceSymbolEffect(EffectScope.WHOLE, EffectDirection.UP), this.shareBounce)
@@ -564,8 +561,8 @@ export struct PreviewPane {
                   .fontColor(AppColor.textSecondary)
               }
               .layoutWeight(1)
-              .height(48)
-              .borderRadius(10)
+              .height(42)
+              .borderRadius(8)
               .justifyContent(FlexAlign.Center)
               .accessibilityText('分享文件')
               .backgroundColor(Color.Transparent)
@@ -581,15 +578,15 @@ export struct PreviewPane {
 
               Column({ space: 3 }) {
                 SymbolGlyph($r('sys.symbol.trash'))
-                  .fontSize(16)
+                  .fontSize(15)
                   .fontColor([AppColor.danger])
                 Text('删除')
                   .fontSize(10.5)
                   .fontColor(AppColor.danger)
               }
               .layoutWeight(1)
-              .height(48)
-              .borderRadius(10)
+              .height(42)
+              .borderRadius(8)
               .justifyContent(FlexAlign.Center)
               .accessibilityText('移至回收站')
               .backgroundColor(Color.Transparent)
@@ -605,7 +602,7 @@ export struct PreviewPane {
             .width('100%')
           }
           .width('100%')
-          .padding({ top: AppSpace.md })
+          .padding({ top: AppSpace.sm })
         }
         .width('100%')
         .height('100%')

@@ -46,7 +46,6 @@ import {
   selectSinglePath,
   toggleMultiSelectPath
 } from '../domain/MultiSelectModel';
-import { pushRecentSearch, removeRecentSearch } from '../domain/RecentSearchHistory';
 import { SimilarListModel, SimilarMappingInput, SimilarRowRef, SimilarSectionState } from '../domain/SimilarListModel';
 
 /** 连续多少次状态读取异常/无效帧后判定状态机失败并停止轮询（500ms × 3 = 1.5s）。 */
@@ -193,8 +192,6 @@ export class SearchViewModel {
   @Trace queryCalibratingHint: boolean = false;
   /** 首次授权并完成首次扫描后递增，驱动界面自动弹出使用指南抽屉。 */
   @Trace onboardingGuideTrigger: number = 0;
-  /** 最近有效搜索历史（仅记录回车或点击命中项时的词，最多 6 条）。 */
-  @Trace recentSearches: string[] = [];
   private similarSeq: number = 0;
   /** 是否已经展示过首次使用指南（持久化在 PreferenceStore）。 */
   private onboardingGuideShown: boolean = false;
@@ -255,8 +252,6 @@ export class SearchViewModel {
   private configCommitPending: boolean = false;
   /** 配置变更窗口内被丢弃的用户查询：提交后以 userInitiated 语义重放（滚动回顶等）。 */
   private deferredUserSearch: boolean = false;
-  /** 用户是否在冷启动异步读盘期间改过对应偏好/历史（P3-07：防止旧值覆盖新值）。 */
-  private userSetRecentSearches: boolean = false;
   /** 已经呈递过的激活失败提示来源值；来源清空后才允许同一文案再次提示（配合 UI 去重）。 */
   private lastMirroredActivationNotice: string = '';
   /** activationNotice 短暂展示后自动清空的定时器（UI @Monitor 依赖「非空 → 空」重置去重状态）。 */
@@ -300,10 +295,6 @@ export class SearchViewModel {
           prefs.saveOnboardingGuideShown(true);
         }
       }
-      const persistedRecent: string[] = await prefs.readRecentSearches();
-      if (!this.destroyed && !this.userSetRecentSearches) {
-        this.recentSearches = persistedRecent;
-      }
       if (this.userSetDisplayCount || this.userSetSortOrder) {
         this.persistPrefs();
       }
@@ -338,50 +329,6 @@ export class SearchViewModel {
     this.onboardingGuideShown = true;
     if (this.prefs !== null) {
       this.prefs.saveOnboardingGuideShown(true);
-    }
-  }
-
-  /** 将当前或指定有效关键词记入最近搜索历史并持久化（仅在提交/打开结果时调用）。 */
-  recordRecentSearch(raw?: string): void {
-    const candidate: string = raw !== undefined ? raw : this.query;
-    const next: string[] = pushRecentSearch(this.recentSearches, candidate);
-    if (next.length === this.recentSearches.length &&
-      next.every((v: string, idx: number): boolean => v === this.recentSearches[idx])) {
-      return;
-    }
-    this.userSetRecentSearches = true;
-    this.recentSearches = next;
-    if (this.prefs !== null) {
-      this.prefs.saveRecentSearches(next);
-    }
-  }
-
-  /** 点击最近搜索胶囊：直接填入关键词并立即搜索。 */
-  applyRecentSearch(term: string): void {
-    this.query = term;
-    this.recordRecentSearch(term);
-    this.doSearch(true);
-  }
-
-  /** 删除单条最近搜索记录。 */
-  removeRecentSearchItem(term: string): void {
-    this.userSetRecentSearches = true;
-    const next: string[] = removeRecentSearch(this.recentSearches, term);
-    this.recentSearches = next;
-    if (this.prefs !== null) {
-      this.prefs.saveRecentSearches(next);
-    }
-  }
-
-  /** 清空全部最近搜索记录。 */
-  clearRecentSearches(): void {
-    if (this.recentSearches.length === 0) {
-      return;
-    }
-    this.userSetRecentSearches = true;
-    this.recentSearches = [];
-    if (this.prefs !== null) {
-      this.prefs.saveRecentSearches([]);
     }
   }
 
@@ -555,6 +502,17 @@ export class SearchViewModel {
   /** 左侧「索引目录」点击：筛选当前目录文件；再次点击同一目录则取消筛选、回到全部目录。 */
   toggleRootFilter(rootPath: string): void {
     this.activeRootPath = this.activeRootPath === rootPath ? '' : rootPath;
+    this.doSearch(true);
+  }
+
+  /** 从空间分析一键跳转至列表并限定到指定目录（保留当前排序，清空旧关键词与干扰筛选）。 */
+  scopeToDirectory(dirPath: string): void {
+    this.activeRootPath = dirPath;
+    this.activeMask = KIND_ALL;
+    this.extFilter = [];
+    this.customExts = [];
+    this.query = '';
+    this.queryTokens = [];
     this.doSearch(true);
   }
 

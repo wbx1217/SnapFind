@@ -1,3 +1,4 @@
+import { DISPLAY_COUNT_OPTIONS } from '../common/constants/AppConfig';
 import { AppColor, AppRadius } from '../common/theme/AppTheme';
 import { HOTKEY_PRESETS, HotkeySpec } from '../domain/QuickLauncherPolicy';
 import { QuickLauncherCoordinator } from '../data/service/QuickLauncherCoordinator';
@@ -11,9 +12,11 @@ import { QuickLauncherCoordinator } from '../data/service/QuickLauncherCoordinat
 @ComponentV2
 export struct LauncherSettingsSheet {
   @Param sheetWidth: number = 380;
+  @Param displayCount: number = 100;
   @Param canRebuildIndex: boolean = false;
   @Param indexBusy: boolean = false;
   @Event onClose: () => void = () => {};
+  @Event onDisplayCountChange: (n: number) => void = () => {};
   @Event onRebuildIndex: () => void = () => {};
 
   @Local activeHotkeyLabel: string = QuickLauncherCoordinator.getActiveHotkeyLabel();
@@ -288,7 +291,51 @@ export struct LauncherSettingsSheet {
 
           Divider().strokeWidth(0.5).color(AppColor.divider)
 
-          // 索引维护：全盘重建（低频兜底入口；顶栏刷新默认走增量扫描）
+          // 列表显示上限（从主筛选条收拢至此，保持搜索主界面克制简洁）
+          Column({ space: 10 }) {
+            Row({ space: 12 }) {
+              Column({ space: 4 }) {
+                Text('列表显示上限')
+                  .fontSize(13)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor(AppColor.textPrimary)
+                Text('单次搜索结果列表中最多展示的条目数。')
+                  .fontSize(12)
+                  .fontColor(AppColor.textSecondary)
+              }
+              .layoutWeight(1)
+              .alignItems(HorizontalAlign.Start)
+            }
+            .width('100%')
+
+            Row({ space: 6 }) {
+              ForEach(DISPLAY_COUNT_OPTIONS, (n: number) => {
+                Text(`${n} 条`)
+                  .fontSize(12)
+                  .fontWeight(this.displayCount === n ? FontWeight.Medium : FontWeight.Regular)
+                  .fontColor(this.displayCount === n ? AppColor.textEmphasize : AppColor.textSecondary)
+                  .padding({ left: 12, right: 12, top: 6, bottom: 6 })
+                  .borderRadius(8)
+                  .backgroundColor(this.displayCount === n ? AppColor.rowSelected : AppColor.rowHover)
+                  .border({
+                    width: 0.5,
+                    color: this.displayCount === n ? AppColor.glassBorder : AppColor.cardBorder
+                  })
+                  .hoverEffect(HoverEffect.Highlight)
+                  .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+                  .onClick(() => {
+                    this.onDisplayCountChange(n);
+                  })
+              }, (n: number): string => `${n}`)
+            }
+            .width('100%')
+          }
+          .width('100%')
+          .alignItems(HorizontalAlign.Start)
+
+          Divider().strokeWidth(0.5).color(AppColor.divider)
+
+          // 索引维护：全盘重建（低频兜底入口；左下角刷新默认走增量扫描）
           Column({ space: 10 }) {
             Row({ space: 12 }) {
               Column({ space: 4 }) {
@@ -296,7 +343,7 @@ export struct LauncherSettingsSheet {
                   .fontSize(13)
                   .fontWeight(FontWeight.Medium)
                   .fontColor(AppColor.textPrimary)
-                Text('顶栏刷新默认使用快速增量更新。如遇到老目录文件大小或内容未同步，可在此强制全量重新扫描。')
+                Text('左下角刷新默认使用快速增量更新。如遇到老目录文件大小或内容未同步，可在此强制全量重新扫描。')
                   .fontSize(12)
                   .fontColor(AppColor.textSecondary)
                   .lineHeight(17)

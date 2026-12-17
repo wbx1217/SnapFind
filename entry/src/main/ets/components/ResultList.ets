@@ -1,7 +1,7 @@
 import { BusinessError } from '@kit.BasicServicesKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { LOG_DOMAIN, LOG_TAG } from '../common/constants/AppConfig';
-import { KIND_ALL } from '../common/constants/SearchKinds';
+import { SORT_MTIME, SORT_NAME, SORT_SIZE } from '../common/constants/SearchKinds';
 import { AppColor, AppSpace, AppText } from '../common/theme/AppTheme';
 import { ResultItem } from '../data/model/ResultItem';
 import { SimilarListModel } from '../domain/SimilarListModel';
@@ -28,6 +28,8 @@ export struct ResultList {
   @Event onRequestDelete: (item: ResultItem) => void = (_item: ResultItem): void => {};
 
   @Local hoveredIndex: number = -1;
+  @Local hoveredCol: number = -1;
+  @Local sortPulseSeq: number = 0;
   @Local contextMenuPath: string = '';
   private scrollResetTimer: number = -1;
 
@@ -143,39 +145,13 @@ export struct ResultList {
       return '试试减少关键词或检查拼写';
     }
     if (this.vm.indexedCount === 0) {
-      return '可在右上角「范围」中添加更多目录，或点击顶栏刷新重新扫描';
+      return '可在右上角「范围」中添加更多目录，或点击左下角刷新重试';
     }
-    return '试试调整搜索条件或点击顶栏刷新重新扫描';
+    return '试试调整搜索条件或点击左下角刷新重试';
   }
 
   build() {
     Column() {
-      // 表头：精简只展示「匹配 n 项」，多选态下右侧轻提示「已选 m 项 · 取消」
-      Row() {
-        Text(`匹配 ${this.vm.totalMatched} 项`)
-          .fontSize(12)
-          .fontWeight(FontWeight.Medium)
-          .fontColor(AppColor.textTertiary)
-        Blank()
-        if (this.vm.selectedPaths.length > 1) {
-          Row({ space: 8 }) {
-            Text(`已选 ${this.vm.selectedPaths.length} 项`)
-              .fontSize(12)
-              .fontWeight(FontWeight.Medium)
-              .fontColor(AppColor.textEmphasize)
-            Text('取消多选')
-              .fontSize(12)
-              .fontColor(AppColor.textTertiary)
-              .hoverEffect(HoverEffect.Highlight)
-              .onClick(() => {
-                this.vm.clearMultiSelect();
-              })
-          }
-        }
-      }
-      .width('100%')
-      .height(32)
-      .padding({ left: AppSpace.lg, right: AppSpace.lg, top: 4 })
 
       if (!this.vm.initialized) {
         // 冷启动检查持久化授权的极短间隙，只给轻柔准备态，绝不闪现「未授权」。
@@ -376,6 +352,171 @@ export struct ResultList {
           .backgroundColor(AppColor.select)
         }
 
+        // Everything 风格紧凑三列表头：名称（左）— 大小（右）| 修改日期（左）；无底线，悬停纯文字/图标提亮
+        if (this.vm.hits.length > 0) {
+          Row() {
+            // 名称列（左对齐）
+            Row({ space: 6 }) {
+              SymbolGlyph($r('sys.symbol.textformat'))
+                .fontSize(14)
+                .renderingStrategy(
+                  this.vm.sortOrder.field === SORT_NAME
+                    ? SymbolRenderingStrategy.MULTIPLE_COLOR
+                    : SymbolRenderingStrategy.SINGLE
+                )
+                .fontColor(
+                  this.vm.sortOrder.field === SORT_NAME
+                    ? ['#0A59F7', '#60A5FA']
+                    : [this.hoveredCol === SORT_NAME ? AppColor.iconPrimary : AppColor.iconSecondary]
+                )
+                .symbolEffect(
+                  new BounceSymbolEffect(EffectScope.WHOLE, EffectDirection.UP),
+                  this.vm.sortOrder.field === SORT_NAME ? this.sortPulseSeq : 0
+                )
+                .animation({ duration: 140, curve: Curve.EaseOut })
+              Text('名称')
+                .fontSize(13)
+                .fontWeight(this.vm.sortOrder.field === SORT_NAME ? FontWeight.Medium : FontWeight.Regular)
+                .fontColor(
+                  this.vm.sortOrder.field === SORT_NAME
+                    ? AppColor.textEmphasize
+                    : (this.hoveredCol === SORT_NAME ? AppColor.textPrimary : AppColor.textSecondary)
+                )
+                .animation({ duration: 140, curve: Curve.EaseOut })
+            }
+            .layoutWeight(1)
+            .height('100%')
+            .padding({ left: 4, right: 10 })
+            .justifyContent(FlexAlign.Start)
+            .alignItems(VerticalAlign.Center)
+            .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.98 })
+            .onHover((isHover: boolean) => {
+              if (isHover) {
+                this.hoveredCol = SORT_NAME;
+              } else if (this.hoveredCol === SORT_NAME) {
+                this.hoveredCol = -1;
+              }
+            })
+            .onClick(() => {
+              this.onRowInteract();
+              this.sortPulseSeq += 1;
+              this.vm.onSortChanged(SORT_NAME);
+            })
+
+            Divider()
+              .vertical(true)
+              .height(14)
+              .strokeWidth(0.5)
+              .color(AppColor.divider)
+
+            // 大小列（右对齐，紧贴右侧修改日期列，78vp 与数据列精确一致）
+            Row({ space: 5 }) {
+              SymbolGlyph($r('sys.symbol.externaldrive'))
+                .fontSize(14)
+                .renderingStrategy(
+                  this.vm.sortOrder.field === SORT_SIZE
+                    ? SymbolRenderingStrategy.MULTIPLE_COLOR
+                    : SymbolRenderingStrategy.SINGLE
+                )
+                .fontColor(
+                  this.vm.sortOrder.field === SORT_SIZE
+                    ? ['#0A59F7', '#60A5FA']
+                    : [this.hoveredCol === SORT_SIZE ? AppColor.iconPrimary : AppColor.iconSecondary]
+                )
+                .symbolEffect(
+                  new BounceSymbolEffect(EffectScope.WHOLE, EffectDirection.UP),
+                  this.vm.sortOrder.field === SORT_SIZE ? this.sortPulseSeq : 0
+                )
+                .animation({ duration: 140, curve: Curve.EaseOut })
+              Text('大小')
+                .fontSize(13)
+                .fontWeight(this.vm.sortOrder.field === SORT_SIZE ? FontWeight.Medium : FontWeight.Regular)
+                .fontColor(
+                  this.vm.sortOrder.field === SORT_SIZE
+                    ? AppColor.textEmphasize
+                    : (this.hoveredCol === SORT_SIZE ? AppColor.textPrimary : AppColor.textSecondary)
+                )
+                .animation({ duration: 140, curve: Curve.EaseOut })
+            }
+            .width(78)
+            .height('100%')
+            .padding({ left: 4, right: 10 })
+            .justifyContent(FlexAlign.End)
+            .alignItems(VerticalAlign.Center)
+            .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.98 })
+            .onHover((isHover: boolean) => {
+              if (isHover) {
+                this.hoveredCol = SORT_SIZE;
+              } else if (this.hoveredCol === SORT_SIZE) {
+                this.hoveredCol = -1;
+              }
+            })
+            .onClick(() => {
+              this.onRowInteract();
+              this.sortPulseSeq += 1;
+              this.vm.onSortChanged(SORT_SIZE);
+            })
+
+            Divider()
+              .vertical(true)
+              .height(14)
+              .strokeWidth(0.5)
+              .color(AppColor.divider)
+
+            // 修改日期列（左对齐，与左侧大小列紧凑挨在一起，104vp 与数据列精确一致）
+            Row({ space: 5 }) {
+              SymbolGlyph($r('sys.symbol.calendar'))
+                .fontSize(14)
+                .renderingStrategy(
+                  this.vm.sortOrder.field === SORT_MTIME
+                    ? SymbolRenderingStrategy.MULTIPLE_COLOR
+                    : SymbolRenderingStrategy.SINGLE
+                )
+                .fontColor(
+                  this.vm.sortOrder.field === SORT_MTIME
+                    ? ['#0A59F7', '#60A5FA']
+                    : [this.hoveredCol === SORT_MTIME ? AppColor.iconPrimary : AppColor.iconSecondary]
+                )
+                .symbolEffect(
+                  new BounceSymbolEffect(EffectScope.WHOLE, EffectDirection.UP),
+                  this.vm.sortOrder.field === SORT_MTIME ? this.sortPulseSeq : 0
+                )
+                .animation({ duration: 140, curve: Curve.EaseOut })
+              Text('修改日期')
+                .fontSize(13)
+                .fontWeight(this.vm.sortOrder.field === SORT_MTIME ? FontWeight.Medium : FontWeight.Regular)
+                .fontColor(
+                  this.vm.sortOrder.field === SORT_MTIME
+                    ? AppColor.textEmphasize
+                    : (this.hoveredCol === SORT_MTIME ? AppColor.textPrimary : AppColor.textSecondary)
+                )
+                .animation({ duration: 140, curve: Curve.EaseOut })
+            }
+            .width(104)
+            .height('100%')
+            .padding({ left: 10, right: 2 })
+            .justifyContent(FlexAlign.Start)
+            .alignItems(VerticalAlign.Center)
+            .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.98 })
+            .onHover((isHover: boolean) => {
+              if (isHover) {
+                this.hoveredCol = SORT_MTIME;
+              } else if (this.hoveredCol === SORT_MTIME) {
+                this.hoveredCol = -1;
+              }
+            })
+            .onClick(() => {
+              this.onRowInteract();
+              this.sortPulseSeq += 1;
+              this.vm.onSortChanged(SORT_MTIME);
+            })
+          }
+          .width('100%')
+          .height(34)
+          .padding({ left: 16, right: 12, top: 2 })
+          .alignItems(VerticalAlign.Center)
+        }
+
         // ADR-005 约束：主列表 List 内仅包含唯一 Repeat，绝不混用 ListItem/ForEach。
         if (this.vm.hits.length > 0) {
           List({ scroller: this.listScroller }) {
@@ -393,7 +534,6 @@ export struct ResultList {
                     animBatchAt: this.vm.animBatchAt,
                     onSelect: (ctrl: boolean, shift: boolean) => {
                       this.onRowInteract();
-                      this.vm.recordRecentSearch();
                       this.vm.selectItem(ri.item, ctrl, shift);
                     },
                     onHoverChanged: (hovered: boolean) => {
@@ -449,30 +589,17 @@ export struct ResultList {
           })
         }
 
-        // 「相似结果」独立折叠面板（位于主 Repeat 列表外，严格遵守 ADR-005 单一 Repeat 约束）
-        if (this.vm.similarState !== 'hidden') {
+        // 仅在主结果为 0 时自动兜底展示相似结果（正常搜到结果时不再显示「相似结果」折叠条）
+        if (this.vm.similarState === 'auto_fallback') {
           Column() {
-            Divider().strokeWidth(0.5).color(AppColor.divider)
             Row({ space: 8 }) {
-              SymbolGlyph(
-                !this.isSimilarHeaderInteractive() || (this.vm.similarState === 'collapsed' && this.vm.similarCheckedEmpty)
-                  ? $r('sys.symbol.info_circle')
-                  : (this.vm.similarState === 'expanded'
-                    ? $r('sys.symbol.chevron_down')
-                    : $r('sys.symbol.chevron_right'))
-              )
+              SymbolGlyph($r('sys.symbol.info_circle'))
                 .fontSize(13)
                 .fontColor([AppColor.iconSecondary])
               Text(
                 this.vm.similarLoading
                   ? '正在查找相似结果…'
-                  : (this.vm.similarState === 'auto_fallback'
-                    ? `未找到完全匹配，以下为相似结果（${this.vm.similarHits.length} 项）`
-                    : (this.vm.similarState === 'expanded'
-                      ? `相似结果（${this.vm.similarHits.length} 项）`
-                      : (this.vm.similarCheckedEmpty
-                        ? '暂无更多相似结果'
-                        : '相似结果（点击或按回车展开）')))
+                  : `未找到完全匹配，以下为相似结果（${this.vm.similarHits.length} 项）`
               )
                 .fontSize(AppText.caption)
                 .fontColor(AppColor.textSecondary)
@@ -480,24 +607,7 @@ export struct ResultList {
             .width('100%')
             .height(36)
             .padding({ left: AppSpace.lg, right: AppSpace.lg })
-            .backgroundColor(
-              this.vm.similarFocused && this.isSimilarHeaderInteractive() ? AppColor.select : Color.Transparent
-            )
-            .accessibilityText(
-              this.isSimilarHeaderInteractive()
-                ? (this.vm.similarState === 'expanded' ? '收起相似结果' : '展开相似结果')
-                : '相似结果提示，不提供展开或收起'
-            )
-            .hoverEffect(
-              this.isSimilarHeaderInteractive() ? HoverEffect.Highlight : HoverEffect.None
-            )
-            .onClick(() => {
-              if (!this.isSimilarHeaderInteractive()) {
-                return;
-              }
-              this.onRowInteract();
-              this.vm.toggleSimilarSection();
-            })
+            .accessibilityText('相似结果提示')
 
             if (SimilarListModel.showsSimilarHits(this.vm.similarState, this.vm.similarHits.length)) {
               List({ scroller: this.similarScroller }) {
@@ -514,7 +624,6 @@ export struct ResultList {
                       animBatchAt: this.vm.animBatchAt,
                       onSelect: (ctrl: boolean, shift: boolean) => {
                         this.onRowInteract();
-                        this.vm.recordRecentSearch();
                         this.vm.selectItem(simItem, ctrl, shift);
                       },
                       onHoverChanged: (_hovered: boolean) => {},
@@ -548,6 +657,27 @@ export struct ResultList {
           }
           .width('100%')
           .layoutWeight(this.vm.hits.length === 0 ? 1 : 0)
+        }
+
+        // 仅多选态临时浮现极简取消条（无分割线）；常态列表直接通底，匹配数已移至顶栏搜索框内
+        if (this.vm.selectedPaths.length > 1) {
+          Row({ space: 10 }) {
+            Text(`已选 ${this.vm.selectedPaths.length} 项`)
+              .fontSize(AppText.micro)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(AppColor.textEmphasize)
+            Text('取消多选')
+              .fontSize(AppText.micro)
+              .fontColor(AppColor.textSecondary)
+              .hoverEffect(HoverEffect.Highlight)
+              .onClick(() => {
+                this.vm.clearMultiSelect();
+              })
+          }
+          .width('100%')
+          .height(28)
+          .padding({ left: 20, right: 20 })
+          .alignItems(VerticalAlign.Center)
         }
       }
     }

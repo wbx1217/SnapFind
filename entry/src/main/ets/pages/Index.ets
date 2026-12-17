@@ -20,8 +20,9 @@ import { HelpGuideSheet } from '../components/HelpGuideSheet';
 import { LauncherSettingsSheet } from '../components/LauncherSettingsSheet';
 import { PreviewPane } from '../components/PreviewPane';
 import { ResultList } from '../components/ResultList';
-import { SearchFilterBar } from '../components/SearchFilterBar';
+import { SearchFilterButton } from '../components/SearchFilterButton';
 import { SearchSidebar } from '../components/SearchSidebar';
+import { TopbarActionButton } from '../components/TopbarActionButton';
 import { TreemapCanvas } from '../components/TreemapCanvas';
 import { TreemapInspector } from '../components/TreemapInspector';
 import { ResultItem } from '../data/model/ResultItem';
@@ -67,6 +68,8 @@ const FILE_QUICK_ACTIONS: QuickActionDef[] = [
 const BP_COMPACT: number = 820;
 /** 更窄断点：顶栏状态胶囊收起计数文字，仅保留刷新图标与无障碍状态，进一步把宽度让给搜索框。 */
 const BP_NARROW: number = 640;
+/** 顶栏右侧 5 枚功能按钮统一显隐文案的响应式阈值：低于该宽度全部收敛为纯图标。 */
+const BP_TOPBAR_LABELS: number = 960;
 const BP_WIDE: number = 1280;
 
 /**
@@ -103,8 +106,6 @@ struct Index {
    * 注意：精确的 Tab 顺序与隐式可聚焦容器行为仍需在 2in1 真机/模拟器逐项验证。
    */
   @Local workspaceFocused: boolean = false;
-  @Local showRecentSearches: boolean = false;
-  private recentBlurTimer: number = -1;
   @Local showTokenOverflowPopup: boolean = false;
   @Local searchBarWidth: number = 460;
   @Local showQuickActions: boolean = false;
@@ -115,7 +116,6 @@ struct Index {
   private deletingPaths: Set<string> = new Set<string>();
   private searchCursorStart: number = 0;
   private searchCursorEnd: number = 0;
-  private customExtFocused: boolean = false;
   private disposed: boolean = false;
   private authorizing: boolean = false;
   private openingDirectory: boolean = false;
@@ -266,10 +266,6 @@ struct Index {
       clearTimeout(this.onboardingGuideTimer);
       this.onboardingGuideTimer = -1;
     }
-    if (this.recentBlurTimer >= 0) {
-      clearTimeout(this.recentBlurTimer);
-      this.recentBlurTimer = -1;
-    }
     QuickLauncherCoordinator.setMainCallbacks(null, null, null, null);
     this.closeDeleteDialog();
     this.vm.offStatus(this.statusListener);
@@ -331,8 +327,6 @@ struct Index {
       // ignore
     }
     this.searchInputFocused = false;
-    this.showRecentSearches = false;
-    this.customExtFocused = false;
     try {
       this.getUIContext().getFocusController().requestFocus(WORKSPACE_FOCUS_ID);
     } catch (err) {
@@ -473,6 +467,10 @@ struct Index {
   /** P2-20：低于 820vp 预览/空间详情自动隐藏，不受用户此前手动开关影响；详情开关按钮同时隐藏。 */
   private canShowDetailPane(): boolean {
     return this.windowWidth >= BP_COMPACT;
+  }
+
+  private showTopbarLabels(): boolean {
+    return this.windowWidth >= BP_TOPBAR_LABELS;
   }
 
   private sidebarWidth(): number {
@@ -773,7 +771,7 @@ struct Index {
     }
 
     if (ctrlPressed && shiftPressed && event.keyCode === KeyCode.KEYCODE_C
-      && !this.vm.searchPending && !this.searchInputFocused && !this.customExtFocused) {
+      && !this.vm.searchPending && !this.searchInputFocused) {
       const selected: ResultItem[] = this.vm.selectedItems;
       if (selected.length > 1) {
         const joined: string = selected.map((it: ResultItem): string => it.path).join('\n');
@@ -792,7 +790,7 @@ struct Index {
 
     if (ctrlPressed && !shiftPressed && event.keyCode === KeyCode.KEYCODE_C
       && this.workspaceFocused && !this.vm.searchPending
-      && !this.searchInputFocused && !this.customExtFocused && this.viewMode === 0) {
+      && !this.searchInputFocused && this.viewMode === 0) {
       const selected: ResultItem[] = this.vm.getSelectedItems();
       if (selected.length > 1) {
         this.batchCopyItems(selected);
@@ -823,7 +821,7 @@ struct Index {
     // 即使用户此刻用 Tab 把焦点停在顶栏或侧栏控件上，也不应落到列表的“清关键词”语义。
     // 输入框聚焦时例外：保留 Esc 清空搜索词/失焦的文本编辑习惯。
     if (this.viewMode === 1 && event.keyCode === KeyCode.KEYCODE_ESCAPE
-      && !this.searchInputFocused && !this.customExtFocused) {
+      && !this.searchInputFocused) {
       if (this.handleTreemapKey(event)) {
         event.stopPropagation();
         return;
@@ -832,7 +830,7 @@ struct Index {
 
     // P1-10：仅工作台锚点真正持有焦点时，空间模式才接管单键；焦点在顶栏/侧栏/按钮时交给控件自身。
     // 输入框聚焦时不抢，Esc 仍走下面的「清空搜索词」分支。
-    if (this.viewMode === 1 && this.workspaceFocused && !this.searchInputFocused && !this.customExtFocused) {
+    if (this.viewMode === 1 && this.workspaceFocused && !this.searchInputFocused) {
       if (this.handleTreemapKey(event)) {
         event.stopPropagation();
       }
@@ -842,11 +840,6 @@ struct Index {
     // P3-09：工作台 Esc 与输入框 Esc 保持同一逐级清空顺序：
     // 多选 → 关键词 → 条件胶囊 → 目录范围胶囊 → 交还工作台/控件。
     if (event.keyCode === KeyCode.KEYCODE_ESCAPE) {
-      if (this.customExtFocused) {
-        this.focusWorkspace();
-        event.stopPropagation();
-        return;
-      }
       if (this.vm.selectedPaths.length > 1) {
         this.vm.clearMultiSelect();
         event.stopPropagation();
@@ -877,7 +870,7 @@ struct Index {
     if (event.keyCode === KeyCode.KEYCODE_DPAD_DOWN) {
       // 箭头：仅「工作台获焦」或「搜索框内按 ↓」（保留从搜索框直接下移选中的既有行为）生效；
       // 焦点在侧栏/顶栏控件上时交给控件自身做方向键导航。
-      if (this.customExtFocused || (!this.workspaceFocused && !this.searchInputFocused)) {
+      if (!this.workspaceFocused && !this.searchInputFocused) {
         return;
       }
       if (this.searchInputFocused) {
@@ -892,7 +885,7 @@ struct Index {
     }
 
     if (event.keyCode === KeyCode.KEYCODE_DPAD_UP) {
-      if (this.customExtFocused || (!this.workspaceFocused && !this.searchInputFocused)) {
+      if (!this.workspaceFocused && !this.searchInputFocused) {
         return;
       }
       if (this.searchInputFocused) {
@@ -909,7 +902,7 @@ struct Index {
     // 仅工作台锚点获焦时，承接无修饰键 Enter 打开、Space 快速预览与 Delete 删除；
     // Tab 到侧栏/顶栏按钮后这些键必须只触发控件自身，不得打开结果。
     if ((event.keyCode === KeyCode.KEYCODE_ENTER || event.keyCode === KeyCode.KEYCODE_NUMPAD_ENTER)
-      && this.workspaceFocused && !this.searchInputFocused && !this.customExtFocused) {
+      && this.workspaceFocused && !this.searchInputFocused) {
       if (this.vm.similarFocused && SimilarListModel.isHeaderInteractive(this.vm.similarState)) {
         this.vm.toggleSimilarSection();
         this.scrollSelectionIntoView(this.vm.hits.length);
@@ -923,7 +916,7 @@ struct Index {
     }
 
     if (event.keyCode === KeyCode.KEYCODE_SPACE
-      && this.workspaceFocused && !this.vm.searchPending && !this.searchInputFocused && !this.customExtFocused) {
+      && this.workspaceFocused && !this.vm.searchPending && !this.searchInputFocused) {
       if (this.vm.similarFocused && SimilarListModel.isHeaderInteractive(this.vm.similarState)) {
         this.vm.toggleSimilarSection();
         event.stopPropagation();
@@ -939,7 +932,7 @@ struct Index {
 
     if (event.keyCode === KeyCode.KEYCODE_FORWARD_DEL
       && this.workspaceFocused && !this.vm.searchPending
-      && !this.searchInputFocused && !this.customExtFocused && this.viewMode === 0) {
+      && !this.searchInputFocused && this.viewMode === 0) {
       const selected: ResultItem[] = this.vm.getSelectedItems();
       if (selected.length > 1) {
         this.requestBatchDeleteItems(selected);
@@ -1745,6 +1738,11 @@ struct Index {
             onInteract: () => {
               this.focusWorkspace();
             },
+            onSearchInDir: (dirPath: string) => {
+              this.vm.scopeToDirectory(dirPath);
+              this.switchViewMode(0);
+              this.focusSearchLater();
+            },
           })
         }
         .height('100%')
@@ -1958,26 +1956,11 @@ struct Index {
                 .fontColor(AppColor.textPrimary)
                 .copyOption(CopyOptions.LocalDevice)
                 .onFocus(() => {
-                  if (this.recentBlurTimer >= 0) {
-                    clearTimeout(this.recentBlurTimer);
-                    this.recentBlurTimer = -1;
-                  }
                   this.searchInputFocused = true;
-                  this.showRecentSearches = true;
                 })
                 .onBlur(() => {
                   this.searchInputFocused = false;
                   this.vm.setComposingIme(false);
-                  // 延迟 160ms 收起最近搜索胶囊，确保鼠标点击胶囊或删除叉号时先完成 onClick。
-                  if (this.recentBlurTimer >= 0) {
-                    clearTimeout(this.recentBlurTimer);
-                  }
-                  this.recentBlurTimer = setTimeout(() => {
-                    this.recentBlurTimer = -1;
-                    if (!this.searchInputFocused) {
-                      this.showRecentSearches = false;
-                    }
-                  }, 160) as number;
                 })
                 .onWillInsert((info: InsertValue): boolean => {
                   this.vm.setComposingIme(false);
@@ -1994,7 +1977,6 @@ struct Index {
                   this.treemapVm.onQueryChanged(value);
                 })
                 .onSubmit(() => {
-                  this.vm.recordRecentSearch();
                   if (this.viewMode === 1) {
                     this.focusWorkspace();
                   } else {
@@ -2002,6 +1984,16 @@ struct Index {
                   }
                 })
                 .onKeyPreIme((event: KeyEvent): boolean => this.handleSearchPreImeKey(event))
+
+              // 内嵌匹配计数（VS Code / Linear 风格）：打字时顺眼即见，彻底解放列表底部空间
+              if (this.viewMode === 0 && this.vm.authorized && this.vm.selectedCount > 0) {
+                Text(`${this.vm.totalMatched} 项`)
+                  .fontSize(AppText.micro)
+                  .fontColor(AppColor.textTertiary)
+                  .maxLines(1)
+                  .flexShrink(0)
+                  .margin({ left: 6, right: 2 })
+              }
 
               if (this.vm.query.length > 0 || this.vm.queryTokens.length > 0) {
                 SymbolGlyph($r('sys.symbol.xmark_circle_fill'))
@@ -2040,108 +2032,82 @@ struct Index {
           .justifyContent(FlexAlign.Start)
           .alignItems(VerticalAlign.Center)
 
-          // 右侧：详情开关（列表与空间分布共用）+ 目录范围 + 指南 + 设置（顶栏保持安静整洁）
-          Row({ space: this.windowWidth >= BP_NARROW ? AppSpace.sm : 4 }) {
-            // 右侧详情栏开关（列表模式控制 PreviewPane，空间分布模式控制 TreemapInspector）。
-            // 窄窗下详情栏强制自动收起，开关一并隐藏，避免点了也无法显示。
-            if (this.canShowDetailPane()) {
-              Row({ space: 5 }) {
-                SymbolGlyph($r('sys.symbol.info_circle'))
-                  .fontSize(15)
-                  .renderingStrategy(SymbolRenderingStrategy.MULTIPLE_COLOR)
-                  .fontColor(['#6366F1', '#A5B4FC'])
-                  .symbolEffect(
-                    new ScaleSymbolEffect(EffectScope.WHOLE, EffectDirection.UP),
-                    this.isDetailPaneVisible()
-                  )
-                Text('详情')
-                  .fontSize(AppText.caption)
-                  .fontWeight(this.isDetailPaneVisible() ? FontWeight.Medium : FontWeight.Regular)
-                  .fontColor(this.isDetailPaneVisible() ? AppColor.textPrimary : AppColor.textSecondary)
-              }
-              .height(32)
-              .padding({ left: 10, right: 10 })
-              .borderRadius(9)
-              .accessibilityText('切换详情面板')
-              .backgroundColor(this.isDetailPaneVisible() ? AppColor.rowSelected : Color.Transparent)
-              .hoverEffect(HoverEffect.Highlight)
-              .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
-              .onClick(() => {
-                if (this.viewMode === 1) {
-                  this.getUIContext().animateTo({ duration: 240, curve: Curve.Friction }, () => {
-                    this.treemapVm.toggleInspector();
-                  });
-                } else {
-                  this.getUIContext().animateTo({ duration: 240, curve: Curve.Friction }, () => {
-                    this.vm.togglePreview();
-                  });
-                }
+          // 右侧：统一复用 TopbarActionButton（筛选 / 详情 / 范围 / 指南 / 设置行为、配色与响应式 100% 一致）
+          Row({ space: this.windowWidth >= BP_NARROW ? 4 : 2 }) {
+            if (this.viewMode === 0) {
+              SearchFilterButton({
+                vm: this.vm,
+                showLabel: this.showTopbarLabels(),
+                onInteract: () => {
+                  this.focusWorkspace();
+                },
               })
             }
 
-            // 索引范围半模态入口
-            Row({ space: 5 }) {
-              SymbolGlyph($r('sys.symbol.folder'))
-                .fontSize(15)
-                .renderingStrategy(SymbolRenderingStrategy.MULTIPLE_COLOR)
-                .fontColor(['#D97706', '#F59E0B'])
-              if (this.windowWidth >= BP_COMPACT) {
-                Text('范围')
-                  .fontSize(AppText.caption)
-                  .fontWeight(this.showScopeSheet ? FontWeight.Medium : FontWeight.Regular)
-                  .fontColor(this.showScopeSheet ? AppColor.textPrimary : AppColor.textSecondary)
-              }
+            if (this.canShowDetailPane()) {
+              TopbarActionButton({
+                symbol: $r('sys.symbol.info_circle'),
+                label: '详情',
+                showLabel: this.showTopbarLabels(),
+                active: this.isDetailPaneVisible(),
+                activeColors: ['#6366F1', '#A5B4FC'],
+                accessibilityLabel: '切换详情面板',
+                onTap: () => {
+                  if (this.viewMode === 1) {
+                    this.getUIContext().animateTo({ duration: 240, curve: Curve.Friction }, () => {
+                      this.treemapVm.toggleInspector();
+                    });
+                  } else {
+                    this.getUIContext().animateTo({ duration: 240, curve: Curve.Friction }, () => {
+                      this.vm.togglePreview();
+                    });
+                  }
+                },
+              })
             }
-            .height(32)
-            .padding({ left: this.windowWidth >= BP_COMPACT ? 10 : 8, right: this.windowWidth >= BP_COMPACT ? 10 : 8 })
-            .borderRadius(9)
-            .accessibilityText('管理索引范围')
-            .backgroundColor(this.showScopeSheet ? AppColor.rowSelected : Color.Transparent)
-            .hoverEffect(HoverEffect.Highlight)
-            .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
-            .onClick(() => {
-              this.openDirectory();
+
+            TopbarActionButton({
+              symbol: $r('sys.symbol.folder'),
+              label: '范围',
+              showLabel: this.showTopbarLabels(),
+              active: this.showScopeSheet,
+              activeColors: ['#D97706', '#F59E0B'],
+              accessibilityLabel: '管理索引范围',
+              onTap: () => {
+                this.openDirectory();
+              },
             })
 
-            // 使用指南与进阶语法入口
-            Stack() {
-              SymbolGlyph($r('sys.symbol.questionmark_circle'))
-                .fontSize(15)
-                .fontColor([this.showHelpSheet ? AppColor.iconPrimary : AppColor.iconSecondary])
-            }
-            .width(32)
-            .height(32)
-            .borderRadius(9)
-            .accessibilityText('使用指南与搜索技巧')
-            .backgroundColor(this.showHelpSheet ? AppColor.rowSelected : Color.Transparent)
-            .hoverEffect(HoverEffect.Highlight)
-            .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
-            .onClick(() => {
-              if (this.showHelpSheet) {
-                this.closeHelpSheet();
-              } else {
-                this.openHelpSheet();
-              }
+            TopbarActionButton({
+              symbol: $r('sys.symbol.book_pages'),
+              label: '指南',
+              showLabel: this.showTopbarLabels(),
+              active: this.showHelpSheet,
+              activeColors: ['#059669', '#34D399'],
+              accessibilityLabel: '使用指南与搜索技巧',
+              onTap: () => {
+                if (this.showHelpSheet) {
+                  this.closeHelpSheet();
+                } else {
+                  this.openHelpSheet();
+                }
+              },
             })
 
-            Stack() {
-              SymbolGlyph($r('sys.symbol.gearshape'))
-                .fontSize(15)
-                .fontColor([this.showSettingsSheet ? AppColor.iconPrimary : AppColor.iconSecondary])
-            }
-            .width(32)
-            .height(32)
-            .borderRadius(9)
-            .accessibilityText('偏好设置')
-            .backgroundColor(this.showSettingsSheet ? AppColor.rowSelected : Color.Transparent)
-            .hoverEffect(HoverEffect.Highlight)
-            .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
-            .onClick(() => {
-              if (this.showSettingsSheet) {
-                this.closeSettingsSheet();
-              } else {
-                this.openSettingsSheet();
-              }
+            TopbarActionButton({
+              symbol: $r('sys.symbol.gearshape'),
+              label: '设置',
+              showLabel: this.showTopbarLabels(),
+              active: this.showSettingsSheet,
+              activeColors: ['#0A59F7', '#60A5FA'],
+              accessibilityLabel: '偏好设置',
+              onTap: () => {
+                if (this.showSettingsSheet) {
+                  this.closeSettingsSheet();
+                } else {
+                  this.openSettingsSheet();
+                }
+              },
             })
           }
           .justifyContent(FlexAlign.End)
@@ -2164,118 +2130,8 @@ struct Index {
           if (this.viewMode === 1) {
             this.treemapWorkspace()
           } else {
-            // 中间：通栏无框搜索工作区（顶部筛选条 + 0.5px 发丝线 + 纯平结果列表）
+            // 中间：通栏无框搜索工作区（直接呈现 Everything 风格三列表头与纯平结果列表）
             Column() {
-              if (this.showRecentSearches && this.vm.query.trim().length === 0 &&
-                this.vm.queryTokens.length === 0 && this.vm.recentSearches.length > 0) {
-                Row({ space: 6 }) {
-                  Text('最近')
-                    .fontSize(AppText.micro)
-                    .fontColor(AppColor.textTertiary)
-                    .flexShrink(0)
-
-                  Scroll() {
-                    Row({ space: 6 }) {
-                      ForEach(this.vm.recentSearches, (term: string) => {
-                        Row({ space: 4 }) {
-                          Text(term)
-                            .fontSize(AppText.micro)
-                            .fontColor(AppColor.textPrimary)
-                            .maxLines(1)
-                            .textOverflow({ overflow: TextOverflow.Ellipsis })
-                            .constraintSize({ maxWidth: 140 })
-                            .onClick(() => {
-                              if (this.recentBlurTimer >= 0) {
-                                clearTimeout(this.recentBlurTimer);
-                                this.recentBlurTimer = -1;
-                              }
-                              this.showRecentSearches = false;
-                              this.vm.applyRecentSearch(term);
-                              this.treemapVm.onQueryChanged(term);
-                              this.focusSearch();
-                            })
-                          Stack() {
-                            SymbolGlyph($r('sys.symbol.xmark'))
-                              .fontSize(9)
-                              .fontColor([AppColor.textTertiary])
-                          }
-                          .width(16)
-                          .height(16)
-                          .borderRadius(8)
-                          .hoverEffect(HoverEffect.Highlight)
-                          .onClick(() => {
-                            if (this.recentBlurTimer >= 0) {
-                              clearTimeout(this.recentBlurTimer);
-                              this.recentBlurTimer = -1;
-                            }
-                            this.vm.removeRecentSearchItem(term);
-                            if (this.vm.recentSearches.length > 0) {
-                              this.focusSearch();
-                            }
-                          })
-                        }
-                        .height(24)
-                        .padding({ left: 9, right: 5 })
-                        .borderRadius(12)
-                        .backgroundColor(AppColor.subtleSurface)
-                        .border({ width: 0.5, color: AppColor.cardBorder })
-                        .hoverEffect(HoverEffect.Highlight)
-                        .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
-                      }, (term: string): string => term)
-                    }
-                  }
-                  .scrollable(ScrollDirection.Horizontal)
-                  .scrollBar(BarState.Off)
-                  .layoutWeight(1)
-
-                  Text('清空')
-                    .fontSize(AppText.micro)
-                    .fontColor(AppColor.textTertiary)
-                    .padding({ left: 6, right: 6, top: 3, bottom: 3 })
-                    .borderRadius(6)
-                    .hoverEffect(HoverEffect.Highlight)
-                    .onClick(() => {
-                      if (this.recentBlurTimer >= 0) {
-                        clearTimeout(this.recentBlurTimer);
-                        this.recentBlurTimer = -1;
-                      }
-                      this.vm.clearRecentSearches();
-                      this.showRecentSearches = false;
-                    })
-                }
-                .width('100%')
-                .height(34)
-                .padding({ left: AppSpace.lg, right: AppSpace.lg })
-                .backgroundColor(AppColor.surface)
-                .border({ width: { bottom: 0.5 }, color: { bottom: AppColor.divider } })
-                .onTouch((event: TouchEvent) => {
-                  if (event.type === TouchType.Down && this.recentBlurTimer >= 0) {
-                    clearTimeout(this.recentBlurTimer);
-                    this.recentBlurTimer = -1;
-                  }
-                })
-                .transition(
-                  TransitionEffect.OPACITY
-                    .animation({ duration: 150, curve: Curve.EaseOut })
-                )
-              }
-
-              Row() {
-                SearchFilterBar({
-                  vm: this.vm,
-                  onCustomFocusChange: (focused: boolean) => {
-                    this.customExtFocused = focused;
-                  },
-                  onInteract: () => {
-                    this.focusWorkspace();
-                  },
-                })
-              }
-              .width('100%')
-              .padding({ left: AppSpace.lg, right: AppSpace.lg, top: AppSpace.sm, bottom: AppSpace.sm })
-
-              Divider().strokeWidth(0.5).color(AppColor.divider)
-
               ResultList({
                 vm: this.vm,
                 listScroller: this.listScroller,
@@ -2400,8 +2256,12 @@ struct Index {
           Column() {
             LauncherSettingsSheet({
               sheetWidth: this.settingsSheetWidth(),
+              displayCount: this.vm.displayCount,
               canRebuildIndex: this.vm.authorized && this.vm.selectedCount > 0 && !this.vm.scanning && !this.vm.calibrating,
               indexBusy: this.vm.scanning || this.vm.calibrating,
+              onDisplayCountChange: (n: number) => {
+                this.vm.onDisplayCountChanged(n);
+              },
               onRebuildIndex: () => {
                 if (this.vm.rebuildIndex()) {
                   this.closeSettingsSheet();

@@ -1,11 +1,13 @@
 import { AbilityConstant, ConfigurationConstant, UIAbility, Want } from '@kit.AbilityKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
-import { window } from '@kit.ArkUI';
+import { display, window } from '@kit.ArkUI';
 import { LOG_DOMAIN } from '../common/constants/AppConfig';
 import { SearchRepository } from '../data/repository/SearchRepository';
 import { QuickLauncherCoordinator } from '../data/service/QuickLauncherCoordinator';
 
 const TAG = 'EntryAbility';
+const DEFAULT_MAIN_WIDTH_VP: number = 1120;
+const DEFAULT_MAIN_HEIGHT_VP: number = 720;
 
 export default class EntryAbility extends UIAbility {
   onCreate(want: Want, launchParam: AbilityConstant.LaunchParam): void {
@@ -28,6 +30,7 @@ export default class EntryAbility extends UIAbility {
     try {
       const mainWin = windowStage.getMainWindowSync();
       mainWin.setWindowTitle('闪搜');
+      this.applyCompactCenteredGeometry(mainWin);
       QuickLauncherCoordinator.init(this.context, mainWin);
       mainWin.on('windowWillClose', async (): Promise<boolean> => {
         // P1-13/P2-17：仅当「关闭主窗隐藏到托盘」开启且托盘真实就绪时才隐藏；
@@ -53,6 +56,28 @@ export default class EntryAbility extends UIAbility {
       this.context.getApplicationContext().setColorMode(ConfigurationConstant.ColorMode.COLOR_MODE_NOT_SET);
     } catch (err) {
       hilog.error(LOG_DOMAIN, TAG, 'setColorMode failed: %{public}s', JSON.stringify(err));
+    }
+  }
+
+  /** 以紧凑和谐的 1120×720vp 尺寸启动并居中于当前显示器（小屏自动按可用区夹紧）。 */
+  private applyCompactCenteredGeometry(mainWin: window.Window): void {
+    try {
+      const disp: display.Display | null = QuickLauncherCoordinator.resolveDisplayForWindow(mainWin);
+      if (disp === null) {
+        return;
+      }
+      const density: number = disp.densityPixels > 0 ? disp.densityPixels : 2;
+      const availW: number = disp.availableWidth > 0 ? disp.availableWidth : disp.width;
+      const availH: number = disp.availableHeight > 0 ? disp.availableHeight : disp.height;
+      const targetW: number = Math.min(Math.round(DEFAULT_MAIN_WIDTH_VP * density), Math.round(availW * 0.92));
+      const targetH: number = Math.min(Math.round(DEFAULT_MAIN_HEIGHT_VP * density), Math.round(availH * 0.88));
+      const leftPx: number = Math.max(0, Math.round((disp.width - targetW) / 2));
+      const topPx: number = Math.max(0, Math.round((availH - targetH) / 2));
+      mainWin.resize(targetW, targetH).then(() => {
+        mainWin.moveWindowTo(leftPx, topPx).catch(() => {});
+      }).catch(() => {});
+    } catch (_err) {
+      // ignore geometry fallback
     }
   }
 

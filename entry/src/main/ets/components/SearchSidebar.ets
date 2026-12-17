@@ -70,33 +70,33 @@ export struct SearchSidebar {
               ForEach(this.vm.scanRoots, (rootPath: string) => {
                 Row({ space: AppSpace.sm }) {
                   SymbolGlyph(scanRootSymbol(rootPath))
-                    .fontSize(16)
+                    .fontSize(17)
                     .renderingStrategy(SymbolRenderingStrategy.MULTIPLE_COLOR)
                     .fontColor(scanRootColors(rootPath))
+                    .symbolEffect(
+                      new ScaleSymbolEffect(EffectScope.WHOLE, EffectDirection.UP),
+                      this.isRootActive(rootPath)
+                    )
                   Text(scanRootLabel(rootPath))
-                    .fontSize(AppText.caption)
+                    .fontSize(AppText.body)
                     .fontWeight(
-                      (this.treemapMode ? this.treemapRoot === rootPath : this.vm.activeRootPath === rootPath)
+                      this.isRootActive(rootPath)
                         ? FontWeight.Medium
                         : FontWeight.Regular
                     )
-                    .fontColor(
-                      (this.treemapMode ? this.treemapRoot === rootPath : this.vm.activeRootPath === rootPath)
-                        ? AppColor.textPrimary
-                        : AppColor.textSecondary
-                    )
+                    .fontColor(this.isRootActive(rootPath) ? AppColor.textEmphasize : AppColor.textPrimary)
                     .maxLines(1)
                     .textOverflow({ overflow: TextOverflow.Ellipsis })
                     .layoutWeight(1)
                 }
                 .width('100%')
-                .height(32)
+                .height(34)
                 .padding({ left: AppSpace.sm, right: AppSpace.sm })
                 .borderRadius(8)
                 .accessibilityText(rootPath)
                 .backgroundColor(
-                  (this.treemapMode ? this.treemapRoot === rootPath : this.vm.activeRootPath === rootPath)
-                    ? AppColor.rowSelected
+                  this.isRootActive(rootPath)
+                    ? AppColor.select
                     : (this.hoveredRootPath === rootPath ? AppColor.rowHover : Color.Transparent)
                 )
                 .animation({ duration: 150, curve: Curve.EaseOut })
@@ -156,6 +156,10 @@ export struct SearchSidebar {
     return this.treemapMode ? this.treemapMask === mask : this.vm.activeMask === mask;
   }
 
+  private isRootActive(rootPath: string): boolean {
+    return this.treemapMode ? this.treemapRoot === rootPath : this.vm.activeRootPath === rootPath;
+  }
+
   @Builder
   private categoryItem(cat: KindCategorySpec) {
     Row({ space: AppSpace.sm }) {
@@ -170,7 +174,7 @@ export struct SearchSidebar {
       Text(cat.label)
         .fontSize(AppText.body)
         .fontWeight(this.isCategoryActive(cat.mask) ? FontWeight.Medium : FontWeight.Regular)
-        .fontColor(this.isCategoryActive(cat.mask) ? AppColor.textPrimary : AppColor.textSecondary)
+        .fontColor(this.isCategoryActive(cat.mask) ? AppColor.textEmphasize : AppColor.textPrimary)
         .layoutWeight(1)
     }
     .width('100%')
@@ -179,7 +183,7 @@ export struct SearchSidebar {
     .borderRadius(8)
     .backgroundColor(
       this.isCategoryActive(cat.mask)
-        ? AppColor.rowSelected
+        ? AppColor.select
         : (this.hoveredMask === cat.mask ? AppColor.rowHover : Color.Transparent)
     )
     .animation({ duration: 150, curve: Curve.EaseOut })
