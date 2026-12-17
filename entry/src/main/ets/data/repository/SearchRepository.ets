@@ -51,10 +51,9 @@ export class SearchRepository {
     excludeNames: string[],
     excludePaths: string[],
     cacheDir: string,
-    filesDir: string = '',
     forceFull: boolean = false
   ): void {
-    SearchEngineBridge.init(roots, excludeNames, excludePaths, cacheDir, filesDir, forceFull);
+    SearchEngineBridge.init(roots, excludeNames, excludePaths, cacheDir, forceFull);
   }
 
   static updateRoots(
@@ -64,22 +63,6 @@ export class SearchRepository {
     forceFull: boolean = false
   ): void {
     SearchEngineBridge.updateRoots(roots, excludeNames, excludePaths, forceFull);
-  }
-
-  static setFrecencyEnabled(enabled: boolean): void {
-    try {
-      SearchEngineBridge.setFrecencyEnabled(enabled);
-    } catch (_err) {
-      // ignore
-    }
-  }
-
-  static clearFrecency(): void {
-    try {
-      SearchEngineBridge.clearFrecency();
-    } catch (_err) {
-      // ignore
-    }
   }
 
   /** 主动从内存索引与空间分布中移除已移入回收站的文件或目录。 */

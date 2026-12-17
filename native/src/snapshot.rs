@@ -276,7 +276,7 @@ pub fn save_v5_ro_and_meta(
         dir_metas,
         metas,
         saved_at_sec,
-        store.config_matches_snapshot,
+        store.config_matches_snapshot || allow_meta_mmap,
     );
     Ok(SaveOutcome {
         swapped_store,
@@ -1781,7 +1781,7 @@ mod tests {
         drop(mapped);
         let _ = ro_id;
         let loaded = load(&dir, cfg).expect("valid pinyin arena must load");
-        let spec = crate::query::SortSpec::new(crate::query::SortField::Relevance, false);
+        let spec = crate::query::SortSpec::new(crate::query::SortField::Mtime, false);
         let r = crate::query::search(
             &loaded.store,
             0,

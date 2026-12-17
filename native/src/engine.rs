@@ -1,16 +1,13 @@
-use crate::frecency::{FrecencyStore, FRECENCY_FILE};
 use crate::hydrate::Hydrated;
 use crate::index::{FileIndex, IndexSnapshot};
 use crate::model::IndexStore;
 use crate::overlay::Overlay;
-use crate::query::{QueryResult, SearchOptions, SortField, SortSpec};
+use crate::query::{QueryResult, SearchOptions, SortSpec};
 use crate::query_parser::SearchMode;
-use crate::rank::RankContext;
 use crate::scanner::{ScanJob, ScanMode};
 use crate::snapshot;
 use crate::treemap::{self, Metric, TreemapCache, TreemapResult};
 use parking_lot::{Mutex, RwLock};
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
@@ -50,6 +47,52 @@ fn refines_query(prev: &str, next: &str) -> bool {
     !p.is_empty() && next.trim_start().starts_with(p)
 }
 
+/// 退后台/托盘闲置、离开空间分布或扫描落盘完成时，主动通知 C 分配器把空闲堆页还给内核。
+/// 通过 `dlsym` 运行期探测（零链接依赖）：
+/// - OpenHarmony musl/jemalloc 支持 `mallopt(M_PURGE = -101, 0)`；
+/// - glibc Linux 支持 `malloc_trim(0)`。
+fn purge_allocator_pages() {
+    #[cfg(target_os = "linux")]
+    {
+        use std::sync::OnceLock;
+        type MalloptFn = unsafe extern "C" fn(libc::c_int, libc::c_int) -> libc::c_int;
+        type MallocTrimFn = unsafe extern "C" fn(libc::size_t) -> libc::c_int;
+
+        static MALLOPT: OnceLock<Option<MalloptFn>> = OnceLock::new();
+        static MALLOC_TRIM: OnceLock<Option<MallocTrimFn>> = OnceLock::new();
+
+        let mallopt_fn = *MALLOPT.get_or_init(|| {
+            let sym = unsafe { libc::dlsym(libc::RTLD_DEFAULT, c"mallopt".as_ptr()) };
+            if sym.is_null() {
+                None
+            } else {
+                Some(unsafe { std::mem::transmute::<*mut libc::c_void, MalloptFn>(sym) })
+            }
+        });
+        if let Some(f) = mallopt_fn {
+            // OpenHarmony musl `<malloc.h>`：`M_PURGE = -101`（释放 jemalloc/scudo 闲置页给 OS）。
+            const OHOS_M_PURGE: libc::c_int = -101;
+            unsafe {
+                let _ = f(OHOS_M_PURGE, 0);
+            }
+        }
+
+        let trim_fn = *MALLOC_TRIM.get_or_init(|| {
+            let sym = unsafe { libc::dlsym(libc::RTLD_DEFAULT, c"malloc_trim".as_ptr()) };
+            if sym.is_null() {
+                None
+            } else {
+                Some(unsafe { std::mem::transmute::<*mut libc::c_void, MallocTrimFn>(sym) })
+            }
+        });
+        if let Some(f) = trim_fn {
+            unsafe {
+                let _ = f(0);
+            }
+        }
+    }
+}
+
 /// 搜索引擎门面：持有扫描根目录、索引与扫描配置，编排扫描 / 查询 / 水合 / 落盘。
 pub struct SearchEngine {
     index: Arc<FileIndex>,
@@ -72,9 +115,6 @@ pub struct SearchEngine {
     /// 仅在 restore 且 config_matches 时写入，命名空间提交后清零；
     /// 每次启动扫描用它与本次配置 hash 比较决定 Full/Incremental，绝不复用旧配置的剪枝基线。
     prune_baseline_hash: AtomicU64,
-    frecency: Mutex<FrecencyStore>,
-    frecency_path: RwLock<Option<PathBuf>>,
-    frecency_save_seq: AtomicU64,
     overlay: RwLock<Overlay>,
     /// 每窗口/请求源独立的取消水位：0 = 主窗，1 = 快搜（P2-02）。
     /// 主窗与快搜各自推进自己的水位，不再互相取消在途请求。
@@ -105,80 +145,11 @@ impl SearchEngine {
             treemap_cache: Mutex::new(None),
             scan_start_lock: Mutex::new(()),
             prune_baseline_hash: AtomicU64::new(0),
-            frecency: Mutex::new(FrecencyStore::default()),
-            frecency_path: RwLock::new(None),
-            frecency_save_seq: AtomicU64::new(0),
             overlay: RwLock::new(Overlay::new()),
             search_lanes: [AtomicU64::new(0), AtomicU64::new(0)],
             narrow_cache: Mutex::new(None),
             #[cfg(test)]
             refresh_policy_hook: Mutex::new(None),
-        }
-    }
-
-    pub fn set_frecency_dir(&self, files_dir: &str) {
-        if files_dir.is_empty() {
-            return;
-        }
-        let path = std::path::Path::new(files_dir).join(FRECENCY_FILE);
-        let now_sec = Self::now_ms() / 1000;
-        let loaded = FrecencyStore::load_file(&path, now_sec);
-        {
-            let mut guard = self.frecency.lock();
-            if guard.len() == 0 {
-                *guard = loaded;
-            }
-        }
-        *self.frecency_path.write() = Some(path);
-    }
-
-    pub fn record_visit(self: &Arc<Self>, path: &str, is_dir: bool) {
-        let now_sec = Self::now_ms() / 1000;
-        let changed = self.frecency.lock().record(path, is_dir, now_sec);
-        if changed {
-            self.schedule_frecency_save();
-        }
-    }
-
-    pub fn set_frecency_enabled(self: &Arc<Self>, enabled: bool) {
-        let mut guard = self.frecency.lock();
-        if guard.is_enabled() == enabled {
-            return;
-        }
-        guard.set_enabled(enabled);
-        drop(guard);
-        self.schedule_frecency_save();
-    }
-
-    pub fn clear_frecency(self: &Arc<Self>) {
-        self.frecency.lock().clear();
-        self.schedule_frecency_save();
-    }
-
-    fn schedule_frecency_save(self: &Arc<Self>) {
-        if self.frecency_path.read().is_none() {
-            return;
-        }
-        let seq = self.frecency_save_seq.fetch_add(1, Ordering::AcqRel) + 1;
-        let me = Arc::clone(self);
-        let _ = std::thread::Builder::new()
-            .name("filesearch-frecency".to_string())
-            .spawn(move || {
-                std::thread::sleep(std::time::Duration::from_secs(2));
-                if me.frecency_save_seq.load(Ordering::Acquire) != seq {
-                    return;
-                }
-                me.flush_frecency_sync();
-            });
-    }
-
-    pub fn flush_frecency_sync(&self) {
-        let Some(path) = self.frecency_path.read().clone() else {
-            return;
-        };
-        let snapshot = self.frecency.lock().clone();
-        if let Err(err) = snapshot.save_file(&path) {
-            crate::log_warn!("frecency save failed: {err}");
         }
     }
 
@@ -260,8 +231,8 @@ impl SearchEngine {
         .with_mode(mode)
         .with_config_hash(job_hash)
         .with_prev_dir_metas(prev_dir_metas);
-        // 阶段 1 命名空间完成立刻裁剪扫描前旧 Overlay 并落一次盘；
-        // 阶段 2 元数据校准完成再补落一次盘（force=true，确保真实 mtime/size 持久化）。
+        // 阶段 1 命名空间完成仅裁剪扫描前旧 Overlay，不提前落盘（避免与阶段 2 fstatat 抢 I/O 及写两遍 .ro）；
+        // 阶段 2 元数据校准完成后统一落盘一次（force=true，同步切换为零堆 mmap 并释放临时内存）。
         let me_ns = Arc::clone(self);
         let me_cal = Arc::clone(self);
         let job = job.with_callbacks(
@@ -269,7 +240,6 @@ impl SearchEngine {
                 // 新 store 已提交：它不再对应某个可剪枝的快照基线。
                 me_ns.prune_baseline_hash.store(0, Ordering::Release);
                 me_ns.overlay.write().prune_before(overlay_seq_at_start);
-                me_ns.save_snapshot(false);
             }),
             Box::new(move || me_cal.save_snapshot(true)),
         );
@@ -516,7 +486,12 @@ impl SearchEngine {
                     drop(store);
                     if swapped {
                         snapshot::cleanup_stale_files_keeping(&path, new_ro_id, new_meta_id);
-                        self.index.current_store().trim_memory();
+                        if !calibrating {
+                            // 完整校准快照已原子落盘：登记本配置为后续增量刷新基线（P2-12 仍严格校验 hash 一致）。
+                            self.prune_baseline_hash.store(hash, Ordering::Release);
+                            self.index.current_store().trim_memory();
+                            purge_allocator_pages();
+                        }
                     } else {
                         // 落盘期间已有更新一代或并发水合提交：标记本次过期的 .ro/.meta 文件延迟清理
                         if let Some(g) = ro_guard_ref {
@@ -549,7 +524,9 @@ impl SearchEngine {
                     drop(store);
                     if swapped {
                         snapshot::cleanup_stale_files_keeping(&path, ro_id, meta_id);
+                        self.prune_baseline_hash.store(hash, Ordering::Release);
                         self.index.current_store().trim_memory();
+                        purge_allocator_pages();
                     } else if let Some(g) = meta_guard_ref {
                         g.mark_delete_on_drop();
                     }
@@ -561,7 +538,9 @@ impl SearchEngine {
                     );
                 } else {
                     let entry_count = store.len();
-                    store.trim_memory();
+                    if !calibrating {
+                        store.trim_memory();
+                    }
                     crate::log_info!(
                         "snapshot v5 meta saved {} entries in {}ms",
                         entry_count,
@@ -574,11 +553,12 @@ impl SearchEngine {
     }
 
     /// 退后台/托盘闲置时清扫非必要运行期缓存（收窄命中集、空间分布聚合树），
-    /// 并通知内核回收只读 `mmap` 干净页，压低常驻 RSS。
+    /// 并通知内核回收只读 `mmap` 干净页与底层分配器空闲页，压低常驻 RSS。
     pub fn trim_memory(&self) {
         *self.narrow_cache.lock() = None;
         *self.treemap_cache.lock() = None;
         self.index.current_store().trim_memory();
+        purge_allocator_pages();
     }
 
     /// 异步落盘（供扫描线程回调使用），通过 `snapshot_io_lock` + `snapshot_seq` 保证顺序不倒挂。
@@ -608,7 +588,6 @@ impl SearchEngine {
 
     /// 同步落盘（供 `flushSnapshot` 在应用退后台前调用，无变更时 O(1) 直接跳过）。
     pub fn flush_snapshot_sync(&self) {
-        self.flush_frecency_sync();
         if self.index.has_walk_degraded() {
             return;
         }
@@ -755,14 +734,6 @@ impl SearchEngine {
         let lane = normalize_search_lane(lane);
         let (store, gen, snap) = self.index.store_with_snapshot();
         let now_sec = (Self::now_ms() / 1000) as i64;
-        let ctx = if (spec.field == SortField::Relevance || mode == SearchMode::SimilarOnly)
-            && !query.trim().is_empty()
-        {
-            let weights = self.frecency.lock().snapshot_weights(now_sec.max(0) as u64);
-            RankContext { frecency: weights }
-        } else {
-            RankContext::empty()
-        };
 
         let within: Option<Arc<Vec<u32>>> = if mode == SearchMode::Primary && can_narrow_query(query) {
             let guard = self.narrow_cache.lock();
@@ -795,7 +766,6 @@ impl SearchEngine {
             mode,
             now_sec,
             utc_offset_sec,
-            rank_ctx: &ctx,
             within: within.as_deref().map(Vec::as_slice),
             collect_matched,
             cancel: seq.map(|_| &cancel_fn as &(dyn Fn() -> bool + Sync)),
@@ -846,6 +816,11 @@ impl SearchEngine {
                 key,
                 Some(&*ov),
             ));
+            drop(ov);
+            // 聚合树已建完：立刻释放建树期间通读 `.ro`/`.meta` 换入的只读 mmap 干净页，压低空间分析峰值 RSS。
+            if !snapshot.calibrating {
+                store.trim_memory();
+            }
         }
         guard
             .as_ref()
@@ -961,6 +936,8 @@ fn entry_allowed_by_config(path: &str, cfg: &EngineConfig) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::query::SortField;
+    use std::path::PathBuf;
     use crate::model::IndexBuilder;
 
     #[test]
@@ -1071,7 +1048,7 @@ mod tests {
             "ghost_report",
             KIND_ALL,
             10,
-            SortSpec::new(SortField::Relevance, false),
+            SortSpec::new(SortField::Mtime, false),
             &[],
             SearchMode::Primary,
             0,
@@ -1093,7 +1070,7 @@ mod tests {
             "ghost_report",
             KIND_ALL,
             10,
-            SortSpec::new(SortField::Relevance, false),
+            SortSpec::new(SortField::Mtime, false),
             &[],
             SearchMode::Primary,
             0,
@@ -1127,7 +1104,7 @@ mod tests {
             "pdf",
             KIND_ALL,
             10,
-            SortSpec::new(SortField::Relevance, false),
+            SortSpec::new(SortField::Mtime, false),
             &[],
             SearchMode::Primary,
             0,
@@ -1199,7 +1176,7 @@ mod tests {
             "keep",
             KIND_ALL,
             10,
-            SortSpec::new(SortField::Relevance, false),
+            SortSpec::new(SortField::Mtime, false),
             &[],
             SearchMode::Primary,
             0,
@@ -1232,7 +1209,7 @@ mod tests {
             "keep",
             KIND_ALL,
             10,
-            SortSpec::new(SortField::Relevance, false),
+            SortSpec::new(SortField::Mtime, false),
             &[],
             SearchMode::Primary,
             0,
@@ -1341,7 +1318,7 @@ mod tests {
             "keep",
             KIND_ALL,
             10,
-            SortSpec::new(SortField::Relevance, false),
+            SortSpec::new(SortField::Mtime, false),
             &[],
             SearchMode::Primary,
             0,
@@ -1364,7 +1341,7 @@ mod tests {
                 "ok",
                 KIND_ALL,
                 10,
-                SortSpec::new(SortField::Relevance, false),
+                SortSpec::new(SortField::Mtime, false),
                 &[],
                 SearchMode::Primary,
                 0,
@@ -1596,7 +1573,7 @@ mod tests {
             "pdf",
             KIND_ALL,
             10,
-            SortSpec::new(SortField::Relevance, false),
+            SortSpec::new(SortField::Mtime, false),
             &[],
             SearchMode::Primary,
             0,
@@ -1688,7 +1665,7 @@ mod tests {
             "pdf",
             KIND_ALL,
             10,
-            SortSpec::new(SortField::Relevance, false),
+            SortSpec::new(SortField::Mtime, false),
             &[],
             SearchMode::Primary,
             0,
@@ -1698,7 +1675,7 @@ mod tests {
             "added",
             KIND_ALL,
             10,
-            SortSpec::new(SortField::Relevance, false),
+            SortSpec::new(SortField::Mtime, false),
             &[],
             SearchMode::Primary,
             0,
@@ -1727,7 +1704,7 @@ mod tests {
             "pdf",
             KIND_ALL,
             10,
-            SortSpec::new(SortField::Relevance, false),
+            SortSpec::new(SortField::Mtime, false),
             &[],
             SearchMode::Primary,
             0,
@@ -1753,7 +1730,7 @@ mod tests {
         b.push_path("/a/report.pdf", KIND_DOCUMENT, 10, 10);
         engine.index.commit_namespace(g, b.finish(), true).unwrap();
         engine.index.finish_calibration(g, true);
-        let spec = SortSpec::new(SortField::Relevance, false);
+        let spec = SortSpec::new(SortField::Mtime, false);
 
         // 快搜推进自己的水位（lane=1）不应取消主窗（lane=0）的 seq=5。
         engine.bump_search_seq(1, 10);
@@ -1991,7 +1968,7 @@ mod tests {
             "alpha",
             KIND_ALL,
             10,
-            SortSpec::new(SortField::Relevance, false),
+            SortSpec::new(SortField::Mtime, false),
             &[],
             SearchMode::Primary,
             0,
@@ -2012,7 +1989,7 @@ mod tests {
             "alpha",
             KIND_ALL,
             10,
-            SortSpec::new(SortField::Relevance, false),
+            SortSpec::new(SortField::Mtime, false),
             &[],
             SearchMode::Primary,
             0,

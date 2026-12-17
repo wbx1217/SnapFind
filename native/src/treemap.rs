@@ -272,7 +272,9 @@ pub fn make_cache_key(
 /// 聚合树目录节点（仅存储目录，绝不为文件建树节点；文件在可见布局时直接零拷贝读取 `IndexStore`）。
 /// 目录的 `bytes/files/kind_*` 是所有子孙文件的合计，绝不包含目录条目自身的 st_size。
 struct DirNode {
-    path: String,
+    /// 仅当该目录不在 `IndexStore::dir_arena` 中（例如纯合成中间祖先）时持有路径字符串；
+    /// 99.9% 的真实目录直接按 `store_dir_id` 零拷贝借用 `IndexStore::dir_path`，零堆分配。
+    synth_path: Option<Box<str>>,
     parent: u32,
     /// 对应 `IndexStore::dirs` 下标；仅作为中间祖先合成且 `store` 中无直属文件时为 `u32::MAX`。
     store_dir_id: u32,
@@ -286,7 +288,11 @@ struct DirNode {
 impl DirNode {
     fn dir(path: &str) -> Self {
         Self {
-            path: path.to_string(),
+            synth_path: if path.is_empty() {
+                None
+            } else {
+                Some(path.to_string().into_boxed_str())
+            },
             parent: u32::MAX,
             store_dir_id: u32::MAX,
             bytes: 0,
@@ -298,13 +304,23 @@ impl DirNode {
     }
 
     #[inline]
-    fn name(&self) -> &str {
-        if self.path.is_empty() {
+    fn path_str<'a>(&'a self, store: &'a IndexStore) -> &'a str {
+        if self.store_dir_id != u32::MAX {
+            store.dir_path(self.store_dir_id)
+        } else {
+            self.synth_path.as_deref().unwrap_or("")
+        }
+    }
+
+    #[inline]
+    fn name<'a>(&'a self, store: &'a IndexStore) -> &'a str {
+        let p = self.path_str(store);
+        if p.is_empty() {
             return "全部目录";
         }
-        let (_, name) = split_parent_name(&self.path);
+        let (_, name) = split_parent_name(p);
         if name.is_empty() {
-            &self.path
+            p
         } else {
             name
         }
@@ -352,7 +368,10 @@ impl DirNode {
 /// 一次扫描代内的不可变目录聚合树（不含文件节点，百万级文件场景内存降低 >95%）。
 struct AggregatedTree {
     nodes: Vec<DirNode>,
+    /// 建树期临时索引；`attach_roots()` 完成后立刻清空释放全部重复 `String`，改由 `sorted_ids` 二分查找。
     by_path: FxHashMap<String, u32>,
+    /// 按 `nodes[id].path` 字典序排列的目录节点下标（每目录仅 4B，替代 `FxHashMap<String, u32>`）。
+    sorted_ids: Vec<u32>,
     root_indices: Vec<u32>,
 }
 
@@ -361,21 +380,32 @@ impl AggregatedTree {
         Self {
             nodes: vec![DirNode::dir("")],
             by_path: FxHashMap::default(),
+            sorted_ids: Vec::new(),
             root_indices: Vec::new(),
         }
+    }
+
+    fn find_dir(&self, store: &IndexStore, path: &str) -> Option<u32> {
+        self.sorted_ids
+            .binary_search_by(|&id| self.nodes[id as usize].path_str(store).cmp(path))
+            .ok()
+            .map(|pos| self.sorted_ids[pos])
     }
 
     #[cfg(test)]
     fn approx_heap_bytes(&self) -> usize {
         let mut total = self.nodes.capacity() * std::mem::size_of::<DirNode>();
         for n in &self.nodes {
-            total += n.path.capacity();
+            if let Some(ref s) = n.synth_path {
+                total += s.len();
+            }
             total += n.child_dirs.capacity() * std::mem::size_of::<u32>();
         }
         total += self.by_path.capacity() * (std::mem::size_of::<(String, u32)>() + 1);
         for k in self.by_path.keys() {
             total += k.capacity();
         }
+        total += self.sorted_ids.capacity() * std::mem::size_of::<u32>();
         total += self.root_indices.capacity() * std::mem::size_of::<u32>();
         total
     }
@@ -439,7 +469,7 @@ impl AggregatedTree {
     }
 
     /// 把选中的扫描根挂到虚拟根下；被更浅根覆盖的子根已在调用方剔除。
-    fn attach_roots(&mut self) {
+    fn attach_roots(&mut self, store: &IndexStore) {
         for &idx in &self.root_indices {
             let old = self.nodes[idx as usize].parent;
             if old != u32::MAX && old != 0 {
@@ -460,7 +490,16 @@ impl AggregatedTree {
         for n in &mut self.nodes {
             n.child_dirs.shrink_to_fit();
         }
-        self.by_path.shrink_to_fit();
+        let mut sorted: Vec<u32> = (1..self.nodes.len() as u32).collect();
+        sorted.sort_unstable_by(|&a, &b| {
+            self.nodes[a as usize]
+                .path_str(store)
+                .cmp(self.nodes[b as usize].path_str(store))
+        });
+        sorted.shrink_to_fit();
+        self.sorted_ids = sorted;
+        // 立刻释放建树期 HashMap 及其全部重复 String 键，仅保留 4B/目录的有序下标。
+        self.by_path = FxHashMap::default();
     }
 }
 
@@ -514,7 +553,10 @@ fn build_tree(
             continue;
         }
         let dir_node_idx = tree.ensure_dir(dir_path);
-        tree.nodes[dir_node_idx as usize].store_dir_id = dir_id as u32;
+        let node = &mut tree.nodes[dir_node_idx as usize];
+        node.store_dir_id = dir_id as u32;
+        // 已绑定到 IndexStore::dir_arena，立即释放临时堆路径字符串。
+        node.synth_path = None;
 
         let mut dir_bytes = 0u64;
         let mut dir_files = 0u64;
@@ -573,7 +615,7 @@ fn build_tree(
             tree.accumulate_dir_up(dir_idx, entry.size, 1, &kb, &kf);
         }
     }
-    tree.attach_roots();
+    tree.attach_roots(store);
     tree
 }
 
@@ -651,7 +693,7 @@ impl ChildItem {
         overlay: &OverlaySnapshot,
     ) -> String {
         match self {
-            ChildItem::Dir(idx) => tree.nodes[idx as usize].path.clone(),
+            ChildItem::Dir(idx) => tree.nodes[idx as usize].path_str(store).to_string(),
             ChildItem::File(doc_id) => store.full_path(doc_id as usize),
             ChildItem::Overlay(i) => overlay.added[i as usize].path.clone(),
         }
@@ -664,7 +706,7 @@ impl ChildItem {
         overlay: &'a OverlaySnapshot,
     ) -> &'a str {
         match self {
-            ChildItem::Dir(idx) => tree.nodes[idx as usize].name(),
+            ChildItem::Dir(idx) => tree.nodes[idx as usize].name(store),
             ChildItem::File(doc_id) => store.name(doc_id as usize),
             ChildItem::Overlay(i) => &overlay.added[i as usize].name,
         }
@@ -680,9 +722,9 @@ impl ChildItem {
         // 同父目录下比较完整路径：若二者同为当前目录的直属子项，比较 name 即可；
         // 跨根（如虚拟根下各扫描根）按完整路径比较，保持完全确定性。
         match (self, other) {
-            (ChildItem::Dir(a), ChildItem::Dir(b)) => {
-                tree.nodes[a as usize].path.cmp(&tree.nodes[b as usize].path)
-            }
+            (ChildItem::Dir(a), ChildItem::Dir(b)) => tree.nodes[a as usize]
+                .path_str(store)
+                .cmp(tree.nodes[b as usize].path_str(store)),
             (ChildItem::File(a), ChildItem::File(b)) => {
                 let da = store.dir_path(store.entries[a as usize].parent_id);
                 let db = store.dir_path(store.entries[b as usize].parent_id);
@@ -751,7 +793,7 @@ fn collect_ranked_children(
         }
     }
     if has_overlay {
-        if let Some(ids) = added_by_dir.get(&dir_node.path) {
+        if let Some(ids) = added_by_dir.get(dir_node.path_str(store)) {
             for &i in ids {
                 let item = ChildItem::Overlay(i);
                 if item.value(tree, store, overlay, metric) > 0 {
@@ -837,8 +879,8 @@ impl TreemapCache {
         let root_idx = if root_path.is_empty() {
             0usize
         } else {
-            match self.tree.by_path.get(root_path) {
-                Some(&idx) => idx as usize,
+            match self.tree.find_dir(&self.store, root_path) {
+                Some(idx) => idx as usize,
                 None => return result,
             }
         };
@@ -1040,7 +1082,7 @@ fn emit_tiles(
     added_by_dir: &FxHashMap<String, Vec<u32>>,
     out: &mut Vec<Tile>,
 ) {
-    let parent_path = tree.nodes[parent].path.clone();
+    let parent_path = tree.nodes[parent].path_str(store).to_string();
     let padding = if depth == 0 { opts.padding_outer } else { opts.padding };
     for (slot, raw) in rects.iter().enumerate() {
         let rect = raw.inset(padding);
@@ -1263,7 +1305,7 @@ mod tests {
         opts.padding = 0.0;
         opts.padding_outer = 0.0;
         let mut tiles = Vec::new();
-        let parent_idx = c.tree.by_path["/a"] as usize;
+        let parent_idx = c.tree.find_dir(&c.store, "/a").unwrap() as usize;
         layout_children(
             &c.tree,
             &c.store,
@@ -1348,15 +1390,18 @@ mod tests {
         assert_eq!(c.tree.nodes[0].child_dirs.len(), 2);
         assert_eq!(c.tree.nodes[0].bytes, 600);
         assert_eq!(c.tree.nodes[0].files, 3);
-        let a = c.tree.by_path["/a"] as usize;
+        let a = c.tree.find_dir(&c.store, "/a").unwrap() as usize;
         assert_eq!(c.tree.nodes[a].bytes, 300, "目录自身 size 不得计入");
         assert_eq!(c.tree.nodes[a].child_dirs.len(), 1);
-        assert!(c.tree.by_path.get("/outside").is_none());
+        assert!(c.tree.find_dir(&c.store, "/outside").is_none());
 
         // 嵌套根只保留浅根，避免重复挂树。
         let nested = cache(&store, &["/a/sub", "/a"]);
         assert_eq!(nested.tree.nodes[0].child_dirs.len(), 1);
-        assert_eq!(nested.tree.nodes[nested.tree.by_path["/a"] as usize].parent, 0);
+        assert_eq!(
+            nested.tree.nodes[nested.tree.find_dir(&nested.store, "/a").unwrap() as usize].parent,
+            0
+        );
     }
 
     #[test]

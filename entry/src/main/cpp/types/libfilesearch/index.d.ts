@@ -149,7 +149,6 @@ export function initEngine(
   excludeNames: string[],
   excludePaths: string[],
   cacheDir?: string,
-  filesDir?: string,
   forceFull?: boolean
 ): void;
 export function flushSnapshot(): void;
@@ -159,15 +158,12 @@ export function updateScanRoots(
   excludePaths: string[],
   forceFull?: boolean
 ): void;
-export function recordVisit(path: string, isDir: boolean): void;
-export function setFrecencyEnabled(enabled: boolean): void;
-export function clearFrecency(): void;
 export function removeIndexedPath(path: string, isDir: boolean): void;
 /** 后台常驻托盘闲置时触发：通知 OS 回收只读 mmap 干净页，降低后台 RSS。 */
 export function trimMemory(): void;
 /**
  * 搜索。
- * @param sortField 0=名称 1=修改时间 2=大小 3=智能相关度
+ * @param sortField 0=名称 1=修改时间 2=大小
  * @param sortAsc 升序为 true
  */
 export function search(
@@ -218,7 +214,6 @@ declare const engine: {
     excludeNames: string[],
     excludePaths: string[],
     cacheDir?: string,
-    filesDir?: string,
     forceFull?: boolean
   ): void;
   flushSnapshot(): void;
@@ -228,9 +223,6 @@ declare const engine: {
     excludePaths: string[],
     forceFull?: boolean
   ): void;
-  recordVisit(path: string, isDir: boolean): void;
-  setFrecencyEnabled(enabled: boolean): void;
-  clearFrecency(): void;
   removeIndexedPath(path: string, isDir: boolean): void;
   trimMemory(): void;
   search(

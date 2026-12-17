@@ -3,7 +3,6 @@
 mod blacklist;
 mod engine;
 mod file_kind;
-mod frecency;
 mod fuzzy;
 mod hydrate;
 mod index;

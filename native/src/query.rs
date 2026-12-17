@@ -6,10 +6,10 @@ use crate::pinyin::{match_token_in_name, match_token_in_spellings, pinyin_match_
 use crate::query_parser::{
     dir_tokens_match, parse_query, path_is_under_prefix, ItemKindFilter, ParsedQuery, SearchMode,
 };
-use crate::rank::{classify_primary, path_bonus, MatchClass, RankContext};
+use crate::rank::{path_bonus, MatchClass};
 use crate::text::byte_span_to_utf16;
 use memchr::{memchr, memmem};
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 
@@ -70,15 +70,13 @@ pub enum SortField {
     Name = 0,
     Mtime = 1,
     Size = 2,
-    Relevance = 3,
 }
 
 impl SortField {
     pub fn from_u32(v: u32) -> Self {
         match v {
-            1 => SortField::Mtime,
+            1 | 3 => SortField::Mtime,
             2 => SortField::Size,
-            3 => SortField::Relevance,
             _ => SortField::Name,
         }
     }
@@ -182,8 +180,8 @@ impl PartialEq for NameHeapEntry<'_> {
 
 impl Eq for NameHeapEntry<'_> {}
 
-/// 按相关度排序的专用堆条目：全序保证「最好」排在最前（即在 `BinaryHeap` 最大堆中最小）。
-struct RelevanceHeapEntry<'a> {
+/// 相似结果按模糊匹配分排序的专用堆条目：全序保证「最好」排在最前（即在 `BinaryHeap` 最大堆中最小）。
+struct FuzzyHeapEntry<'a> {
     class: MatchClass,
     score: i32,
     path_len: usize,
@@ -191,7 +189,7 @@ struct RelevanceHeapEntry<'a> {
     store: &'a IndexStore,
 }
 
-impl Ord for RelevanceHeapEntry<'_> {
+impl Ord for FuzzyHeapEntry<'_> {
     #[inline]
     fn cmp(&self, other: &Self) -> Ordering {
         other
@@ -203,21 +201,21 @@ impl Ord for RelevanceHeapEntry<'_> {
     }
 }
 
-impl PartialOrd for RelevanceHeapEntry<'_> {
+impl PartialOrd for FuzzyHeapEntry<'_> {
     #[inline]
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
 }
 
-impl PartialEq for RelevanceHeapEntry<'_> {
+impl PartialEq for FuzzyHeapEntry<'_> {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
         self.cmp(other) == Ordering::Equal
     }
 }
 
-impl Eq for RelevanceHeapEntry<'_> {}
+impl Eq for FuzzyHeapEntry<'_> {}
 
 /// 流式有界 Top-K 选择器：边扫边维护至多 `limit` 个最优元素，
 /// **完全不需要先收集一个几十万长的 `matched: Vec<usize>`**！
@@ -228,17 +226,19 @@ enum TopK<'a> {
     Name(BinaryHeap<NameHeapEntry<'a>>),
     Mtime(BinaryHeap<HeapEntry<'a, i64>>),
     Size(BinaryHeap<HeapEntry<'a, u64>>),
-    Relevance(BinaryHeap<RelevanceHeapEntry<'a>>),
+    Fuzzy(BinaryHeap<FuzzyHeapEntry<'a>>),
 }
 
 impl<'a> TopK<'a> {
-    fn new(spec: SortSpec, limit: usize, max_entries: usize) -> Self {
+    fn new(spec: SortSpec, fuzzy_mode: bool, limit: usize, max_entries: usize) -> Self {
         let cap = limit.min(max_entries).saturating_add(1);
+        if fuzzy_mode {
+            return TopK::Fuzzy(BinaryHeap::with_capacity(cap));
+        }
         match spec.field {
             SortField::Name => TopK::Name(BinaryHeap::with_capacity(cap)),
             SortField::Mtime => TopK::Mtime(BinaryHeap::with_capacity(cap)),
             SortField::Size => TopK::Size(BinaryHeap::with_capacity(cap)),
-            SortField::Relevance => TopK::Relevance(BinaryHeap::with_capacity(cap)),
         }
     }
 
@@ -304,8 +304,8 @@ impl<'a> TopK<'a> {
                     }
                 }
             }
-            TopK::Relevance(heap) => {
-                let item = RelevanceHeapEntry {
+            TopK::Fuzzy(heap) => {
+                let item = FuzzyHeapEntry {
                     class,
                     score,
                     path_len,
@@ -340,7 +340,7 @@ impl<'a> TopK<'a> {
                 .into_iter()
                 .map(|e| (e.idx, MatchClass::Contains, 0))
                 .collect(),
-            TopK::Relevance(heap) => heap
+            TopK::Fuzzy(heap) => heap
                 .into_sorted_vec()
                 .into_iter()
                 .map(|e| (e.idx, e.class, e.score))
@@ -457,21 +457,9 @@ impl<'a> TokenMatcher<'a> {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct NameMatchMeta {
     matched: bool,
-    class: MatchClass,
-    base_score: i32,
-}
-
-impl Default for NameMatchMeta {
-    fn default() -> Self {
-        Self {
-            matched: false,
-            class: MatchClass::Contains,
-            base_score: 0,
-        }
-    }
 }
 
 struct PreparedToken<'a> {
@@ -481,7 +469,7 @@ struct PreparedToken<'a> {
     matcher: TokenMatcher<'a>,
 }
 
-/// 在紧凑 `IndexStore` 上执行查询（无 Frecency 上下文的兼容入口）。
+/// 在紧凑 `IndexStore` 上执行查询。
 #[cfg(test)]
 pub fn search(
     store: &IndexStore,
@@ -491,51 +479,6 @@ pub fn search(
     limit: usize,
     spec: SortSpec,
     exts: &[String],
-) -> QueryResult {
-    search_with_rank(
-        store,
-        gen,
-        query,
-        type_mask,
-        limit,
-        spec,
-        exts,
-        &RankContext::empty(),
-    )
-}
-
-/// 在紧凑 `IndexStore` 上执行查询，支持：
-/// - 唯一名去重池 + 32-bit `char_mask` 预过滤 + 中文拼音（全拼/首字母/多音字）；
-/// - 智能相关度排序（`MatchClass` + 路径深度权重 + `Frecency`）；
-/// - 零 `matched: Vec<usize>` 扩容的流式有界 Top-K 堆；
-/// - 仅对最终入选的 ≤ `limit` 条拼装完整路径与 UTF-16 高亮区间。
-pub struct SearchOptions<'a> {
-    pub query: &'a str,
-    pub type_mask: u32,
-    pub limit: usize,
-    pub spec: SortSpec,
-    pub exts: &'a [String],
-    pub mode: SearchMode,
-    pub now_sec: i64,
-    pub utc_offset_sec: i64,
-    pub rank_ctx: &'a RankContext,
-    pub within: Option<&'a [u32]>,
-    pub collect_matched: bool,
-    pub cancel: Option<&'a (dyn Fn() -> bool + Sync)>,
-    pub overlay: Option<&'a Overlay>,
-}
-
-#[cfg(test)]
-#[allow(clippy::too_many_arguments)]
-pub fn search_with_rank(
-    store: &IndexStore,
-    gen: u64,
-    query: &str,
-    type_mask: u32,
-    limit: usize,
-    spec: SortSpec,
-    exts: &[String],
-    rank_ctx: &RankContext,
 ) -> QueryResult {
     let now_sec = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -552,13 +495,32 @@ pub fn search_with_rank(
             mode: SearchMode::Primary,
             now_sec,
             utc_offset_sec: 0,
-            rank_ctx,
             within: None,
             collect_matched: false,
             cancel: None,
             overlay: None,
         },
     )
+}
+
+/// 在紧凑 `IndexStore` 上执行查询，支持：
+/// - 唯一名去重池 + 32-bit `char_mask` 预过滤 + 中文拼音（全拼/首字母/多音字）；
+/// - 按名称 / 修改时间 / 大小排序（相似结果按模糊匹配分排序）；
+/// - 零 `matched: Vec<usize>` 扩容的流式有界 Top-K 堆；
+/// - 仅对最终入选的 ≤ `limit` 条拼装完整路径与 UTF-16 高亮区间。
+pub struct SearchOptions<'a> {
+    pub query: &'a str,
+    pub type_mask: u32,
+    pub limit: usize,
+    pub spec: SortSpec,
+    pub exts: &'a [String],
+    pub mode: SearchMode,
+    pub now_sec: i64,
+    pub utc_offset_sec: i64,
+    pub within: Option<&'a [u32]>,
+    pub collect_matched: bool,
+    pub cancel: Option<&'a (dyn Fn() -> bool + Sync)>,
+    pub overlay: Option<&'a Overlay>,
 }
 
 pub fn search_with_options(
@@ -599,25 +561,14 @@ pub fn search_with_options(
         };
     }
 
-    // 保留原始词序供 `classify_primary` 与 `fuzzy` 判定 Exact / Prefix；
+    // 保留原始词序供 `fuzzy` 评分使用；
     // 另建长度降序副本供 `prepared` 匹配器最快短路。
     let orig_tokens = &parsed.name_tokens;
     let mut tokens = parsed.name_tokens.clone();
     tokens.sort_by_key(|a| std::cmp::Reverse(a.len()));
 
-    // SimilarOnly 永远按 (Fuzzy, score) 相关度排序，与主列表请求的 Name/Mtime/Size 排序
-    // 及方向解耦：Top-K 选择与 Overlay 合并必须使用同一个排序键，否则 sort != Relevance
-    // 时主索引按请求字段选择/方向、Overlay 却按 class/score 合并，顺序会混乱且 Overlay
-    // 被错误降级到 Contains/0 之后。
-    //
-    // 主通道下，空文件名词（或纯条件过滤）时相关度排序自动回退到「最近修改优先」。
-    let effective_spec = if opts.mode == SearchMode::SimilarOnly {
-        SortSpec::new(SortField::Relevance, false)
-    } else if opts.spec.field == SortField::Relevance && tokens.is_empty() {
-        SortSpec::new(SortField::Mtime, false)
-    } else {
-        opts.spec
-    };
+    let effective_spec = opts.spec;
+    let is_similar = opts.mode == SearchMode::SimilarOnly;
 
     // 合并 UI 分类掩码与语法 `type:` 掩码。
     let effective_type_mask = if parsed.type_mask == 0 {
@@ -694,9 +645,7 @@ pub fn search_with_options(
     let n = opts.within.map_or(store.len(), <[u32]>::len);
     let limit = opts.limit.min(store.len());
     let mut total_matched = 0usize;
-    let mut top = TopK::new(effective_spec, limit, store.len());
-    // Overlay 活跃时复用同一路径缓冲：避免为每个候选命中分配完整 `String`。
-    let mut path_scratch = String::new();
+    let mut top = TopK::new(effective_spec, is_similar, limit, store.len());
 
     if tokens.is_empty() {
         let mut chunk_start = 0usize;
@@ -747,7 +696,6 @@ pub fn search_with_options(
                 opts.mode,
                 effective_spec,
                 opts.limit,
-                opts.rank_ctx,
             );
         }
         let hits = scored_hits.into_iter().map(|(_, _, h)| h).collect();
@@ -779,8 +727,6 @@ pub fn search_with_options(
         let hay = name_lower.as_bytes();
 
         let mut primary_matched = true;
-        let mut all_literal = true;
-        let mut any_pinyin_prefix = false;
 
         for pt in &prepared {
             let literal_possible = (n_mask & pt.mask) == pt.mask;
@@ -788,13 +734,8 @@ pub fn search_with_options(
                 continue;
             }
             if pt.can_pinyin && (p_mask & pt.mask) == pt.mask {
-                if let Some(is_prefix) =
-                    match_token_in_spellings(store.unique_name_spellings(name_id), pt.raw)
+                if match_token_in_spellings(store.unique_name_spellings(name_id), pt.raw).is_some()
                 {
-                    all_literal = false;
-                    if is_prefix {
-                        any_pinyin_prefix = true;
-                    }
                     continue;
                 }
             }
@@ -803,19 +744,9 @@ pub fn search_with_options(
         }
 
         if opts.mode == SearchMode::Primary {
-            if primary_matched {
-                let (class, base_score) = if effective_spec.field == SortField::Relevance {
-                    classify_primary(name_lower, orig_tokens, all_literal, any_pinyin_prefix)
-                } else {
-                    (MatchClass::Contains, 0)
-                };
-                return NameMatchMeta {
-                    matched: true,
-                    class,
-                    base_score,
-                };
+            NameMatchMeta {
+                matched: primary_matched,
             }
-            NameMatchMeta::default()
         } else {
             if primary_matched {
                 return NameMatchMeta::default();
@@ -827,14 +758,8 @@ pub fn search_with_options(
             // 这里只判断“小写名是否包含全部 token 的子序列”；真实分数在阶段二用
             // 原始文件名逐条重算（保留驼峰加分，使主索引与 Overlay 同文件同分同序），
             // 且使用仅打分路径，不为每个候选构造即将丢弃的 UTF-16 高亮区间。
-            if fuzzy_score_only(name_lower, name_lower, orig_tokens).is_some() {
-                NameMatchMeta {
-                    matched: true,
-                    class: MatchClass::Fuzzy,
-                    base_score: 0,
-                }
-            } else {
-                NameMatchMeta::default()
+            NameMatchMeta {
+                matched: fuzzy_score_only(name_lower, name_lower, orig_tokens).is_some(),
             }
         }
     };
@@ -927,8 +852,7 @@ pub fn search_with_options(
     let mut collected_ids: Option<Vec<u32>> = opts.collect_matched.then(Vec::new);
 
     // 阶段二：按 16K 分块扫描条目（或 within 子集），每块边界检查取消标志。
-    let rank_ctx = opts.rank_ctx;
-    if effective_spec.field == SortField::Relevance || opts.mode == SearchMode::SimilarOnly {
+    if is_similar {
         let dir_count = store.dir_count();
         let dir_bonuses: Vec<i32> = (0..dir_count)
             .map(|d| path_bonus(store.dir_path(d as u32)))
@@ -939,22 +863,6 @@ pub fn search_with_options(
                 dp.len() + usize::from(!dp.is_empty() && !dp.ends_with('/') && !dp.ends_with('\\'))
             })
             .collect();
-
-        let frecency_dirs: FxHashSet<&str> = rank_ctx
-            .frecency
-            .keys()
-            .filter_map(|p| {
-                let (d, _) = crate::model::split_parent_name(p);
-                (!d.is_empty()).then_some(d)
-            })
-            .collect();
-        let dir_has_frecency: Vec<bool> = if frecency_dirs.is_empty() {
-            Vec::new()
-        } else {
-            (0..dir_count)
-                .map(|d| frecency_dirs.contains(store.dir_path(d as u32)))
-                .collect()
-        };
 
         let mut chunk_start = 0usize;
         while chunk_start < n {
@@ -988,17 +896,10 @@ pub fn search_with_options(
                     }
                 }
                 let pid = entry.parent_id as usize;
-                // SimilarOnly：按原始文件名仅打分（无 UTF-16 span 分配）。与 Overlay 的
-                // `match_overlay_name` 使用同一 `fuzzy_*` 评分核心，保证驼峰等加分一致。
-                let (class, base_score) = if opts.mode == SearchMode::SimilarOnly {
-                    let lower = store.name_lower(idx);
-                    let orig = store.name(idx);
-                    let Some(fuzzy_score) = fuzzy_score_only(orig, lower, orig_tokens) else {
-                        continue;
-                    };
-                    (MatchClass::Fuzzy, fuzzy_score)
-                } else {
-                    (nm.class, nm.base_score)
+                let lower = store.name_lower(idx);
+                let orig = store.name(idx);
+                let Some(fuzzy_score) = fuzzy_score_only(orig, lower, orig_tokens) else {
+                    continue;
                 };
                 total_matched += 1;
                 if let Some(ids) = collected_ids.as_mut() {
@@ -1006,15 +907,9 @@ pub fn search_with_options(
                         ids.push(idx as u32);
                     }
                 }
-                let freq = if !dir_has_frecency.is_empty() && dir_has_frecency[pid] {
-                    build_path_into(store, idx, &mut path_scratch);
-                    rank_ctx.frecency_bonus_for(&path_scratch)
-                } else {
-                    0
-                };
-                let score = base_score + dir_bonuses[pid] + freq;
+                let score = fuzzy_score + dir_bonuses[pid];
                 let path_len = dir_lens[pid] + entry.name_len as usize;
-                top.push_ranked(store, idx, limit, false, class, score, path_len);
+                top.push_ranked(store, idx, limit, false, MatchClass::Fuzzy, score, path_len);
             }
             chunk_start = chunk_end;
         }
@@ -1101,7 +996,6 @@ pub fn search_with_options(
             opts.mode,
             effective_spec,
             opts.limit,
-            opts.rank_ctx,
         );
     }
 
@@ -1152,7 +1046,6 @@ fn merge_overlay_hits(
     mode: SearchMode,
     spec: SortSpec,
     limit: usize,
-    rank_ctx: &RankContext,
 ) {
     let dir_finders: Vec<memmem::Finder<'_>> = parsed
         .dir_tokens
@@ -1176,7 +1069,7 @@ fn merge_overlay_hits(
         }
         *total_matched += 1;
         let (dir_p, _) = crate::model::split_parent_name(&ov_entry.path);
-        let score = base_score + path_bonus(dir_p) + rank_ctx.frecency_bonus_for(&ov_entry.path);
+        let score = base_score + path_bonus(dir_p);
         extra.push((
             class,
             score,
@@ -1198,7 +1091,7 @@ fn merge_overlay_hits(
     }
 
     scored_hits.extend(extra);
-    if spec.field == SortField::Relevance || mode == SearchMode::SimilarOnly {
+    if mode == SearchMode::SimilarOnly {
         scored_hits.sort_by(|a, b| {
             b.0.cmp(&a.0)
                 .then_with(|| b.1.cmp(&a.1))
@@ -1210,7 +1103,7 @@ fn merge_overlay_hits(
             let ord = match spec.field {
                 SortField::Mtime => a.2.mtime.cmp(&b.2.mtime),
                 SortField::Size => a.2.size.cmp(&b.2.size),
-                _ => a
+                SortField::Name => a
                     .2
                     .name
                     .to_ascii_lowercase()
@@ -1226,21 +1119,6 @@ fn merge_overlay_hits(
 #[inline]
 fn dir_under_prefix(dir_path: &str, prefix: &str) -> bool {
     path_is_under_prefix(dir_path, prefix)
-}
-
-/// 把 `store[idx]` 的完整路径写入复用缓冲（无每命中堆分配）。
-#[inline]
-fn build_path_into(store: &IndexStore, idx: usize, out: &mut String) {
-    out.clear();
-    let Some(e) = store.entries.get(idx) else {
-        return;
-    };
-    let dir = store.dir_path(e.parent_id);
-    out.push_str(dir);
-    if !dir.is_empty() && !dir.ends_with('/') && !dir.ends_with('\\') {
-        out.push(if dir.contains('\\') { '\\' } else { '/' });
-    }
-    out.push_str(store.name(idx));
 }
 
 /// 主索引条目是否被 Overlay 覆盖（同路径 added 或 removed / 已删目录前缀下）。
@@ -1316,8 +1194,6 @@ fn match_overlay_name(
         return (true, MatchClass::Contains, 0, Vec::new());
     }
     let hay = e.name_lower.as_bytes();
-    let mut all_literal = true;
-    let mut any_pinyin_prefix = false;
     let mut primary_matched = true;
     for (tok, finder) in finders {
         if finder.find(hay).is_some() {
@@ -1325,11 +1201,7 @@ fn match_overlay_name(
         }
         if !strict_literal && tok.bytes().all(|b| b.is_ascii_lowercase()) {
             // 与主索引 `match_token_in_spellings` 共用同一套读音组合 + 音节边界规则。
-            if let Some(is_pref) = match_token_in_name(&e.name_lower, tok) {
-                all_literal = false;
-                if is_pref {
-                    any_pinyin_prefix = true;
-                }
+            if match_token_in_name(&e.name_lower, tok).is_some() {
                 continue;
             }
         }
@@ -1341,9 +1213,8 @@ fn match_overlay_name(
         if !primary_matched {
             return (false, MatchClass::Contains, 0, Vec::new());
         }
-        let (class, base) = classify_primary(&e.name_lower, tokens, all_literal, any_pinyin_prefix);
         let ranges = compute_primary_ranges(&e.name, &e.name_lower, finders, strict_literal);
-        (true, class, base, ranges)
+        (true, MatchClass::Contains, 0, ranges)
     } else {
         if primary_matched {
             return (false, MatchClass::Fuzzy, 0, Vec::new());
@@ -1672,59 +1543,27 @@ mod tests {
         ]);
 
         // 全拼 & 首字母 & 多音字
-        let r_full = search_default(&store, "baogao", KIND_ALL, 10, SortSpec::new(SortField::Relevance, false));
+        let r_full = search_default(&store, "baogao", KIND_ALL, 10, SortSpec::new(SortField::Mtime, false));
         assert_eq!(r_full.hits.len(), 1);
         assert_eq!(r_full.hits[0].name, "2026年度报告.docx");
 
         // 混搜 "2026 bg" 命中 "2026年度报告.docx" 并高亮 "2026" 和 "报告"
-        let r_mix = search_default(&store, "2026 bg", KIND_ALL, 10, SortSpec::new(SortField::Relevance, false));
+        let r_mix = search_default(&store, "2026 bg", KIND_ALL, 10, SortSpec::new(SortField::Mtime, false));
         assert_eq!(r_mix.hits.len(), 1);
         assert_eq!(r_mix.hits[0].name, "2026年度报告.docx");
         let ranges: Vec<(usize, usize)> = r_mix.hits[0].ranges.iter().map(|r| (r.start, r.end)).collect();
         assert_eq!(ranges, vec![(0, 4), (6, 8)]);
 
         // 多音字 "银行"
-        let r_yh = search_default(&store, "yinhang", KIND_ALL, 10, SortSpec::new(SortField::Relevance, false));
-        let r_yx = search_default(&store, "yinxing", KIND_ALL, 10, SortSpec::new(SortField::Relevance, false));
+        let r_yh = search_default(&store, "yinhang", KIND_ALL, 10, SortSpec::new(SortField::Mtime, false));
+        let r_yx = search_default(&store, "yinxing", KIND_ALL, 10, SortSpec::new(SortField::Mtime, false));
         assert_eq!(r_yh.hits.len(), 1);
         assert_eq!(r_yx.hits.len(), 1);
 
-        // 字面命中 bg.png 排在拼音命中 2026年度报告.docx 之前
-        let r_bg = search_default(&store, "bg", KIND_ALL, 10, SortSpec::new(SortField::Relevance, false));
-        assert_eq!(r_bg.hits[0].name, "bg.png");
-    }
-
-    #[test]
-    fn relevance_hierarchy_frecency_and_empty_fallback() {
-        let store = build_store(&[
-            ("/a/b/c/d/e/f/g/2025_report_old.pdf", KIND_DOCUMENT, 10, 100),
-            ("/storage/Users/currentUser/Desktop/report.pdf", KIND_DOCUMENT, 10, 200),
-            ("/storage/Users/currentUser/Documents/report_v2.pdf", KIND_DOCUMENT, 10, 300),
-            ("/storage/Users/currentUser/Download/report.pdf", KIND_DOCUMENT, 10, 400),
-        ]);
-
-        // 空查询在 Relevance 下回退到 Mtime 降序
-        let empty = search_default(&store, "", KIND_ALL, 10, SortSpec::new(SortField::Relevance, false));
-        assert_eq!(empty.hits[0].mtime, 400);
-
-        // 给 Download/report.pdf 加极高 Frecency，它和 Desktop/report.pdf 同为 Exact，应击败后者
-        let mut frec = rustc_hash::FxHashMap::default();
-        frec.insert("/storage/Users/currentUser/Download/report.pdf".to_string(), 5.0);
-        let ctx = RankContext { frecency: frec };
-        let res = search_with_rank(
-            &store,
-            0,
-            "report",
-            KIND_ALL,
-            10,
-            SortSpec::new(SortField::Relevance, false),
-            &[],
-            &ctx,
-        );
-        assert_eq!(res.hits[0].path, "/storage/Users/currentUser/Download/report.pdf");
-        assert_eq!(res.hits[1].path, "/storage/Users/currentUser/Desktop/report.pdf");
-        assert_eq!(res.hits[2].name, "report_v2.pdf");
-        assert_eq!(res.hits[3].name, "2025_report_old.pdf");
+        // 命中 bg.png 与 2026年度报告.docx（按 mtime 降序）
+        let r_bg = search_default(&store, "bg", KIND_ALL, 10, SortSpec::new(SortField::Mtime, false));
+        assert_eq!(r_bg.hits.len(), 2);
+        assert_eq!(r_bg.hits[0].name, "2026年度报告.docx");
     }
 
     #[test]
@@ -1771,12 +1610,11 @@ mod tests {
                 query: "docs/report ext:pdf size:>10mb dm:7d",
                 type_mask: KIND_ALL,
                 limit: 10,
-                spec: SortSpec::new(SortField::Relevance, false),
+                spec: SortSpec::new(SortField::Mtime, false),
                 exts: &[],
                 mode: SearchMode::Primary,
                 now_sec: now,
                 utc_offset_sec: 0,
-                rank_ctx: &RankContext::empty(),
                 within: None,
                 collect_matched: false,
                 cancel: None,
@@ -1793,12 +1631,11 @@ mod tests {
                 query: "'baogao",
                 type_mask: KIND_ALL,
                 limit: 10,
-                spec: SortSpec::new(SortField::Relevance, false),
+                spec: SortSpec::new(SortField::Mtime, false),
                 exts: &[],
                 mode: SearchMode::Primary,
                 now_sec: now,
                 utc_offset_sec: 0,
-                rank_ctx: &RankContext::empty(),
                 within: None,
                 collect_matched: false,
                 cancel: None,
@@ -1815,12 +1652,11 @@ mod tests {
                 query: "rprt",
                 type_mask: KIND_ALL,
                 limit: 10,
-                spec: SortSpec::new(SortField::Relevance, false),
+                spec: SortSpec::new(SortField::Mtime, false),
                 exts: &[],
                 mode: SearchMode::SimilarOnly,
                 now_sec: now,
                 utc_offset_sec: 0,
-                rank_ctx: &RankContext::empty(),
                 within: None,
                 collect_matched: false,
                 cancel: None,
@@ -1841,12 +1677,11 @@ mod tests {
                 query: "rep",
                 type_mask: KIND_ALL,
                 limit: 10,
-                spec: SortSpec::new(SortField::Relevance, false),
+                spec: SortSpec::new(SortField::Mtime, false),
                 exts: &[],
                 mode: SearchMode::SimilarOnly,
                 now_sec: now,
                 utc_offset_sec: 0,
-                rank_ctx: &RankContext::empty(),
                 within: None,
                 collect_matched: false,
                 cancel: None,
@@ -1872,12 +1707,11 @@ mod tests {
                 query: "pro",
                 type_mask: KIND_ALL,
                 limit: 10,
-                spec: SortSpec::new(SortField::Relevance, false),
+                spec: SortSpec::new(SortField::Mtime, false),
                 exts: &[],
                 mode: SearchMode::Primary,
                 now_sec: 1000,
                 utc_offset_sec: 0,
-                rank_ctx: &RankContext::empty(),
                 within: None,
                 collect_matched: true,
                 cancel: None,
@@ -1893,12 +1727,11 @@ mod tests {
                 query: "project",
                 type_mask: KIND_ALL,
                 limit: 10,
-                spec: SortSpec::new(SortField::Relevance, false),
+                spec: SortSpec::new(SortField::Mtime, false),
                 exts: &[],
                 mode: SearchMode::Primary,
                 now_sec: 1000,
                 utc_offset_sec: 0,
-                rank_ctx: &RankContext::empty(),
                 within: Some(&within),
                 collect_matched: false,
                 cancel: None,
@@ -1912,12 +1745,11 @@ mod tests {
                 query: "project",
                 type_mask: KIND_ALL,
                 limit: 10,
-                spec: SortSpec::new(SortField::Relevance, false),
+                spec: SortSpec::new(SortField::Mtime, false),
                 exts: &[],
                 mode: SearchMode::Primary,
                 now_sec: 1000,
                 utc_offset_sec: 0,
-                rank_ctx: &RankContext::empty(),
                 within: None,
                 collect_matched: false,
                 cancel: None,
@@ -1935,12 +1767,11 @@ mod tests {
                 query: "pro",
                 type_mask: KIND_ALL,
                 limit: 10,
-                spec: SortSpec::new(SortField::Relevance, false),
+                spec: SortSpec::new(SortField::Mtime, false),
                 exts: &[],
                 mode: SearchMode::Primary,
                 now_sec: 1000,
                 utc_offset_sec: 0,
-                rank_ctx: &RankContext::empty(),
                 within: None,
                 collect_matched: false,
                 cancel: Some(&|| true),
@@ -1973,7 +1804,6 @@ mod tests {
                 mode: SearchMode::Primary,
                 now_sec: 1000,
                 utc_offset_sec: 0,
-                rank_ctx: &RankContext::empty(),
                 within: None,
                 collect_matched: false,
                 cancel: None,
@@ -1985,11 +1815,11 @@ mod tests {
     }
 
     #[test]
-    fn overlay_merge_preserves_primary_relevance_order() {
+    fn overlay_merge_preserves_mtime_order() {
         let store = build_store(&[
             ("/docs/report.pdf", KIND_DOCUMENT, 10, 100),
-            ("/docs/report_2026.pdf", KIND_DOCUMENT, 10, 100),
-            ("/docs/annual_report.pdf", KIND_DOCUMENT, 10, 100),
+            ("/docs/report_2026.pdf", KIND_DOCUMENT, 10, 150),
+            ("/docs/annual_report.pdf", KIND_DOCUMENT, 10, 50),
         ]);
         let mut ov = Overlay::new();
         ov.record_added("/docs/my_report_copy.pdf".to_string(), KIND_DOCUMENT, 10, 200);
@@ -2001,12 +1831,11 @@ mod tests {
                 query: "report",
                 type_mask: KIND_ALL,
                 limit: 10,
-                spec: SortSpec::new(SortField::Relevance, false),
+                spec: SortSpec::new(SortField::Mtime, false),
                 exts: &[],
                 mode: SearchMode::Primary,
                 now_sec: 1000,
                 utc_offset_sec: 0,
-                rank_ctx: &RankContext::empty(),
                 within: None,
                 collect_matched: false,
                 cancel: None,
@@ -2014,8 +1843,7 @@ mod tests {
             },
         );
         let got = names(&res);
-        assert_eq!(got[0], "report.pdf", "Exact primary hit must stay first after overlay merge");
-        assert_eq!(got[1], "report_2026.pdf", "Prefix primary hit must stay before Contains overlay hit");
+        assert_eq!(got, vec!["my_report_copy.pdf", "report_2026.pdf", "report.pdf", "annual_report.pdf"]);
     }
 
     #[test]
@@ -2031,32 +1859,11 @@ mod tests {
             "ext:docx",
             KIND_ALL,
             10,
-            SortSpec::new(SortField::Relevance, false),
+            SortSpec::new(SortField::Mtime, false),
             &ui_exts,
         );
         assert_eq!(res.total_matched, 0);
         assert!(res.hits.is_empty());
-    }
-
-    #[test]
-    fn multi_token_exact_and_prefix_respect_query_order() {
-        let store = build_store(&[
-            ("/docs/q4 report.pdf", KIND_DOCUMENT, 10, 100),
-            ("/docs/report q4.pdf", KIND_DOCUMENT, 10, 100),
-            ("/docs/q4 report draft.pdf", KIND_DOCUMENT, 10, 100),
-        ]);
-        let res = search(
-            &store,
-            0,
-            "q4 report",
-            KIND_ALL,
-            10,
-            SortSpec::new(SortField::Relevance, false),
-            &[],
-        );
-        let got = names(&res);
-        assert_eq!(got[0], "q4 report.pdf", "exact multi-token match in query order must rank #1");
-        assert_eq!(got[1], "q4 report draft.pdf", "prefix matching first query token must beat non-prefix");
     }
 
     #[test]
@@ -2112,7 +1919,6 @@ mod tests {
                 mode,
                 now_sec: now,
                 utc_offset_sec: 0,
-                rank_ctx: &RankContext::empty(),
                 within: None,
                 collect_matched: false,
                 cancel: None,
@@ -2149,7 +1955,7 @@ mod tests {
             ("/rootB/img.png", KIND_IMAGE, 1024, now - 100),
             ("/rootB/folder", KIND_FOLDER, 0, now - 100),
         ]);
-        let rel = SortSpec::new(SortField::Relevance, false);
+        let rel = SortSpec::new(SortField::Mtime, false);
         let name_asc = SortSpec::new(SortField::Name, true);
 
         // size 交集：两个条件都生效，而不是后写的 `<20mb` 覆盖 `>10mb`。
@@ -2253,7 +2059,7 @@ mod tests {
             ("/docs/西安.txt", KIND_DOCUMENT, 10, 100),
             ("/docs/着陆.txt", KIND_DOCUMENT, 10, 100),
         ]);
-        let rel = SortSpec::new(SortField::Relevance, false);
+        let rel = SortSpec::new(SortField::Mtime, false);
 
         // `hang` 只应命中“银行”（yinhang），绝不能命中“长沙”（chang 内部）。
         let r = search_default(&store, "hang", KIND_ALL, 20, rel);
@@ -2296,12 +2102,11 @@ mod tests {
                 query: "rprt",
                 type_mask: KIND_ALL,
                 limit: 10,
-                spec: SortSpec::new(SortField::Relevance, false),
+                spec: SortSpec::new(SortField::Mtime, false),
                 exts: &[],
                 mode: SearchMode::SimilarOnly,
                 now_sec: 1000,
                 utc_offset_sec: 0,
-                rank_ctx: &RankContext::empty(),
                 within: None,
                 collect_matched: false,
                 cancel: None,
@@ -2351,8 +2156,7 @@ mod tests {
                     mode: SearchMode::SimilarOnly,
                     now_sec: 1000,
                     utc_offset_sec: 0,
-                    rank_ctx: &RankContext::empty(),
-                    within: None,
+                        within: None,
                     collect_matched: false,
                     cancel: None,
                     overlay,
@@ -2440,13 +2244,12 @@ mod tests {
                             query: q,
                             type_mask: KIND_ALL,
                             limit: 20,
-                            spec: SortSpec::new(SortField::Relevance, false),
+                            spec: SortSpec::new(SortField::Mtime, false),
                             exts: &[],
                             mode,
                             now_sec: 1_700_003_000,
                             utc_offset_sec: 0,
-                            rank_ctx: &RankContext::empty(),
-                            within: None,
+                                        within: None,
                             collect_matched: true,
                             cancel: None,
                             overlay: None,

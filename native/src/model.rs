@@ -1308,10 +1308,11 @@ pub struct IndexBuilder {
     lower_scratch: Vec<u8>,
     entries: Vec<CompactEntry>,
     metas: Vec<MetaCell>,
-    /// 临时防重表：绝大多数 `(parent_id, hash)` 无碰撞，直接内联存单个 `doc_id: u32`（零 Vec 堆分配）；
-    /// 仅发生 64-bit 哈希碰撞时才落入 `seen_overflow`。
-    seen_in_dir: FxHashMap<(u32, u64), u32>,
-    seen_overflow: FxHashMap<(u32, u64), Vec<u32>>,
+    /// 单目录级轻量防重表：仅缓存当前正在写入的 `cur_seen_dir`，切目录即清空（~KB 级，替代原 ~38MB 全盘哈希表）；
+    /// 极少数跨目录交错重复（如 `graft_old_subtree`）在 `finish()` 排序 CSR 时零开销兜底去重。
+    cur_seen_dir: u32,
+    cur_seen: FxHashMap<u64, u32>,
+    cur_seen_overflow: FxHashMap<u64, Vec<u32>>,
     dropped_overlong: usize,
 }
 
@@ -1332,8 +1333,9 @@ impl IndexBuilder {
             lower_scratch: Vec::with_capacity(256),
             entries: Vec::with_capacity(est_entries),
             metas: Vec::with_capacity(est_entries),
-            seen_in_dir: FxHashMap::with_capacity_and_hasher(est_entries, Default::default()),
-            seen_overflow: FxHashMap::default(),
+            cur_seen_dir: u32::MAX,
+            cur_seen: FxHashMap::default(),
+            cur_seen_overflow: FxHashMap::default(),
             dropped_overlong: 0,
         }
     }
@@ -1519,10 +1521,14 @@ impl IndexBuilder {
         if self.lower_arena.len() + name.len() > u32::MAX as usize {
             return false;
         }
-        // 快速防重：对 `(parent_id, hash(name))` 查单槽；碰撞时查 overflow。
+        // 单目录快速防重：切目录即清空，内存恒定在当前单目录规模（KB 级）。
+        if self.cur_seen_dir != parent_id {
+            self.cur_seen.clear();
+            self.cur_seen_overflow.clear();
+            self.cur_seen_dir = parent_id;
+        }
         let h = hash_bytes(name.as_bytes());
-        let key = (parent_id, h);
-        let collided_first = if let Some(&first_id) = self.seen_in_dir.get(&key) {
+        let collided_first = if let Some(&first_id) = self.cur_seen.get(&h) {
             let e = &self.entries[first_id as usize];
             if e.name_len as usize == name.len()
                 && entry_name_slice(e, &self.unique_names, &self.lower_arena, &self.orig_arena)
@@ -1530,7 +1536,7 @@ impl IndexBuilder {
             {
                 return false;
             }
-            if let Some(bucket) = self.seen_overflow.get(&key) {
+            if let Some(bucket) = self.cur_seen_overflow.get(&h) {
                 for &existing in bucket {
                     let oe = &self.entries[existing as usize];
                     if oe.name_len as usize == name.len()
@@ -1597,9 +1603,9 @@ impl IndexBuilder {
         });
         self.metas.push(cell);
         if collided_first {
-            self.seen_overflow.entry(key).or_default().push(doc_id);
+            self.cur_seen_overflow.entry(h).or_default().push(doc_id);
         } else {
-            self.seen_in_dir.insert(key, doc_id);
+            self.cur_seen.insert(h, doc_id);
         }
         true
     }
@@ -1618,8 +1624,8 @@ impl IndexBuilder {
     /// 完成构建：丢弃临时去重表，O(N) 计数排序建出 CSR 目录索引，
     /// 并对每个目录内的 `doc_id` 按原始文件名排序（供 `find_by_path` / 重扫做 O(log K) 二分查找）。
     pub fn finish(mut self) -> IndexStore {
-        drop(self.seen_in_dir);
-        drop(self.seen_overflow);
+        drop(self.cur_seen);
+        drop(self.cur_seen_overflow);
         drop(self.name_by_hash);
         drop(self.name_overflow);
         drop(self.first_orig_off);
@@ -1646,7 +1652,8 @@ impl IndexBuilder {
             write_pos[d] += 1;
         }
 
-        // 按文件名对每个目录切片排序：零额外内存，彻底消除平铺大目录的 O(N²) 线性查找。
+        // 按文件名对每个目录切片排序（同名按 doc_id 升序保先入优先），并顺带检测极少数跨批重复条目。
+        let mut has_cross_dups = false;
         for d in 0..dir_count {
             let start = dir_offsets[d] as usize;
             let end = dir_offsets[d + 1] as usize;
@@ -1668,9 +1675,84 @@ impl IndexBuilder {
                         lower_arena,
                         orig_arena,
                     );
-                    sa.cmp(sb)
+                    sa.cmp(sb).then_with(|| a.cmp(&b))
                 });
+                if !has_cross_dups {
+                    for w in dir_docs[start..end].windows(2) {
+                        let sa = entry_name_slice(
+                            &entries[w[0] as usize],
+                            unique_names,
+                            lower_arena,
+                            orig_arena,
+                        );
+                        let sb = entry_name_slice(
+                            &entries[w[1] as usize],
+                            unique_names,
+                            lower_arena,
+                            orig_arena,
+                        );
+                        if sa == sb {
+                            has_cross_dups = true;
+                            break;
+                        }
+                    }
+                }
             }
+        }
+
+        // 兜底：若存在跨目录交错写入产生的极少数重复（如异常子树 graft），紧凑剔除并重排 CSR。
+        if has_cross_dups {
+            let mut keep = vec![false; entry_count];
+            for d in 0..dir_count {
+                let start = dir_offsets[d] as usize;
+                let end = dir_offsets[d + 1] as usize;
+                let mut prev_name: Option<&[u8]> = None;
+                for &doc_id in &dir_docs[start..end] {
+                    let name = entry_name_slice(
+                        &self.entries[doc_id as usize],
+                        &self.unique_names,
+                        &self.lower_arena,
+                        &self.orig_arena,
+                    );
+                    if prev_name != Some(name) {
+                        keep[doc_id as usize] = true;
+                        prev_name = Some(name);
+                    }
+                }
+            }
+            let mut remap = vec![u32::MAX; entry_count];
+            let mut new_entries = Vec::with_capacity(entry_count);
+            let mut new_metas = Vec::with_capacity(entry_count);
+            for (old_id, (e, m)) in self
+                .entries
+                .into_iter()
+                .zip(self.metas.into_iter())
+                .enumerate()
+            {
+                if keep[old_id] {
+                    remap[old_id] = new_entries.len() as u32;
+                    new_entries.push(e);
+                    new_metas.push(m);
+                }
+            }
+            self.entries = new_entries;
+            self.metas = new_metas;
+            let mut new_dir_docs = Vec::with_capacity(self.entries.len());
+            let mut new_dir_offsets = Vec::with_capacity(dir_count + 1);
+            new_dir_offsets.push(0);
+            for d in 0..dir_count {
+                let start = dir_offsets[d] as usize;
+                let end = dir_offsets[d + 1] as usize;
+                for &old_id in &dir_docs[start..end] {
+                    let nid = remap[old_id as usize];
+                    if nid != u32::MAX {
+                        new_dir_docs.push(nid);
+                    }
+                }
+                new_dir_offsets.push(new_dir_docs.len() as u32);
+            }
+            dir_docs = new_dir_docs;
+            dir_offsets = new_dir_offsets;
         }
 
         if self.dropped_overlong > 0 {
@@ -1911,6 +1993,16 @@ mod tests {
         let idx2 = store.find_by_path("/a/b/lower.txt").unwrap();
         assert_eq!(store.entries[idx2].orig_off, u32::MAX, "纯小写共享 arena");
         assert_eq!(store.name(idx2), "lower.txt");
+
+        // 跨目录交错重复路径：finish() 必须无遗漏去重且保留先入条目的元数据
+        let mut b2 = IndexBuilder::with_capacity(4);
+        assert!(b2.push_path("/a/x.txt", 1, 111, 222));
+        assert!(b2.push_path("/b/y.txt", 1, 333, 444));
+        let _ = b2.push_path("/a/x.txt", 1, 999, 888);
+        let store2 = b2.finish();
+        assert_eq!(store2.len(), 2);
+        let ix = store2.find_by_path("/a/x.txt").unwrap();
+        assert_eq!(store2.metas.load(ix), (111, 222));
     }
 
     #[test]

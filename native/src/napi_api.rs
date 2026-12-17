@@ -426,12 +426,8 @@ pub fn init_engine(
     exclude_names: Vec<String>,
     exclude_paths: Vec<String>,
     cache_dir: Option<String>,
-    files_dir: Option<String>,
     force_full: Option<bool>,
 ) -> Result<()> {
-    if let Some(dir) = files_dir.as_deref().filter(|d| !d.is_empty() && is_valid_abs_path(d)) {
-        engine().set_frecency_dir(dir);
-    }
     start_scan(
         roots,
         exclude_names,
@@ -439,23 +435,6 @@ pub fn init_engine(
         cache_dir,
         force_full.unwrap_or(false),
     )
-}
-
-#[napi(js_name = "recordVisit", catch_unwind)]
-pub fn record_visit(path: String, is_dir: bool) {
-    if is_valid_abs_path(&path) {
-        engine().clone().record_visit(&path, is_dir);
-    }
-}
-
-#[napi(js_name = "setFrecencyEnabled", catch_unwind)]
-pub fn set_frecency_enabled(enabled: bool) {
-    engine().clone().set_frecency_enabled(enabled);
-}
-
-#[napi(js_name = "clearFrecency", catch_unwind)]
-pub fn clear_frecency() {
-    engine().clone().clear_frecency();
 }
 
 /// 主动通知索引层某文件或目录已被移至回收站/删除，立即从搜索与空间分布中隐藏。

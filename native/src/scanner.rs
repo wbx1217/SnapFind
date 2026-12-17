@@ -5,7 +5,7 @@ use crate::model::{join_dir_name, split_parent_name, IndexBuilder, IndexStore};
 use std::collections::{HashSet, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 
 /// 热目录时间窗口：最近 7 天内修改过的目录始终执行真实 `stat`，兜底捕获原地改写。
 const HOT_DIR_WINDOW_SECS: i64 = 7 * 86_400;
@@ -133,6 +133,8 @@ pub struct MetaStat {
     pub dir_meta_changed: bool,
     pub elapsed_ms: u128,
     pub dir_sort_ms: u128,
+    /// 失败条目的 `(raw_os_error, count)` 聚合统计（不含任何用户路径，严格遵守隐私红线）。
+    pub fail_errnos: Vec<(i32, usize)>,
 }
 
 impl ScanJob {
@@ -274,15 +276,28 @@ impl ScanJob {
         let Some(meta) = self.scan_meta() else {
             return;
         };
-        crate::log_info!(
-            "meta gen={} verified={} changed={} failed={} (dir_sort={}ms) in {}ms",
-            self.gen,
-            meta.verified,
-            meta.changed,
-            meta.failed,
-            meta.dir_sort_ms,
-            meta.elapsed_ms
-        );
+        if meta.fail_errnos.is_empty() {
+            crate::log_info!(
+                "meta gen={} verified={} changed={} failed={} (dir_sort={}ms) in {}ms",
+                self.gen,
+                meta.verified,
+                meta.changed,
+                meta.failed,
+                meta.dir_sort_ms,
+                meta.elapsed_ms
+            );
+        } else {
+            crate::log_info!(
+                "meta gen={} verified={} changed={} failed={} fail_errno={:?} (dir_sort={}ms) in {}ms",
+                self.gen,
+                meta.verified,
+                meta.changed,
+                meta.failed,
+                meta.fail_errnos,
+                meta.dir_sort_ms,
+                meta.elapsed_ms
+            );
+        }
 
         let total_failed = walk_failed + meta.failed;
         self.index.report_scan_health(
@@ -367,13 +382,13 @@ impl ScanJob {
 
         if use_incremental {
             let now_sec = scan_started;
-            let mut queue: VecDeque<(String, usize)> = VecDeque::new();
+            let mut initial_queue: VecDeque<(String, usize)> = VecDeque::new();
             for root in &normalized_roots {
                 if self.is_stale() {
                     return None;
                 }
                 match std::fs::symlink_metadata(root) {
-                    Ok(m) if m.is_dir() => queue.push_back((root.clone(), 0)),
+                    Ok(m) if m.is_dir() => initial_queue.push_back((root.clone(), 0)),
                     Ok(_) => {
                         errors.walk += 1;
                         failed_root_count += 1;
@@ -388,192 +403,366 @@ impl ScanJob {
                 }
             }
 
-            while let Some((dir_path, depth)) = queue.pop_front() {
-                let is_root = depth == 0;
-                seen_count += 1;
-                if (seen_count & 0xFF) == 0 && self.is_stale() {
-                    return None;
+            if !initial_queue.is_empty() {
+                struct IncQueueState {
+                    pending: VecDeque<(String, usize)>,
+                    active: usize,
                 }
-                let (cur_mtime, cur_ctime) = match read_dir_mtime_ctime_result(&dir_path) {
-                    Ok(v) => v,
-                    Err(kind) if kind == std::io::ErrorKind::NotFound => continue,
-                    Err(_) => {
-                        errors.walk += 1;
-                        if is_root {
-                            failed_root_count += 1;
-                        }
-                        failed_dirs.push(dir_path);
-                        continue;
-                    }
-                };
-                let new_dir_id = builder.intern_dir(&dir_path);
-                let (stored_m, stored_c) = dir_meta_for_snapshot(cur_mtime, cur_ctime, scan_started);
-                builder.set_dir_meta(new_dir_id, stored_m, stored_c);
-                let prev_dir_meta_of = |prev_did: u32| -> (i64, i64) {
-                    if let Some(ref loaded) = self.prev_dir_metas {
-                        loaded.get(prev_did as usize).copied().unwrap_or((0, 0))
-                    } else {
-                        prev_store.dir_meta(prev_did)
-                    }
-                };
-                if let Some(prev_did) = prev_store.dir_id_of(&dir_path) {
-                    if prev_dir_meta_of(prev_did) != (stored_m, stored_c) {
-                        // P3：哨兵/时间戳写回变化（例如 sentinel -> real）必须推进 persist，
-                        // 否则静默增量扫描后磁盘快照仍保留旧哨兵，下次永远无法剪枝。
-                        dir_meta_changed = true;
-                    }
+                struct IncBuilderState<'a> {
+                    builder: &'a mut IndexBuilder,
+                    stat: &'a mut UpsertStat,
+                    errors: &'a mut ScanErrors,
+                    walked_roots: &'a mut usize,
+                    walked_root_paths: &'a mut Vec<String>,
+                    failed_root_count: &'a mut usize,
+                    failed_dirs: &'a mut Vec<String>,
+                    pruned_dirs: &'a mut usize,
+                    dir_meta_changed: &'a mut bool,
                 }
 
-                let can_prune = prev_store.dir_id_of(&dir_path).and_then(|prev_did| {
-                    let (pm, pc) = prev_dir_meta_of(prev_did);
-                    let same_ts = pm != 0 && pm == cur_mtime && pc == cur_ctime;
-                    let safe_racy = cur_mtime < prev_store.saved_at_sec - RACY_GUARD_SECS
-                        && cur_ctime < prev_store.saved_at_sec - RACY_GUARD_SECS;
-                    let hot = is_hot_dir(&dir_path, cur_mtime, now_sec);
-                    if same_ts
-                        && safe_racy
-                        && !hot
-                        && prev_store.dir_all_files_ever_verified(prev_did)
-                    {
-                        Some(prev_did)
-                    } else {
-                        None
+                let q_lock = Mutex::new(IncQueueState {
+                    pending: initial_queue,
+                    active: 0,
+                });
+                let q_cv = Condvar::new();
+                let b_lock = Mutex::new(IncBuilderState {
+                    builder: &mut builder,
+                    stat: &mut stat,
+                    errors: &mut errors,
+                    walked_roots: &mut walked_roots,
+                    walked_root_paths: &mut walked_root_paths,
+                    failed_root_count: &mut failed_root_count,
+                    failed_dirs: &mut failed_dirs,
+                    pruned_dirs: &mut pruned_dirs,
+                    dir_meta_changed: &mut dir_meta_changed,
+                });
+                let stale_flag = AtomicBool::new(false);
+                let seen_atomic = AtomicUsize::new(0);
+                let workers = scan_workers();
+                let prev_ref = &prev_store;
+                let prev_dir_metas_ref = self.prev_dir_metas.as_deref();
+                let exclude_names_ref = &exclude_names;
+                let exclude_paths_ref = &exclude_paths;
+                let gen = self.gen;
+
+                std::thread::scope(|scope| {
+                    for _ in 0..workers {
+                        scope.spawn(|| {
+                            lower_current_thread_priority();
+                            let mut local_lower = String::with_capacity(128);
+                            let mut next_children: Vec<(String, usize)> = Vec::new();
+                            loop {
+                                let (dir_path, depth) = {
+                                    let mut q = q_lock.lock().unwrap();
+                                    loop {
+                                        if stale_flag.load(Ordering::Relaxed) {
+                                            return;
+                                        }
+                                        if let Some(item) = q.pending.pop_front() {
+                                            q.active += 1;
+                                            break item;
+                                        }
+                                        if q.active == 0 {
+                                            return;
+                                        }
+                                        q = q_cv.wait(q).unwrap();
+                                    }
+                                };
+
+                                let is_root = depth == 0;
+                                let seen = seen_atomic.fetch_add(1, Ordering::Relaxed) + 1;
+                                if (seen & 0xFF) == 0 && self.is_stale() {
+                                    stale_flag.store(true, Ordering::Relaxed);
+                                    let mut q = q_lock.lock().unwrap();
+                                    q.active -= 1;
+                                    q_cv.notify_all();
+                                    return;
+                                }
+
+                                next_children.clear();
+                                let prev_did = prev_ref.dir_id_of(&dir_path);
+                                let prev_meta = prev_did.map(|pd| {
+                                    if let Some(loaded) = prev_dir_metas_ref {
+                                        loaded.get(pd as usize).copied().unwrap_or((0, 0))
+                                    } else {
+                                        prev_ref.dir_meta(pd)
+                                    }
+                                });
+
+                                // 单次 open(dir) + fstat(fd)（Unix/OHOS），避免每目录两次全路径解析。
+                                match open_dir_with_meta(&dir_path) {
+                                    Err(kind) if kind == std::io::ErrorKind::NotFound => {}
+                                    Err(_) => {
+                                        let mut st = b_lock.lock().unwrap();
+                                        st.errors.walk += 1;
+                                        if is_root {
+                                            *st.failed_root_count += 1;
+                                        }
+                                        st.failed_dirs.push(dir_path);
+                                    }
+                                    Ok(opened) => {
+                                        let (cur_mtime, cur_ctime) = opened.meta;
+                                        let (stored_m, stored_c) =
+                                            dir_meta_for_snapshot(cur_mtime, cur_ctime, scan_started);
+                                        let meta_changed_here =
+                                            prev_meta.is_some_and(|pm| pm != (stored_m, stored_c));
+
+                                        let can_prune = prev_did.and_then(|pd| {
+                                            let (pm, pc) = prev_meta.unwrap_or((0, 0));
+                                            let same_ts =
+                                                pm != 0 && pm == cur_mtime && pc == cur_ctime;
+                                            let safe_racy = cur_mtime
+                                                < prev_ref.saved_at_sec - RACY_GUARD_SECS
+                                                && cur_ctime
+                                                    < prev_ref.saved_at_sec - RACY_GUARD_SECS;
+                                            let hot = is_hot_dir(&dir_path, cur_mtime, now_sec);
+                                            if same_ts
+                                                && safe_racy
+                                                && !hot
+                                                && prev_ref.dir_all_files_ever_verified(pd)
+                                            {
+                                                Some(pd)
+                                            } else {
+                                                None
+                                            }
+                                        });
+
+                                        if let Some(pd) = can_prune {
+                                            // 命中剪枝：直接关闭 fd，零 readdir！
+                                            drop(opened);
+                                            let mut clamped_here = 0usize;
+                                            for &doc_id in prev_ref.docs_in_dir(pd) {
+                                                let idx = doc_id as usize;
+                                                if u32::from(prev_ref.entries[idx].kind) == KIND_FOLDER
+                                                {
+                                                    if depth + 1 >= MAX_SCAN_DEPTH {
+                                                        clamped_here += 1;
+                                                    } else {
+                                                        next_children.push((
+                                                            join_dir_name(
+                                                                &dir_path,
+                                                                prev_ref.name(idx),
+                                                            ),
+                                                            depth + 1,
+                                                        ));
+                                                    }
+                                                }
+                                            }
+                                            let mut st_guard = b_lock.lock().unwrap();
+                                            let st = &mut *st_guard;
+                                            let new_dir_id = st.builder.intern_dir(&dir_path);
+                                            st.builder.set_dir_meta(new_dir_id, stored_m, stored_c);
+                                            if meta_changed_here {
+                                                *st.dir_meta_changed = true;
+                                            }
+                                            if is_root {
+                                                *st.walked_roots += 1;
+                                                st.walked_root_paths.push(dir_path.clone());
+                                                register_root_entry(
+                                                    st.builder, &dir_path, prev_ref, gen, st.stat,
+                                                );
+                                            }
+                                            *st.pruned_dirs += 1;
+                                            st.errors.depth_clamped += clamped_here;
+                                            for &doc_id in prev_ref.docs_in_dir(pd) {
+                                                let idx = doc_id as usize;
+                                                let name = prev_ref.name(idx);
+                                                let kind = u32::from(prev_ref.entries[idx].kind);
+                                                let (s, m) = prev_ref.metas.load(idx);
+                                                if st.builder.push_in_dir_inherited(
+                                                    new_dir_id, name, kind, s, m, gen,
+                                                ) {
+                                                    st.stat.unchanged += 1;
+                                                }
+                                            }
+                                        } else {
+                                            // 未命中剪枝：复用已打开的 fd 直接读取目录项（锁外 I/O）。
+                                            match opened.read_entries(&dir_path) {
+                                                Err(kind)
+                                                    if kind == std::io::ErrorKind::NotFound => {}
+                                                Err(_) => {
+                                                    let mut st = b_lock.lock().unwrap();
+                                                    st.errors.walk += 1;
+                                                    if is_root {
+                                                        *st.failed_root_count += 1;
+                                                    }
+                                                    st.failed_dirs.push(dir_path);
+                                                }
+                                                Ok((entries_out, walk_errs, non_utf8_errs)) => {
+                                                    let mut clamped_here = 0usize;
+                                                    // 预过滤与分类在锁外完成，锁内只做纯内存写入。
+                                                    let mut prepared: Vec<(String, u32, bool)> =
+                                                        Vec::with_capacity(entries_out.len());
+                                                    for (name_str, is_dir) in entries_out {
+                                                        if name_str.is_empty()
+                                                            || name_str.starts_with('.')
+                                                        {
+                                                            continue;
+                                                        }
+                                                        if is_dir {
+                                                            if is_excluded_name(
+                                                                &name_str,
+                                                                exclude_names_ref,
+                                                            ) {
+                                                                continue;
+                                                            }
+                                                            let child_full = join_dir_name(
+                                                                &dir_path, &name_str,
+                                                            );
+                                                            if !exclude_paths_ref.is_empty()
+                                                                && exclude_paths_ref.contains(
+                                                                    normalize_exclude_path(
+                                                                        &child_full,
+                                                                    ),
+                                                                )
+                                                            {
+                                                                continue;
+                                                            }
+                                                            if depth + 1 >= MAX_SCAN_DEPTH {
+                                                                clamped_here += 1;
+                                                            } else {
+                                                                next_children
+                                                                    .push((child_full, depth + 1));
+                                                            }
+                                                            prepared.push((
+                                                                name_str,
+                                                                KIND_FOLDER,
+                                                                true,
+                                                            ));
+                                                        } else {
+                                                            local_lower.clear();
+                                                            local_lower.push_str(&name_str);
+                                                            local_lower.make_ascii_lowercase();
+                                                            let kind = classify_lower(&local_lower);
+                                                            prepared.push((name_str, kind, false));
+                                                        }
+                                                    }
+
+                                                    let mut st_guard = b_lock.lock().unwrap();
+                                                    let st = &mut *st_guard;
+                                                    let new_dir_id =
+                                                        st.builder.intern_dir(&dir_path);
+                                                    st.builder.set_dir_meta(
+                                                        new_dir_id, stored_m, stored_c,
+                                                    );
+                                                    if meta_changed_here {
+                                                        *st.dir_meta_changed = true;
+                                                    }
+                                                    st.errors.walk += walk_errs;
+                                                    st.errors.non_utf8 += non_utf8_errs;
+                                                    st.errors.depth_clamped += clamped_here;
+                                                    if is_root {
+                                                        *st.walked_roots += 1;
+                                                        st.walked_root_paths
+                                                            .push(dir_path.clone());
+                                                        register_root_entry(
+                                                            st.builder, &dir_path, prev_ref, gen,
+                                                            st.stat,
+                                                        );
+                                                    }
+                                                    for (name_str, kind, is_dir) in prepared {
+                                                        if is_dir {
+                                                            let (draft_mtime, prev_kind) =
+                                                                match prev_did.and_then(|pid| {
+                                                                    prev_ref
+                                                                        .lookup_meta_by_dir_id(
+                                                                            pid, &name_str,
+                                                                        )
+                                                                }) {
+                                                                    Some((ok, _, m)) => {
+                                                                        (m, Some(ok))
+                                                                    }
+                                                                    None => (0, None),
+                                                                };
+                                                            if st.builder.push_in_dir_inherited(
+                                                                new_dir_id,
+                                                                &name_str,
+                                                                KIND_FOLDER,
+                                                                0,
+                                                                draft_mtime,
+                                                                gen,
+                                                            ) {
+                                                                match prev_kind {
+                                                                    Some(ok)
+                                                                        if u32::from(ok)
+                                                                            == KIND_FOLDER =>
+                                                                    {
+                                                                        st.stat.unchanged += 1
+                                                                    }
+                                                                    Some(_) => {
+                                                                        st.stat.updated += 1
+                                                                    }
+                                                                    None => st.stat.added += 1,
+                                                                }
+                                                            }
+                                                        } else {
+                                                            let (
+                                                                draft_size,
+                                                                draft_mtime,
+                                                                prev_verified,
+                                                                existed_kind,
+                                                            ) = match prev_did.and_then(|pid| {
+                                                                prev_ref.find_in_dir(pid, &name_str)
+                                                            }) {
+                                                                Some(idx) => {
+                                                                    let (s, m) =
+                                                                        prev_ref.metas.load(idx);
+                                                                    (
+                                                                        s,
+                                                                        m,
+                                                                        prev_ref
+                                                                            .metas
+                                                                            .is_ever_verified(idx),
+                                                                        Some(
+                                                                            prev_ref.entries[idx]
+                                                                                .kind,
+                                                                        ),
+                                                                    )
+                                                                }
+                                                                None => (0, 0, false, None),
+                                                            };
+                                                            if !st.builder.push_in_dir_restored(
+                                                                new_dir_id,
+                                                                &name_str,
+                                                                kind,
+                                                                draft_size,
+                                                                draft_mtime,
+                                                                prev_verified,
+                                                            ) {
+                                                                continue;
+                                                            }
+                                                            match existed_kind {
+                                                                Some(ok)
+                                                                    if u32::from(ok) == kind =>
+                                                                {
+                                                                    st.stat.unchanged += 1
+                                                                }
+                                                                Some(_) => st.stat.updated += 1,
+                                                                None => st.stat.added += 1,
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                let mut q = q_lock.lock().unwrap();
+                                for child in next_children.drain(..) {
+                                    q.pending.push_back(child);
+                                }
+                                q.active -= 1;
+                                if !q.pending.is_empty() || q.active == 0 {
+                                    q_cv.notify_all();
+                                }
+                            }
+                        });
                     }
                 });
 
-                if let Some(prev_did) = can_prune {
-                    if depth == 0 {
-                        walked_roots += 1;
-                        walked_root_paths.push(dir_path.clone());
-                        register_root_entry(&mut builder, &dir_path, &prev_store, self.gen, &mut stat);
-                    }
-                    pruned_dirs += 1;
-                    for &doc_id in prev_store.docs_in_dir(prev_did) {
-                        let idx = doc_id as usize;
-                        let name = prev_store.name(idx);
-                        let kind = u32::from(prev_store.entries[idx].kind);
-                        let (s, m) = prev_store.metas.load(idx);
-                        if builder.push_in_dir_inherited(new_dir_id, name, kind, s, m, self.gen) {
-                            stat.unchanged += 1;
-                        }
-                        if kind == KIND_FOLDER {
-                            if depth + 1 >= MAX_SCAN_DEPTH {
-                                errors.depth_clamped += 1;
-                            } else {
-                                queue.push_back((join_dir_name(&dir_path, name), depth + 1));
-                            }
-                        }
-                    }
-                    continue;
-                }
-
-                // 未命中剪枝：单次 read_dir 扫描该目录，子目录入队，文件待阶段 2 实测 stat。
-                let rd = match std::fs::read_dir(&dir_path) {
-                    Ok(rd) => rd,
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                    Err(_) => {
-                        errors.walk += 1;
-                        if is_root {
-                            failed_root_count += 1;
-                        }
-                        failed_dirs.push(dir_path);
-                        continue;
-                    }
-                };
-                if depth == 0 {
-                    walked_roots += 1;
-                    walked_root_paths.push(dir_path.clone());
-                    register_root_entry(&mut builder, &dir_path, &prev_store, self.gen, &mut stat);
-                }
-                let prev_did = prev_store.dir_id_of(&dir_path);
-                for entry_res in rd {
-                    let Ok(entry) = entry_res else {
-                        errors.walk += 1;
-                        continue;
-                    };
-                    let Ok(ft) = entry.file_type() else {
-                        errors.walk += 1;
-                        continue;
-                    };
-                    let os_name = entry.file_name();
-                    let Some(name_str) = os_name.to_str() else {
-                        errors.non_utf8 += 1;
-                        continue;
-                    };
-                    if name_str.is_empty() || name_str.starts_with('.') {
-                        continue;
-                    }
-                    let is_dir = ft.is_dir();
-                    if is_dir {
-                        if is_excluded_name(name_str, &exclude_names) {
-                            continue;
-                        }
-                        let child_full = join_dir_name(&dir_path, name_str);
-                        if !exclude_paths.is_empty()
-                            && exclude_paths.contains(normalize_exclude_path(&child_full))
-                        {
-                            continue;
-                        }
-                        let (draft_mtime, prev_kind) = match prev_did
-                            .and_then(|pid| prev_store.lookup_meta_by_dir_id(pid, name_str))
-                        {
-                            Some((ok, _, m)) => (m, Some(ok)),
-                            None => (0, None),
-                        };
-                        if builder.push_in_dir_inherited(
-                            new_dir_id,
-                            name_str,
-                            KIND_FOLDER,
-                            0,
-                            draft_mtime,
-                            self.gen,
-                        ) {
-                            match prev_kind {
-                                Some(ok) if u32::from(ok) == KIND_FOLDER => stat.unchanged += 1,
-                                Some(_) => stat.updated += 1,
-                                None => stat.added += 1,
-                            }
-                        }
-                        if depth + 1 >= MAX_SCAN_DEPTH {
-                            errors.depth_clamped += 1;
-                        } else {
-                            queue.push_back((child_full, depth + 1));
-                        }
-                    } else {
-                        lower_scratch.clear();
-                        lower_scratch.push_str(name_str);
-                        lower_scratch.make_ascii_lowercase();
-                        let kind = classify_lower(&lower_scratch);
-                        let (draft_size, draft_mtime, prev_verified, existed_kind) = match prev_did
-                            .and_then(|pid| prev_store.find_in_dir(pid, name_str))
-                        {
-                            Some(idx) => {
-                                let (s, m) = prev_store.metas.load(idx);
-                                (
-                                    s,
-                                    m,
-                                    prev_store.metas.is_ever_verified(idx),
-                                    Some(prev_store.entries[idx].kind),
-                                )
-                            }
-                            None => (0, 0, false, None),
-                        };
-                        if !builder.push_in_dir_restored(
-                            new_dir_id,
-                            name_str,
-                            kind,
-                            draft_size,
-                            draft_mtime,
-                            prev_verified,
-                        ) {
-                            continue;
-                        }
-                        match existed_kind {
-                            Some(ok) if u32::from(ok) == kind => stat.unchanged += 1,
-                            Some(_) => stat.updated += 1,
-                            None => stat.added += 1,
-                        }
-                    }
+                if stale_flag.load(Ordering::Relaxed) || self.is_stale() {
+                    return None;
                 }
             }
         } else {
@@ -816,6 +1005,7 @@ impl ScanJob {
                 dir_meta_changed: false,
                 elapsed_ms: 0,
                 dir_sort_ms: 0,
+                fail_errnos: Vec::new(),
             });
         }
         // P3：目录时间戳回写（草稿/哨兵 -> 真实）是否发生；完成校准需据此推进 persist。
@@ -891,6 +1081,7 @@ impl ScanJob {
                 dir_meta_changed: dir_meta_dirty.load(Ordering::Relaxed),
                 elapsed_ms: started.elapsed().as_millis(),
                 dir_sort_ms,
+                fail_errnos: Vec::new(),
             });
         }
         // 规划完任务块即释放 Owned 强引用，worker 线程会在热切换完成后自动切到 Mapped store。
@@ -903,6 +1094,7 @@ impl ScanJob {
         let changed = AtomicUsize::new(0);
         let done_acc = AtomicUsize::new(0);
         let hot_notified = AtomicBool::new(false);
+        let fail_errnos: Mutex<Vec<(i32, usize)>> = Mutex::new(Vec::new());
         let gen = self.gen;
 
         std::thread::scope(|s| {
@@ -932,16 +1124,16 @@ impl ScanJob {
                             break;
                         }
                         let (dir_id, start, end) = tasks[pos];
-                        let (ok, bad, chg, total_chunk) =
-                            stat_dir_chunk(
-                                &cur_store,
-                                dir_id,
-                                start,
-                                end,
-                                gen,
-                                scan_started,
-                                &dir_meta_dirty,
-                            );
+                        let (ok, bad, chg, total_chunk) = stat_dir_chunk(
+                            &cur_store,
+                            dir_id,
+                            start,
+                            end,
+                            gen,
+                            scan_started,
+                            &dir_meta_dirty,
+                            &fail_errnos,
+                        );
                         verified.fetch_add(ok, Ordering::Relaxed);
                         failed.fetch_add(bad, Ordering::Relaxed);
                         changed.fetch_add(chg, Ordering::Relaxed);
@@ -962,6 +1154,8 @@ impl ScanJob {
         if self.is_stale() {
             return None;
         }
+        let mut errnos = fail_errnos.into_inner().unwrap_or_default();
+        errnos.sort_unstable_by_key(|&(code, _)| code);
         Some(MetaStat {
             verified: verified.into_inner(),
             failed: failed.into_inner(),
@@ -969,6 +1163,7 @@ impl ScanJob {
             dir_meta_changed: dir_meta_dirty.load(Ordering::Relaxed),
             elapsed_ms: started.elapsed().as_millis(),
             dir_sort_ms,
+            fail_errnos: errnos,
         })
     }
 }
@@ -1130,13 +1325,25 @@ pub fn read_meta_result(path: &str) -> Result<(u64, i64), std::io::ErrorKind> {
     Ok((size, mtime))
 }
 
+#[cfg(test)]
 pub fn read_meta(path: &str) -> Option<(u64, i64)> {
     read_meta_result(path).ok()
+}
+
+fn record_fail_errno(bucket: &Mutex<Vec<(i32, usize)>>, code: i32) {
+    if let Ok(mut guard) = bucket.lock() {
+        if let Some((_, count)) = guard.iter_mut().find(|(c, _)| *c == code) {
+            *count += 1;
+        } else if guard.len() < 8 {
+            guard.push((code, 1));
+        }
+    }
 }
 
 /// 对单个目录切片 `docs[start..end]` 执行 `fstatat(dir_fd, rel_name)`（Unix/OHOS）或回退全路径 stat。
 /// 若父目录无 `open` 权限（例如授权根目录自身的父目录），自动回退全路径 `read_meta`，避免误判为失败。
 #[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
 fn stat_dir_chunk(
     store: &IndexStore,
     dir_id: u32,
@@ -1145,6 +1352,7 @@ fn stat_dir_chunk(
     gen: u64,
     scan_started: i64,
     dir_meta_dirty: &AtomicBool,
+    fail_errnos: &Mutex<Vec<(i32, usize)>>,
 ) -> (usize, usize, usize, usize) {
     use std::ffi::CString;
     use std::os::unix::fs::OpenOptionsExt;
@@ -1163,7 +1371,7 @@ fn stat_dir_chunk(
         .open(dir_path)
     else {
         // 父目录打不开（如沙箱未授权根的上一级目录）：回退全路径 symlink_metadata 兜底。
-        return stat_docs_fallback(store, docs, gen);
+        return stat_docs_fallback(store, docs, gen, fail_errnos);
     };
     let fd = dir_file.as_raw_fd();
     // 复用已打开的 dir_fd 免费采集一次 `(dir_mtime, dir_ctime)` 写回目录表，供 Snapshot V3 下次增量剪枝使用。
@@ -1199,20 +1407,27 @@ fn stat_dir_chunk(
         } else if let Ok(c_name) = CString::new(name_bytes) {
             stat_at_fast(fd, c_name.as_ptr())
         } else {
-            None
+            Err(-1)
         };
 
-        if let Some((size, mtime)) = stat_res {
-            let was_verified = store.metas.is_ever_verified(idx);
-            let prev = store.metas.load(idx);
-            store.metas.store(idx, size, mtime, gen);
-            ok += 1;
-            if !was_verified || prev != (size, mtime) {
-                changed += 1;
+        match stat_res {
+            Ok((size, mtime)) => {
+                let was_verified = store.metas.is_ever_verified(idx);
+                let prev = store.metas.load(idx);
+                store.metas.store(idx, size, mtime, gen);
+                ok += 1;
+                if !was_verified || prev != (size, mtime) {
+                    changed += 1;
+                }
             }
-        } else {
-            store.metas.mark_failed(idx, gen);
-            bad += 1;
+            Err(errno) => {
+                store.metas.mark_failed(idx, gen);
+                record_fail_errno(fail_errnos, errno);
+                // ELOOP（循环符号链接）属于文件系统固有异常而非权限/读取故障，不计入界面「未索引 N 项」告警。
+                if errno != libc::ELOOP {
+                    bad += 1;
+                }
+            }
         }
     }
     (ok, bad, changed, docs.len())
@@ -1220,7 +1435,7 @@ fn stat_dir_chunk(
 
 #[cfg(unix)]
 #[inline]
-fn stat_at_fast(fd: libc::c_int, c_name: *const libc::c_char) -> Option<(u64, i64)> {
+fn stat_at_fast(fd: libc::c_int, c_name: *const libc::c_char) -> Result<(u64, i64), i32> {
     #[cfg(target_os = "linux")]
     {
         // Linux UAPI 常量（OHOS musl 版 libc 未全部导出命名常量，直接按 ABI 定义）：
@@ -1242,28 +1457,29 @@ fn stat_at_fast(fd: libc::c_int, c_name: *const libc::c_char) -> Option<(u64, i6
                 )
             };
             if rc == 0 {
-                return Some((stx.stx_size, stx.stx_mtime.tv_sec));
+                return Ok((stx.stx_size, stx.stx_mtime.tv_sec));
             }
             let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
-            // 仅当内核不支持 statx (ENOSYS) 或 seccomp 策略拒绝 (EPERM) 时退回 fstatat；
-            // 普通单文件无权限 (EACCES) 或不存在 (ENOENT) 直接返回 None，绝不永久关闭 statx。
+            // 内核不支持 statx (ENOSYS) 或 seccomp 策略拒绝 (EPERM) 时全局退回 fstatat；
+            // EINVAL / EOPNOTSUPP 仅本次尝试 fstatat 兜底；EACCES/ENOENT 直接返回错误码。
             if err == libc::ENOSYS || err == libc::EPERM {
                 STATX_SUPPORTED.store(false, Ordering::Relaxed);
-            } else {
-                return None;
+            } else if err != libc::EINVAL && err != libc::EOPNOTSUPP {
+                return Err(err);
             }
         }
     }
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     let rc = unsafe { libc::fstatat(fd, c_name, &mut st, libc::AT_SYMLINK_NOFOLLOW) };
     if rc == 0 {
-        Some((st.st_size.max(0) as u64, st.st_mtime as i64))
+        Ok((st.st_size.max(0) as u64, st.st_mtime as i64))
     } else {
-        None
+        Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(-1))
     }
 }
 
 #[cfg(not(unix))]
+#[allow(clippy::too_many_arguments)]
 fn stat_dir_chunk(
     store: &IndexStore,
     dir_id: u32,
@@ -1272,6 +1488,7 @@ fn stat_dir_chunk(
     gen: u64,
     scan_started: i64,
     dir_meta_dirty: &AtomicBool,
+    fail_errnos: &Mutex<Vec<(i32, usize)>>,
 ) -> (usize, usize, usize, usize) {
     if start == 0 && store.dir_meta(dir_id) == (0, 0) {
         if let Some((dm, dc)) = read_dir_mtime_ctime(store.dir_path(dir_id)) {
@@ -1283,10 +1500,15 @@ fn stat_dir_chunk(
         }
     }
     let docs = &store.docs_in_dir(dir_id)[start..end];
-    stat_docs_fallback(store, docs, gen)
+    stat_docs_fallback(store, docs, gen, fail_errnos)
 }
 
-fn stat_docs_fallback(store: &IndexStore, docs: &[u32], gen: u64) -> (usize, usize, usize, usize) {
+fn stat_docs_fallback(
+    store: &IndexStore,
+    docs: &[u32],
+    gen: u64,
+    fail_errnos: &Mutex<Vec<(i32, usize)>>,
+) -> (usize, usize, usize, usize) {
     let mut ok = 0usize;
     let mut bad = 0usize;
     let mut changed = 0usize;
@@ -1299,8 +1521,17 @@ fn stat_docs_fallback(store: &IndexStore, docs: &[u32], gen: u64) -> (usize, usi
             continue;
         }
         let full = store.full_path(idx);
-        match read_meta(&full) {
-            Some((size, mtime)) => {
+        match std::fs::symlink_metadata(&full) {
+            Ok(meta) => {
+                let size = meta.len();
+                let mtime = meta
+                    .modified()
+                    .ok()
+                    .map(|t| match t.duration_since(std::time::UNIX_EPOCH) {
+                        Ok(d) => d.as_secs() as i64,
+                        Err(e) => -(e.duration().as_secs() as i64),
+                    })
+                    .unwrap_or(0);
                 let was_verified = store.metas.is_ever_verified(idx);
                 let prev = store.metas.load(idx);
                 store.metas.store(idx, size, mtime, gen);
@@ -1309,9 +1540,17 @@ fn stat_docs_fallback(store: &IndexStore, docs: &[u32], gen: u64) -> (usize, usi
                     changed += 1;
                 }
             }
-            None => {
+            Err(e) => {
                 store.metas.mark_failed(idx, gen);
-                bad += 1;
+                let code = e.raw_os_error().unwrap_or(-1);
+                record_fail_errno(fail_errnos, code);
+                #[cfg(unix)]
+                let is_eloop = code == libc::ELOOP;
+                #[cfg(not(unix))]
+                let is_eloop = false;
+                if !is_eloop {
+                    bad += 1;
+                }
             }
         }
     }
@@ -1372,6 +1611,141 @@ fn read_dir_mtime_ctime_result(path: &str) -> Result<(i64, i64), std::io::ErrorK
 #[cfg(not(unix))]
 pub fn read_dir_mtime_ctime(path: &str) -> Option<(i64, i64)> {
     read_dir_mtime_ctime_result(path).ok()
+}
+
+/// 单 fd 目录句柄：Unix/OHOS 上用一次 `open(dir)` + `fstat(fd)` 同时拿到 `(mtime, ctime)`，
+/// 剪枝命中直接 `close(fd)`，未命中则复用同一 `fd` 走 `fdopendir` + `readdir`（单次路径解析）。
+#[cfg(unix)]
+struct OpenedDir {
+    file: std::fs::File,
+    meta: (i64, i64),
+}
+
+#[cfg(unix)]
+fn open_dir_with_meta(path: &str) -> Result<OpenedDir, std::io::ErrorKind> {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::io::AsRawFd;
+
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NONBLOCK | libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(|e| e.kind())?;
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::fstat(file.as_raw_fd(), &mut st) };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error().kind());
+    }
+    Ok(OpenedDir {
+        file,
+        meta: (st.st_mtime as i64, st.st_ctime as i64),
+    })
+}
+
+#[cfg(unix)]
+impl OpenedDir {
+    fn read_entries(self, _dir_path: &str) -> Result<(Vec<(String, bool)>, usize, usize), std::io::ErrorKind> {
+        use std::ffi::CStr;
+        use std::os::unix::io::IntoRawFd;
+
+        struct DirGuard(*mut libc::DIR);
+        impl Drop for DirGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    libc::closedir(self.0);
+                }
+            }
+        }
+
+        let fd = self.file.into_raw_fd();
+        let dirp = unsafe { libc::fdopendir(fd) };
+        if dirp.is_null() {
+            let kind = std::io::Error::last_os_error().kind();
+            unsafe {
+                libc::close(fd);
+            }
+            return Err(kind);
+        }
+        let guard = DirGuard(dirp);
+        let dir_fd = unsafe { libc::dirfd(guard.0) };
+        let mut out: Vec<(String, bool)> = Vec::new();
+        let mut walk_errs = 0usize;
+        let mut non_utf8 = 0usize;
+
+        loop {
+            let ent = unsafe { libc::readdir(guard.0) };
+            if ent.is_null() {
+                break;
+            }
+            let (name_ptr, d_type) = unsafe { ((*ent).d_name.as_ptr(), (*ent).d_type) };
+            let cstr = unsafe { CStr::from_ptr(name_ptr) };
+            let bytes = cstr.to_bytes();
+            if bytes == b"." || bytes == b".." {
+                continue;
+            }
+            let Ok(name_str) = std::str::from_utf8(bytes) else {
+                non_utf8 += 1;
+                continue;
+            };
+            let is_dir = if d_type == libc::DT_DIR {
+                true
+            } else if d_type == libc::DT_UNKNOWN {
+                let mut st: libc::stat = unsafe { std::mem::zeroed() };
+                if unsafe {
+                    libc::fstatat(dir_fd, name_ptr, &mut st, libc::AT_SYMLINK_NOFOLLOW)
+                } == 0
+                {
+                    (st.st_mode & libc::S_IFMT) == libc::S_IFDIR
+                } else {
+                    walk_errs += 1;
+                    continue;
+                }
+            } else {
+                false
+            };
+            out.push((name_str.to_string(), is_dir));
+        }
+
+        Ok((out, walk_errs, non_utf8))
+    }
+}
+
+#[cfg(not(unix))]
+struct OpenedDir {
+    meta: (i64, i64),
+}
+
+#[cfg(not(unix))]
+fn open_dir_with_meta(path: &str) -> Result<OpenedDir, std::io::ErrorKind> {
+    let meta = read_dir_mtime_ctime_result(path)?;
+    Ok(OpenedDir { meta })
+}
+
+#[cfg(not(unix))]
+impl OpenedDir {
+    fn read_entries(self, dir_path: &str) -> Result<(Vec<(String, bool)>, usize, usize), std::io::ErrorKind> {
+        let rd = std::fs::read_dir(dir_path).map_err(|e| e.kind())?;
+        let mut out: Vec<(String, bool)> = Vec::new();
+        let mut walk_errs = 0usize;
+        let mut non_utf8 = 0usize;
+        for entry_res in rd {
+            let Ok(entry) = entry_res else {
+                walk_errs += 1;
+                continue;
+            };
+            let Ok(ft) = entry.file_type() else {
+                walk_errs += 1;
+                continue;
+            };
+            let os_name = entry.file_name();
+            let Some(name_str) = os_name.to_str() else {
+                non_utf8 += 1;
+                continue;
+            };
+            out.push((name_str.to_string(), ft.is_dir()));
+        }
+        Ok((out, walk_errs, non_utf8))
+    }
 }
 
 fn keep_child(

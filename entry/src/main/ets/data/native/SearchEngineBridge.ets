@@ -13,10 +13,9 @@ export class SearchEngineBridge {
     excludeNames: string[],
     excludePaths: string[],
     cacheDir: string,
-    filesDir: string = '',
     forceFull: boolean = false
   ): void {
-    engine.initEngine(roots, excludeNames, excludePaths, cacheDir, filesDir, forceFull);
+    engine.initEngine(roots, excludeNames, excludePaths, cacheDir, forceFull);
   }
 
   static updateRoots(
@@ -26,18 +25,6 @@ export class SearchEngineBridge {
     forceFull: boolean = false
   ): void {
     engine.updateScanRoots(roots, excludeNames, excludePaths, forceFull);
-  }
-
-  static recordVisit(path: string, isDir: boolean): void {
-    engine.recordVisit(path, isDir);
-  }
-
-  static setFrecencyEnabled(enabled: boolean): void {
-    engine.setFrecencyEnabled(enabled);
-  }
-
-  static clearFrecency(): void {
-    engine.clearFrecency();
   }
 
   static removeIndexedPath(path: string, isDir: boolean): void {
