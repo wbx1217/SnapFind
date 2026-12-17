@@ -30,12 +30,14 @@ export struct DirectoryScopeSheet {
   @Event onClose: () => void = (): void => {};
   @Event onSaved: () => void = (): void => {};
   /** 确认撤销目录授权后的回调：由页面调用 SearchViewModel.revokeAuthorization()（清空授权/范围/索引）。 */
-  @Event onRevoke: () => void = (): void => {};
+  @Event onRevoke: () => Promise<void> = async (): Promise<void> => {};
 
   @Local vm: DirectoryTreeViewModel = new DirectoryTreeViewModel();
   @Local hoveredGroupId: string = '';
   @Local hoveredExcludeName: string = '';
   @Local saving: boolean = false;
+  /** 正在等待系统持久化权限撤销 / 本地记录清理完成；期间禁用保存、关闭与其它编辑操作。 */
+  @Local revoking: boolean = false;
   /** 根节点 onAreaChange 实测宽度（vp），用于窄窗切单栏与顶栏精简。 */
   @Local measuredWidth: number = 0;
   private closeDialogOpen: boolean = false;
@@ -53,6 +55,7 @@ export struct DirectoryScopeSheet {
   aboutToAppear(): void {
     this.disposed = false;
     this.saving = false;
+    this.revoking = false;
     this.revokeDialogOpen = false;
     this.vm.initialize(this.getUIContext().getHostContext() as common.UIAbilityContext);
   }
@@ -147,9 +150,9 @@ export struct DirectoryScopeSheet {
         .justifyContent(FlexAlign.Center)
         .backgroundColor(AppColor.surface)
         .border({ width: 0.6, color: AppColor.cardBorder })
-        .hoverEffect(this.saving ? HoverEffect.None : HoverEffect.Highlight)
-        .opacity(this.saving ? 0.45 : 1)
-        .enabled(!this.saving)
+        .hoverEffect(this.saving || this.revoking ? HoverEffect.None : HoverEffect.Highlight)
+        .opacity(this.saving || this.revoking ? 0.45 : 1)
+        .enabled(!this.saving && !this.revoking)
         .flexShrink(0)
         .stateStyles({
           pressed: {
@@ -193,9 +196,9 @@ export struct DirectoryScopeSheet {
           color: 'rgba(37, 99, 235, 0.14)',
           offsetY: 2,
         } : undefined)
-        .opacity(this.saving ? 0.78 : (this.canSave() ? 1.0 : 0.55))
-        .enabled(this.canSave() && !this.saving)
-        .hoverEffect(this.canSaveHighlight() && !this.saving ? HoverEffect.Highlight : HoverEffect.None)
+        .opacity(this.saving || this.revoking ? 0.78 : (this.canSave() ? 1.0 : 0.55))
+        .enabled(this.canSave() && !this.saving && !this.revoking)
+        .hoverEffect(this.canSaveHighlight() && !this.saving && !this.revoking ? HoverEffect.Highlight : HoverEffect.None)
         .flexShrink(0)
         .onClick(() => {
           this.onSaveAndClose();
@@ -214,7 +217,7 @@ export struct DirectoryScopeSheet {
             SymbolGlyph($r('sys.symbol.xmark_circle_fill'))
               .fontSize(11)
               .fontColor([AppColor.textTertiary])
-            Text('撤销目录授权')
+            Text(this.revoking ? '正在撤销…' : '撤销目录授权')
               .fontSize(11)
               .fontColor(AppColor.textTertiary)
               .maxLines(1)
@@ -223,9 +226,9 @@ export struct DirectoryScopeSheet {
           .height(24)
           .padding({ left: 7, right: 7 })
           .borderRadius(6)
-          .opacity(this.saving ? 0.4 : 1)
-          .enabled(!this.saving)
-          .hoverEffect(this.saving ? HoverEffect.None : HoverEffect.Highlight)
+          .opacity(this.saving || this.revoking ? 0.4 : 1)
+          .enabled(!this.saving && !this.revoking)
+          .hoverEffect(this.saving || this.revoking ? HoverEffect.None : HoverEffect.Highlight)
           .stateStyles({
             pressed: {
               .backgroundColor(AppColor.hover)
@@ -488,6 +491,10 @@ export struct DirectoryScopeSheet {
     if (this.disposed || this.revokeDialogOpen) {
       return;
     }
+    if (this.revoking) {
+      this.showToast('正在撤销目录授权，请稍候…');
+      return;
+    }
     if (this.saving) {
       this.showToast('正在保存，请稍候…');
       return;
@@ -532,7 +539,7 @@ export struct DirectoryScopeSheet {
       return;
     }
     if (!this.vm.hasAuthorizedRoot || this.revokeDialogOpen || this.closeDialogOpen
-      || this.blockedDialogOpen || this.saving) {
+      || this.blockedDialogOpen || this.saving || this.revoking) {
       return;
     }
     this.revokeDialogOpen = true;
@@ -548,21 +555,45 @@ export struct DirectoryScopeSheet {
       if (this.disposed || result.index !== 1) {
         return;
       }
+      if (this.revoking) {
+        this.showToast('正在撤销目录授权，请稍候…');
+        return;
+      }
       if (this.saving) {
         this.showToast('正在保存，请稍候…');
         return;
       }
-      this.onRevoke();
-      this.onClose();
+      this.executeRevoke();
     }).catch(() => {
       this.revokeDialogOpen = false;
     });
   }
 
+  /**
+   * 真正等待撤销完成后再关闭抽屉：避免系统权限/本地记录还在异步清理时，
+   * 抽屉先消失、旧结果短暂可见或用户立刻重新操作造成竞态。
+   */
+  private async executeRevoke(): Promise<void> {
+    if (this.disposed || this.revoking) {
+      return;
+    }
+    this.revoking = true;
+    try {
+      await this.onRevoke();
+    } catch (_err) {
+      this.showToast('撤销目录授权失败，请稍后重试');
+    } finally {
+      this.revoking = false;
+    }
+    if (!this.disposed) {
+      this.onClose();
+    }
+  }
+
   /** 提交保存并通知主界面刷新索引范围（防初始化前误点、未授权态误存与双击重入）。 */
   private async onSaveAndClose(): Promise<void> {
     if (!this.canSave() || this.saving || this.closeDialogOpen || this.blockedDialogOpen
-      || this.revokeDialogOpen || this.disposed) {
+      || this.revokeDialogOpen || this.revoking || this.disposed) {
       return;
     }
     if (!this.vm.dirty && !this.initialSetup) {
@@ -609,7 +640,8 @@ export struct DirectoryScopeSheet {
       }
       return;
     }
-    if (this.blockedDialogOpen || this.closeDialogOpen || this.revokeDialogOpen || this.saving || this.disposed) {
+    if (this.blockedDialogOpen || this.closeDialogOpen || this.revokeDialogOpen || this.saving
+      || this.revoking || this.disposed) {
       return;
     }
     this.blockedDialogOpen = true;

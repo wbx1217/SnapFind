@@ -818,6 +818,17 @@ struct Index {
       return;
     }
 
+    // 空间模式下 Esc 应优先作用于空间视图（复位缩放/清分类），
+    // 即使用户此刻用 Tab 把焦点停在顶栏或侧栏控件上，也不应落到列表的“清关键词”语义。
+    // 输入框聚焦时例外：保留 Esc 清空搜索词/失焦的文本编辑习惯。
+    if (this.viewMode === 1 && event.keyCode === KeyCode.KEYCODE_ESCAPE
+      && !this.searchInputFocused && !this.customExtFocused) {
+      if (this.handleTreemapKey(event)) {
+        event.stopPropagation();
+        return;
+      }
+    }
+
     // P1-10：仅工作台锚点真正持有焦点时，空间模式才接管单键；焦点在顶栏/侧栏/按钮时交给控件自身。
     // 输入框聚焦时不抢，Esc 仍走下面的「清空搜索词」分支。
     if (this.viewMode === 1 && this.workspaceFocused && !this.searchInputFocused && !this.customExtFocused) {
@@ -2383,8 +2394,8 @@ struct Index {
               onSaved: () => {
                 this.handleDirectorySaved();
               },
-              onRevoke: () => {
-                this.revokeAuthorizationFromSheet();
+              onRevoke: async (): Promise<void> => {
+                await this.revokeAuthorizationFromSheet();
               },
             })
           }
