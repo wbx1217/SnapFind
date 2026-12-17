@@ -3,7 +3,6 @@ import { common } from '@kit.AbilityKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { LOG_DOMAIN, LOG_TAG } from '../../common/constants/AppConfig';
 import { SortOrder } from '../../common/constants/SearchKinds';
-import { decodeRecentSearches, encodeRecentSearches } from '../../domain/RecentSearchHistory';
 
 const STORE_NAME: string = 'filesearch_prefs';
 /** 显示数量（20/50/100/200）。 */
@@ -12,8 +11,6 @@ const KEY_DISPLAY_COUNT: string = 'display_count';
 const KEY_SORT_ORDER: string = 'sort_order';
 /** 是否已向用户展示过首次使用指南（含手动打开过）。 */
 const KEY_ONBOARDING_GUIDE_SHOWN: string = 'onboarding_guide_shown';
-/** 最近搜索历史（JSON 字符串数组）。 */
-const KEY_RECENT_SEARCHES: string = 'recent_searches';
 
 /**
  * 用户偏好的轻量持久化：只有「显示数量」和「排序方式」两项。
@@ -109,37 +106,6 @@ export class PreferenceStore {
         await target.flush();
       } catch (_err) {
         hilog.warn(LOG_DOMAIN, LOG_TAG, `save onboarding guide flag failed`);
-      }
-    });
-    return this.saveChain;
-  }
-
-  /** 读取最近搜索词列表。 */
-  async readRecentSearches(): Promise<string[]> {
-    if (this.store === null) {
-      return [];
-    }
-    try {
-      const raw = await this.store.get(KEY_RECENT_SEARCHES, '');
-      return typeof raw === 'string' ? decodeRecentSearches(raw) : [];
-    } catch (_err) {
-      return [];
-    }
-  }
-
-  /** 串行持久化最近搜索词列表。 */
-  saveRecentSearches(history: string[]): Promise<void> {
-    if (this.store === null) {
-      return Promise.resolve();
-    }
-    const target: preferences.Preferences = this.store;
-    const encoded: string = encodeRecentSearches(history);
-    this.saveChain = this.saveChain.then(async () => {
-      try {
-        await target.put(KEY_RECENT_SEARCHES, encoded);
-        await target.flush();
-      } catch (_err) {
-        hilog.warn(LOG_DOMAIN, LOG_TAG, `save recent searches failed`);
       }
     });
     return this.saveChain;

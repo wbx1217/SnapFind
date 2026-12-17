@@ -115,25 +115,18 @@ export class SimilarListModel {
 
   /**
    * 主结果到达后相似区的目标状态（必须在 applyHits 选中对账之前落定，P1-08）：
-   * - 当前查询不可提供相似（无普通词/严格字面）：`hidden`；
-   * - 主结果为 0：`auto_fallback`（乐观占位，避免先闪通用空态；随后由 resolveAfterFetch 落定）；
-   * - 主结果 > 0：用户发起的新搜索一律 `collapsed`（丢弃旧相似选中）；后台刷新保持 `expanded` 或 `collapsed`。
+   * - 当前查询不可提供相似（无普通词/严格字面）或主结果 > 0：`hidden`（正常有结果时不展示相似折叠条）；
+   * - 主结果为 0：`auto_fallback`（乐观占位，避免先闪通用空态；随后由 resolveAfterFetch 落定）。
    */
   static resolveAfterPrimary(
-    current: SimilarSectionState,
+    _current: SimilarSectionState,
     canOffer: boolean,
     primaryTotal: number,
-    userInitiated: boolean
+    _userInitiated: boolean
   ): SimilarSectionState {
-    if (!canOffer) {
+    if (!canOffer || primaryTotal > 0) {
       return 'hidden';
     }
-    if (primaryTotal <= 0) {
-      return 'auto_fallback';
-    }
-    if (userInitiated) {
-      return 'collapsed';
-    }
-    return current === 'expanded' ? 'expanded' : 'collapsed';
+    return 'auto_fallback';
   }
 }

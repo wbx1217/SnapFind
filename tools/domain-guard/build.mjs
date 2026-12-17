@@ -37,7 +37,6 @@ const SEEDS = [
   'domain/SearchSeqGate.ets',
   'domain/QuickLauncherPolicy.ets',
   'domain/QuickSessionState.ets',
-  'domain/RecentSearchHistory.ets',
   'domain/MultiSelectModel.ets',
   'common/util/FormatUtils.ets',
   'common/util/HighlightUtils.ets',

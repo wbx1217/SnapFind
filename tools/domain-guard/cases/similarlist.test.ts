@@ -56,16 +56,15 @@ describe('SimilarListModel / auto_fallback 与拉取结果状态机（P3-03）',
     expect(SimilarListModel.resolveRow(1, { primaryCount: 0, similarCount: 0, state: 'auto_fallback' })).assertEqual(null);
   });
 
-  it('resolveAfterPrimary：主结果 0 走乐观 auto_fallback 占位；用户新查询收敛旧展开态；后台刷新保留展开', () => {
+  it('resolveAfterPrimary：仅主结果为 0 时进入 auto_fallback 兜底，有主结果时一律隐藏相似区', () => {
     expect(SimilarListModel.resolveAfterPrimary('expanded', false, 3, true)).assertEqual('hidden');
     expect(SimilarListModel.resolveAfterPrimary('expanded', true, 0, true)).assertEqual('auto_fallback');
     expect(SimilarListModel.resolveAfterPrimary('expanded', true, 0, false)).assertEqual('auto_fallback');
-    // 用户发起新主查询：旧的 expanded 必须折叠，防止旧相似选中残留（P1-08）
-    expect(SimilarListModel.resolveAfterPrimary('expanded', true, 5, true)).assertEqual('collapsed');
-    expect(SimilarListModel.resolveAfterPrimary('auto_fallback', true, 5, true)).assertEqual('collapsed');
-    // 被动刷新（扫描增量等）不打断用户正在看的相似结果
-    expect(SimilarListModel.resolveAfterPrimary('expanded', true, 5, false)).assertEqual('expanded');
-    expect(SimilarListModel.resolveAfterPrimary('collapsed', true, 5, false)).assertEqual('collapsed');
-    expect(SimilarListModel.resolveAfterPrimary('auto_fallback', true, 5, false)).assertEqual('collapsed');
+    // 主结果 > 0 时不再展示可展开「相似结果」条，一律保持 hidden
+    expect(SimilarListModel.resolveAfterPrimary('expanded', true, 5, true)).assertEqual('hidden');
+    expect(SimilarListModel.resolveAfterPrimary('auto_fallback', true, 5, true)).assertEqual('hidden');
+    expect(SimilarListModel.resolveAfterPrimary('expanded', true, 5, false)).assertEqual('hidden');
+    expect(SimilarListModel.resolveAfterPrimary('collapsed', true, 5, false)).assertEqual('hidden');
+    expect(SimilarListModel.resolveAfterPrimary('auto_fallback', true, 5, false)).assertEqual('hidden');
   });
 });
