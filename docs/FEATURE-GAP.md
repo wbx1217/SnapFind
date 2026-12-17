@@ -40,7 +40,7 @@
 | getCategoryMasks 由 Rust 导出 | 1.Rust 源码 | ArkTS 侧硬编码常量（`SearchKinds.ets`） | native + common/constants |
 | 类型胶囊多选（位或） | 设计文档 | 侧边栏分类单选；顶部后缀多选；`type:` 语法支持多值并集（`type:image;video`） | viewmodel + query_parser |
 | 高频目录优先排序 | 设计文档 | **已实现**：智能相关度（MatchClass 分层 + Frecency + 核心目录/浅层加分）；空查询按 mtime 排；仍支持名称/修改时间/大小三种手动排序 | native/rank + query |
-| Frecency 暂停/清空入口 | `SPEC-SEARCH-V2` 用户故事 14 | **底层与 VM 已具备，UI 入口未暴露**：`setFrecencyEnabled` / `clearFrecency`、`frecencyEnabled` 偏好字段、`toggleFrecencyEnabled` / `clearFrecencyHistory` 方法存在，但设置/菜单没有可点入口（不作为已提供功能宣传） | native + data + viewmodel（UI 待补） |
+| Frecency 暂停/清空入口 | `SPEC-SEARCH-V2` 用户故事 14 | **已实现**：设置抽屉「常用度加权排序」开关（持久化 `frecency_enabled`，切换后相关度查询即时重排）+「清除记录」二次确认；底层 `setFrecencyEnabled` / `clearFrecency`、VM `toggleFrecencyEnabled` / `clearFrecencyHistory` 已接线 | native + data + viewmodel + LauncherSettingsSheet/Index |
 | 目录监听与 Overlay 增量 | `SPEC-SEARCH-V2` M3 | **已实现**：顶层高频目录 ≤8 个非递归 `fileIo.createWatcher` + 300ms 防抖 `refreshDir`；Overlay 支持精确/目录 tombstone、祖先目录 tombstone 不被新增清除、换代 `prune_before`、`ENOENT` 隐藏；监听失败记 `warn` 并降级为焦点/手动刷新 | native/overlay + data/service |
 | 全局快搜与托盘常驻 | `SPEC-QUICK-LAUNCHER` | **已实现**：独立置顶悬浮窗（约 560vp 宽，零态 56vp，输入后展开类型快筛 + 最多 7 条结果，小屏高度受 640vp/72% 限制并可滚动），托盘常驻（关闭主窗默认隐藏到托盘，可关闭该行为；托盘注册失败提示并可重试）；默认热键 `Alt + Q`，回退 `Alt + Space` → `Ctrl + Alt + Q` | pages/QuickSearch + data/service + domain |
 | 全局热键自定义录制 | 早期设计 | **主动改版为预设-only**：设置页仅提供 5 个预设组合（`Alt + Q` / `Alt + Space` / `Ctrl + Alt + Q` / `Ctrl + Alt + Space` / `Ctrl + Shift + Space`）；旧版本已保存的自定义热键仍兼容沿用；`HotkeyRecorder` 与录制器已删除 | domain + components + data/service |

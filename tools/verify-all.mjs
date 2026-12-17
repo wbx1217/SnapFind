@@ -249,7 +249,7 @@ requireStep('[6/7] N-API 契约负向自测（tools/contract-check.selftest.mjs�
 // [7/7] HarmonyOS HAP 构建（DevEco Studio hvigorw）
 // ---------------------------------------------------------------------------
 {
-  console.log('\n=== [7/7] HarmonyOS HAP build (hvigorw assembleHap) ===');
+  console.log('\n=== [7/7] HarmonyOS HAP build + ohosTest compile (hvigorw assembleHap) ===');
   const defaultDevEcoRoot = process.platform === 'win32'
     ? 'D:\\Program Files\\Huawei\\DevEco Studio'
     : '/d/Program Files/Huawei/DevEco Studio';
@@ -288,6 +288,21 @@ requireStep('[6/7] N-API 契约负向自测（tools/contract-check.selftest.mjs�
   }
   if (res.status !== 0) {
     fail(`HAP 构建失败（退出码 ${res.status === null ? 'signal' : res.status}）`);
+  }
+
+  // 组装测试 HAP 会把 entry/src/ohosTest 下的 Hypium 用例一并做 ArkTS 编译；
+  // 不能运行（需真机/模拟器），但能防止测试文件与生产 API 失配却无人发现。
+  console.log('\n--- ohosTest target compile ---');
+  const testRes = spawnSync(
+    devecoNode,
+    [hvigorwJs, '--mode', 'module', '-p', 'module=entry@ohosTest', '-p', 'product=default', 'assembleHap', '--no-daemon'],
+    { cwd: ROOT, env, stdio: 'inherit' }
+  );
+  if (testRes.error) {
+    fail(`无法启动 DevEco hvigorw（ohosTest）：${testRes.error.message}`);
+  }
+  if (testRes.status !== 0) {
+    fail(`ohosTest 测试目标编译失败（退出码 ${testRes.status === null ? 'signal' : testRes.status}）`);
   }
 }
 

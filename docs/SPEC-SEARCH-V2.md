@@ -52,7 +52,7 @@
 11. As a HarmonyOS PC user, I want files I frequently open, QuickLook-preview, or reveal in File Manager to automatically rank higher among same-quality matches, so that my active working copy beats dozens of archived duplicates.
 12. As a HarmonyOS PC user, I want old visits to decay over time (14-day half-life) and repeated clicks within 30 seconds to count only once, so that my ranking reflects current habits rather than burst clicks from months ago.
 13. As a HarmonyOS PC user, I want files in my primary user folders (e.g. Desktop, Documents) and shallower paths to receive a gentle tie-breaking boost over deeply nested paths, so that my own documents surface above buried dependency files.
-14. As a HarmonyOS PC user, I want a toggle to pause Frecency tracking and a one-click button to clear my visit history, so that I have full privacy control over my local usage data.（实现现状：底层 `setFrecencyEnabled` / `clearFrecency` N-API、`frecency.json` 持久化与 VM 方法 `toggleFrecencyEnabled` / `clearFrecencyHistory` 已存在，但当前界面尚未暴露开关/清空入口，见 `docs/FEATURE-GAP.md`；不在 UI 中伪称已提供。）
+14. As a HarmonyOS PC user, I want a toggle to pause Frecency tracking and a one-click button to clear my visit history, so that I have full privacy control over my local usage data.（实现：设置抽屉提供「常用度加权排序」开关与「清除记录」二次确认，分别调用 `toggleFrecencyEnabled()` / `clearFrecencyHistory()`；开关状态持久化到 `frecency_enabled`。）
 15. As a HarmonyOS PC user, I want the upgraded index with pinyin and deduplicated name pool to stay memory-efficient (within +5 MB overhead for 200k entries), so that SnapFind remains lightweight alongside heavy desktop apps.
 
 ### M2（P1）：统一搜索语法、内联 Token 胶囊与相似结果
@@ -135,7 +135,7 @@
   - 第三级 Tie-breaker：路径更短者优先 → 字典序稳定兜底。
 - **FrecencyStore 持久化**：
   - 参数：`HALF_LIFE = 14 天`、`REPEAT_GAP = 30 秒`、`MAX_ITEMS = 500`、`FORGET_BELOW = 0.05`。
-  - 存储在应用沙箱 `filesDir/frecency.json`（与索引快照目录分离，不进入配置导出），写入做 2 秒防抖 + 原子 rename。当前界面尚未暴露「暂停 Frecency / 清空历史」入口（底层接口与 VM 方法已就绪），留待后续版本补齐。
+- 存储在应用沙箱 `filesDir/frecency.json`（与索引快照目录分离，不进入配置导出），写入做 2 秒防抖 + 原子 rename。设置抽屉提供「常用度加权排序」开关（暂停/恢复）与「清除记录」二次确认入口。
   - N-API 新增接口：
     - `recordVisit(path: string, isDir: boolean): void`（打开文件、打开目录且无高亮定位、系统快速预览、定位父目录、复制文件时调用；打开目录并高亮子项时不记）
     - `setFrecencyEnabled(enabled: boolean): void`

@@ -220,15 +220,27 @@ export class ScanRootManager {
       hilog.error(LOG_DOMAIN, LOG_TAG, `revoke: local auth store clear threw (code=${e.code ?? 0})`);
       storeCleared = false;
     }
+    // 同步清空持久化的勾选/排除范围：撤销后重新授权同根不应恢复旧范围。
+    let selectionCleared: boolean = false;
+    try {
+      selectionCleared = await this.selectionStore.clear();
+    } catch (err) {
+      const e = err as BusinessError;
+      hilog.error(LOG_DOMAIN, LOG_TAG, `revoke: selection store clear threw (code=${e.code ?? 0})`);
+      selectionCleared = false;
+    }
     // OS 授权已不存在：内存授权/勾选必须清空，避免继续持有一个系统已撤销的授权展示为可用。
     this.authorized = null;
     this.accessMode = 'ro';
     this.activationState = 'revoked';
     this.activationNotice = '';
     this.selection.load([], []);
-    if (!storeCleared) {
+    this.customExcludeNames = [];
+    this.disabledDefaults = [];
+    if (!storeCleared || !selectionCleared) {
       hilog.warn(LOG_DOMAIN, LOG_TAG,
-        'revoke: OS grant revoked but local auth record clear failed; in-memory state cleared, ask user to retry');
+        `revoke: OS grant revoked but local record clear failed (auth=${storeCleared}, selection=${selectionCleared}); ` +
+        'in-memory state cleared, ask user to retry');
       return false;
     }
     return true;

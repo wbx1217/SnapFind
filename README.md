@@ -93,7 +93,7 @@ bash build-ohos.sh
 hvigorw assembleHap --mode module -p product=default --no-daemon
 ```
 
-全量验证门禁（依次执行 Rust 单测、`cargo check --lib` 项目零 warning、`.so` 新鲜度、`domain-guard`、N-API 契约检查及负向自测、HAP 构建）：
+全量验证门禁（依次执行 Rust 单测、`cargo check --lib` 项目零 warning、`.so` 新鲜度、`domain-guard`、N-API 契约检查及负向自测、HAP 构建与 `ohosTest` 测试目标编译）：
 ```bash
 bash tools/verify-all.sh            # 改了 native/src/ 时追加 --native 重编两个 ABI
 node tools/verify-all.mjs --native  # 等效 Node 入口（Git Bash 管道异常时使用）
@@ -120,7 +120,7 @@ node tools/contract-check.selftest.mjs  # 负向自测：返回类型 / 实参�
 node tools/verify-all.mjs --native
 ```
 
-> 说明：`entry/src/test/LocalUnit.test.ets` 与 `entry/src/ohosTest/ets/test/Ability.test.ets` 是 Hypium 测试，需在 DevEco Studio / 真机测试目标中手动编译运行；默认 `assembleHap` 与 `verify-all` 不包含它们。全量门禁的自动化覆盖以 Rust 单测、domain-guard（217 例）、N-API 契约及负向自测、`.so` 双 ABI 构建/新鲜度与 HAP 构建为准。
+> 说明：`entry/src/ohosTest/ets/test/Ability.test.ets` 由 `verify-all` 的 `ohosTest` 目标编译（防止测试与生产 API 失配），实际执行仍需 DevEco Studio / 真机测试目标；`entry/src/test/LocalUnit.test.ets` 需用 DevEco Studio 的 Local Test 手动运行。自动化断言覆盖以 Rust 单测、domain-guard（217 例）、N-API 契约及负向自测、`.so` 双 ABI 构建/新鲜度与 HAP 构建为准。
 
 ---
 

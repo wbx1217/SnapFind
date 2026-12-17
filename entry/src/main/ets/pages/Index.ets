@@ -2413,6 +2413,18 @@ struct Index {
           Column() {
             LauncherSettingsSheet({
               sheetWidth: this.settingsSheetWidth(),
+              frecencyEnabled: this.vm.frecencyEnabled,
+              onToggleFrecency: (enabled: boolean) => {
+                if (!this.disposed && this.vm.frecencyEnabled !== enabled) {
+                  this.vm.toggleFrecencyEnabled();
+                }
+              },
+              onClearFrecency: () => {
+                if (!this.disposed) {
+                  this.vm.clearFrecencyHistory();
+                  this.showToast('已清除常用度记录');
+                }
+              },
               onClose: () => {
                 this.closeSettingsSheet();
               }
