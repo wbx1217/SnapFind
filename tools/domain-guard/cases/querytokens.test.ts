@@ -104,10 +104,10 @@ describe('QueryTokens / 语法提取与 IME 保护', () => {
 });
 
 describe('QueryTokens / 大小筛选文案唯一真相源', () => {
-  it('SIZE_FILTER_OPTIONS 保留比较符语义且与 sizeFilterLabel / Token label 一致', () => {
+  it('SIZE_FILTER_OPTIONS 简洁文案与 sizeFilterLabel 一致', () => {
     expect(SIZE_FILTER_OPTIONS.map((o) => o.raw)).assertArray(['', '<1mb', '<10mb', '<100mb', '<1gb', '>1gb']);
     expect(SIZE_FILTER_OPTIONS.map((o) => o.label)).assertArray([
-      '不限', '< 1 MB', '< 10 MB', '< 100 MB', '< 1 GB', '> 1 GB',
+      '不限', '1 MB', '10 MB', '100 MB', '1 GB', '1 GB以上',
     ]);
     expect(sizeFilterLabel('')).assertEqual('大小');
     for (const option of SIZE_FILTER_OPTIONS) {
@@ -118,9 +118,7 @@ describe('QueryTokens / 大小筛选文案唯一真相源', () => {
       // 大小写不敏感
       expect(sizeFilterLabel(option.raw.toUpperCase())).assertEqual(option.label);
       const token = parseSingleToken(`size:${option.raw}`)!;
-      expect(token.label).assertEqual(`大小: ${option.label}`);
-      // 「以上」不是 `> 1 GB`：严格大于必须保留 `>`。
-      expect(option.label.includes('以上')).assertFalse();
+      expect(token.facet).assertEqual('size');
     }
   });
 

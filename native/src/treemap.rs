@@ -539,7 +539,7 @@ fn build_tree(
                     continue;
                 }
             }
-            let (bytes, _) = store.metas[idx].load();
+            let (bytes, _) = store.metas.load(idx);
             dir_bytes = dir_bytes.saturating_add(bytes);
             dir_files = dir_files.saturating_add(1);
             let slot = kind_slot(kind);
@@ -603,7 +603,7 @@ impl ChildItem {
     fn bytes(self, tree: &AggregatedTree, store: &IndexStore, overlay: &OverlaySnapshot) -> u64 {
         match self {
             ChildItem::Dir(idx) => tree.nodes[idx as usize].bytes,
-            ChildItem::File(doc_id) => store.metas[doc_id as usize].load().0,
+            ChildItem::File(doc_id) => store.metas.load(doc_id as usize).0,
             ChildItem::Overlay(i) => overlay.added[i as usize].size,
         }
     }

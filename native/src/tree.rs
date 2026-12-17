@@ -1,6 +1,7 @@
 use crate::blacklist::is_excluded_name;
 use std::collections::BinaryHeap;
 use std::fs;
+use std::io;
 use std::path::Path;
 
 /// 目录树一个节点：名字 + 是否命中当前生效的排除名单（命中则界面置灰不可勾选）。
@@ -12,21 +13,22 @@ pub struct DirNode {
 /// 单层目录树返回上限，防止 FFI 传入异常大 limit 导致无界内存分配。
 pub const MAX_TREE_LIMIT: usize = 4096;
 
-/// 只列一层子目录，供懒加载目录树使用。
-/// 一次 read_dir 即可拿到类型，不需要对每个条目额外 stat。
+/// 只列一层子目录（单次 `read_dir`），目录不可读/不存在时直接返回 `Err`，
+/// 避免先探测可读性再二次打开目录的双重 I/O 与 TOCTOU 竞态。
 ///
 /// 用**有界最大堆**保留排序键最小的 `limit` 项：`read_dir` 的顺序不稳定，
 /// 「先按原序截断再排序」会漏掉字典序最靠前的目录；而全量收集又会在超大目录
 /// 上占满内存。堆的内存上界是 `limit + 1`，同时保证结果真的是排序后的前 limit 条。
-pub fn list_subdirs(path: &str, limit: usize, exclude_names: &[String]) -> Vec<DirNode> {
+pub fn try_list_subdirs(
+    path: &str,
+    limit: usize,
+    exclude_names: &[String],
+) -> io::Result<Vec<DirNode>> {
+    let entries = fs::read_dir(Path::new(path))?;
     let limit = limit.min(MAX_TREE_LIMIT);
     if limit == 0 {
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    let dir_path = Path::new(path);
-    let Ok(entries) = fs::read_dir(dir_path) else {
-        return Vec::new();
-    };
     // (排序键, 名字, 是否置灰)：元组按字典序比较，堆顶即「键最大」的那一项。
     let initial_cap = limit.saturating_add(1);
     let mut heap: BinaryHeap<(String, String, bool)> = BinaryHeap::with_capacity(initial_cap);
@@ -64,10 +66,17 @@ pub fn list_subdirs(path: &str, limit: usize, exclude_names: &[String]) -> Vec<D
         crate::log_warn!("list_subdirs: skipped {} unreadable entries", read_errors);
     }
     // into_sorted_vec 已是按排序键升序，无需再排一次。
-    heap.into_sorted_vec()
+    Ok(heap
+        .into_sorted_vec()
         .into_iter()
         .map(|(_, name, blocked)| DirNode { name, blocked })
-        .collect()
+        .collect())
+}
+
+/// 兼容薄包装（仅测试用）：读目录失败时返回空数组。
+#[cfg(test)]
+pub fn list_subdirs(path: &str, limit: usize, exclude_names: &[String]) -> Vec<DirNode> {
+    try_list_subdirs(path, limit, exclude_names).unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -188,5 +197,11 @@ mod tests {
     fn missing_path_returns_empty() {
         let nodes = list_subdirs("/definitely/not/here", 10, &[]);
         assert!(nodes.is_empty());
+    }
+
+    #[test]
+    fn try_list_subdirs_returns_err_on_missing_path() {
+        let err = try_list_subdirs("/definitely/not/here", 10, &[]);
+        assert!(err.is_err());
     }
 }

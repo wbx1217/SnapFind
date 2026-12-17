@@ -103,9 +103,14 @@ export class SearchEngineBridge {
     return engine.getStatus();
   }
 
-  /** 目录树懒加载：只列一层子目录。 */
+  /** 目录树懒加载：只列一层子目录（同步）。 */
   static listSubdirs(path: string, limit: number, excludeNames: string[]): DirNode[] {
     return engine.listSubdirs(path, limit, excludeNames);
+  }
+
+  /** 目录树懒加载（异步后台线程）：避免大目录展开阻塞 UI 主线程。 */
+  static listSubdirsAsync(path: string, limit: number, excludeNames: string[]): Promise<DirNode[]> {
+    return engine.listSubdirsAsync(path, limit, excludeNames);
   }
 
   /**

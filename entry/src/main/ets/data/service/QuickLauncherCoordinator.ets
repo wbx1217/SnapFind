@@ -114,9 +114,10 @@ export class QuickLauncherCoordinator {
         QuickLauncherCoordinator.toggleQuickSearch();
       });
 
-      // P2-17：托盘常驻与 closeToTray 解耦。无论开关如何都注册托盘：
-      // 1) SDK hideAbility 要求应用先加入状态栏；2) 托盘本身也是常驻恢复入口。
-      await QuickLauncherCoordinator.ensureTrayRegistered(context);
+      // 仅在开启「关闭主窗口时隐藏到托盘」时注册状态栏托盘图标，关闭时不留遗留图标。
+      if (QuickLauncherCoordinator.closeToTray) {
+        await QuickLauncherCoordinator.ensureTrayRegistered(context);
+      }
     } catch (err) {
       const e = err as BusinessError;
       hilog.error(LOG_DOMAIN, TAG, 'init failed: code=%{public}d', e.code);
@@ -188,9 +189,9 @@ export class QuickLauncherCoordinator {
   }
 
   /**
-   * 仅持久化「关闭主窗时隐藏到托盘」偏好，并尝试确保托盘已注册：
-   * - 关闭开关**不会**销毁托盘（托盘图标保持常驻，快搜 hideAbility 与托盘入口不依赖该开关）；
-   * - 开启时若此前注册失败，会重新尝试注册托盘。
+   * 持久化「关闭主窗时隐藏到托盘」偏好，并同步状态栏托盘图标：
+   * - 开启时立即注册托盘图标；
+   * - 关闭时立即移除托盘图标，不留遗留图标。
    */
   static async setCloseToTray(enabled: boolean): Promise<void> {
     const seq: number = ++QuickLauncherCoordinator.trayOpSeq;
@@ -201,8 +202,13 @@ export class QuickLauncherCoordinator {
     if (seq !== QuickLauncherCoordinator.trayOpSeq) {
       return;
     }
-    if (enabled && QuickLauncherCoordinator.mainContext) {
-      await QuickLauncherCoordinator.ensureTrayRegistered(QuickLauncherCoordinator.mainContext);
+    if (enabled) {
+      if (QuickLauncherCoordinator.mainContext) {
+        await QuickLauncherCoordinator.ensureTrayRegistered(QuickLauncherCoordinator.mainContext);
+      }
+    } else {
+      await QuickLauncherCoordinator.trayService.destroyAsync();
+      QuickLauncherCoordinator.trayReady = false;
     }
     if (seq === QuickLauncherCoordinator.trayOpSeq && QuickLauncherCoordinator.onPrefsChangedCb) {
       QuickLauncherCoordinator.onPrefsChangedCb();

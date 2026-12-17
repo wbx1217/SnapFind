@@ -90,6 +90,8 @@ pub struct ScanJob {
     on_namespace_done: Option<Box<dyn Fn() + Send + Sync>>,
     /// 全部元数据校准完成后的回调（补落一次带真实 size/mtime 的快照）。
     on_calibration_done: Option<Box<dyn Fn() + Send + Sync>>,
+    /// 当常驻 `prev_store` 已释放 `dir_metas` 匿名堆时，由引擎按需从磁盘 `.meta` 读回的目录时间戳。
+    prev_dir_metas: Option<Vec<(i64, i64)>>,
     #[cfg(test)]
     now_override: Option<i64>,
     /// 测试钩子：阶段 1 提交之后、阶段 2 校准之前执行（用于确定性构造阶段间变更/失败）。
@@ -152,6 +154,7 @@ impl ScanJob {
             scan_started_sec: AtomicI64::new(0),
             on_namespace_done: None,
             on_calibration_done: None,
+            prev_dir_metas: None,
             #[cfg(test)]
             now_override: None,
             #[cfg(test)]
@@ -167,6 +170,12 @@ impl ScanJob {
     /// 记录本代扫描所用配置指纹；命名空间提交时与 store 一起原子发布。
     pub fn with_config_hash(mut self, config_hash: u64) -> Self {
         self.config_hash = config_hash;
+        self
+    }
+
+    /// 传入按需从磁盘 `.meta` 读回的旧代目录时间戳（常驻态释放 `dir_metas` 后使用）。
+    pub fn with_prev_dir_metas(mut self, prev_dir_metas: Option<Vec<(i64, i64)>>) -> Self {
+        self.prev_dir_metas = prev_dir_metas;
         self
     }
 
@@ -400,8 +409,15 @@ impl ScanJob {
                 let new_dir_id = builder.intern_dir(&dir_path);
                 let (stored_m, stored_c) = dir_meta_for_snapshot(cur_mtime, cur_ctime, scan_started);
                 builder.set_dir_meta(new_dir_id, stored_m, stored_c);
+                let prev_dir_meta_of = |prev_did: u32| -> (i64, i64) {
+                    if let Some(ref loaded) = self.prev_dir_metas {
+                        loaded.get(prev_did as usize).copied().unwrap_or((0, 0))
+                    } else {
+                        prev_store.dir_meta(prev_did)
+                    }
+                };
                 if let Some(prev_did) = prev_store.dir_id_of(&dir_path) {
-                    if prev_store.dir_meta(prev_did) != (stored_m, stored_c) {
+                    if prev_dir_meta_of(prev_did) != (stored_m, stored_c) {
                         // P3：哨兵/时间戳写回变化（例如 sentinel -> real）必须推进 persist，
                         // 否则静默增量扫描后磁盘快照仍保留旧哨兵，下次永远无法剪枝。
                         dir_meta_changed = true;
@@ -409,7 +425,7 @@ impl ScanJob {
                 }
 
                 let can_prune = prev_store.dir_id_of(&dir_path).and_then(|prev_did| {
-                    let (pm, pc) = prev_store.dir_meta(prev_did);
+                    let (pm, pc) = prev_dir_meta_of(prev_did);
                     let same_ts = pm != 0 && pm == cur_mtime && pc == cur_ctime;
                     let safe_racy = cur_mtime < prev_store.saved_at_sec - RACY_GUARD_SECS
                         && cur_ctime < prev_store.saved_at_sec - RACY_GUARD_SECS;
@@ -436,7 +452,7 @@ impl ScanJob {
                         let idx = doc_id as usize;
                         let name = prev_store.name(idx);
                         let kind = u32::from(prev_store.entries[idx].kind);
-                        let (s, m) = prev_store.metas[idx].load();
+                        let (s, m) = prev_store.metas.load(idx);
                         if builder.push_in_dir_inherited(new_dir_id, name, kind, s, m, self.gen) {
                             stat.unchanged += 1;
                         }
@@ -532,11 +548,11 @@ impl ScanJob {
                             .and_then(|pid| prev_store.find_in_dir(pid, name_str))
                         {
                             Some(idx) => {
-                                let (s, m) = prev_store.metas[idx].load();
+                                let (s, m) = prev_store.metas.load(idx);
                                 (
                                     s,
                                     m,
-                                    prev_store.metas[idx].is_ever_verified(),
+                                    prev_store.metas.is_ever_verified(idx),
                                     Some(prev_store.entries[idx].kind),
                                 )
                             }
@@ -824,7 +840,7 @@ impl ScanJob {
             for &doc_id in docs {
                 let idx = doc_id as usize;
                 if u32::from(store.entries[idx].kind) != KIND_FOLDER
-                    && !store.metas[idx].is_attempted(gen)
+                    && !store.metas.is_attempted(idx, gen)
                 {
                     needs_stat = true;
                     break;
@@ -980,7 +996,7 @@ fn register_root_entry(
     }
     let prev = prev_store.find_by_path(root);
     let draft_mtime = prev
-        .map(|idx| prev_store.metas[idx].load().1)
+        .map(|idx| prev_store.metas.load(idx).1)
         .unwrap_or(0);
     let rpid = builder.intern_dir(root_parent);
     if builder.push_in_dir_inherited(rpid, root_name, KIND_FOLDER, 0, draft_mtime, gen) {
@@ -1023,7 +1039,7 @@ fn graft_old_subtree(
             !name.is_empty() && policy.allows_entry(parent_dir, name, false)
         };
         if !name.is_empty() && allowed && !under_walked_nested_root(path) {
-            let (size, mtime) = prev_store.metas[idx].load();
+            let (size, mtime) = prev_store.metas.load(idx);
             let pid = builder.intern_dir(parent_dir);
             if builder.push_in_dir_restored(
                 pid,
@@ -1031,7 +1047,7 @@ fn graft_old_subtree(
                 kind,
                 size,
                 mtime,
-                prev_store.metas[idx].is_ever_verified(),
+                prev_store.metas.is_ever_verified(idx),
             ) {
                 grafted += 1;
             }
@@ -1057,14 +1073,14 @@ fn graft_old_subtree(
             if !policy.allows_entry(dir_path, name, kind == KIND_FOLDER) {
                 continue;
             }
-            let (size, mtime) = prev_store.metas[idx].load();
+            let (size, mtime) = prev_store.metas.load(idx);
             if builder.push_in_dir_restored(
                 pid,
                 name,
                 kind,
                 size,
                 mtime,
-                prev_store.metas[idx].is_ever_verified(),
+                prev_store.metas.is_ever_verified(idx),
             ) {
                 grafted += 1;
             }
@@ -1172,8 +1188,7 @@ fn stat_dir_chunk(
         if u32::from(store.entries[idx].kind) == KIND_FOLDER {
             continue;
         }
-        let cell = &store.metas[idx];
-        if cell.is_attempted(gen) {
+        if store.metas.is_attempted(idx, gen) {
             continue;
         }
         let name_bytes = store.name(idx).as_bytes();
@@ -1188,15 +1203,15 @@ fn stat_dir_chunk(
         };
 
         if let Some((size, mtime)) = stat_res {
-            let was_verified = cell.is_ever_verified();
-            let prev = cell.load();
-            cell.store(size, mtime, gen);
+            let was_verified = store.metas.is_ever_verified(idx);
+            let prev = store.metas.load(idx);
+            store.metas.store(idx, size, mtime, gen);
             ok += 1;
             if !was_verified || prev != (size, mtime) {
                 changed += 1;
             }
         } else {
-            cell.mark_failed(gen);
+            store.metas.mark_failed(idx, gen);
             bad += 1;
         }
     }
@@ -1280,23 +1295,22 @@ fn stat_docs_fallback(store: &IndexStore, docs: &[u32], gen: u64) -> (usize, usi
         if u32::from(store.entries[idx].kind) == KIND_FOLDER {
             continue;
         }
-        let cell = &store.metas[idx];
-        if cell.is_attempted(gen) {
+        if store.metas.is_attempted(idx, gen) {
             continue;
         }
         let full = store.full_path(idx);
         match read_meta(&full) {
             Some((size, mtime)) => {
-                let was_verified = cell.is_ever_verified();
-                let prev = cell.load();
-                cell.store(size, mtime, gen);
+                let was_verified = store.metas.is_ever_verified(idx);
+                let prev = store.metas.load(idx);
+                store.metas.store(idx, size, mtime, gen);
                 ok += 1;
                 if !was_verified || prev != (size, mtime) {
                     changed += 1;
                 }
             }
             None => {
-                cell.mark_failed(gen);
+                store.metas.mark_failed(idx, gen);
                 bad += 1;
             }
         }
@@ -1651,7 +1665,7 @@ mod tests {
         job1.run();
         let s1 = index.current_store();
         let idx1 = s1.find_by_path(&f1.to_string_lossy()).unwrap();
-        assert_eq!(s1.metas[idx1].load().0, 3);
+        assert_eq!(s1.metas.load(idx1).0, 3);
         assert!(s1.find_by_path(&f2.to_string_lossy()).is_some());
 
         // 原地改写 f1（变长到 10 字节）、删除 f2、新增 f3
@@ -1667,11 +1681,11 @@ mod tests {
 
         let s2 = index.current_store();
         let idx1_after = s2.find_by_path(&f1.to_string_lossy()).unwrap();
-        assert_eq!(s2.metas[idx1_after].load().0, 10, "原地改写后的 size 必须更新");
-        assert!(s2.metas[idx1_after].is_verified(g2));
+        assert_eq!(s2.metas.load(idx1_after).0, 10, "原地改写后的 size 必须更新");
+        assert!(s2.metas.is_verified(idx1_after, g2));
         assert!(s2.find_by_path(&f2.to_string_lossy()).is_none(), "删除的文件必须消失");
         let idx3 = s2.find_by_path(&f3.to_string_lossy()).unwrap();
-        assert_eq!(s2.metas[idx3].load().0, 4, "新增文件必须被校准");
+        assert_eq!(s2.metas.load(idx3).0, 4, "新增文件必须被校准");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1955,7 +1969,7 @@ mod tests {
             .run();
         let s3 = index2.current_store();
         let keep_idx = s3.find_by_path(&f_keep.to_string_lossy()).unwrap();
-        assert_eq!(s3.metas[keep_idx].load().0, 10);
+        assert_eq!(s3.metas.load(keep_idx).0, 10);
 
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&snap_dir);
@@ -2082,7 +2096,7 @@ mod tests {
             ("/root/sub/deep/b.pdf", 7),
         ] {
             let idx = rebuilt.find_by_path(path).unwrap_or_else(|| panic!("missing {path}"));
-            assert_eq!(rebuilt.metas[idx].load().0, size);
+            assert_eq!(rebuilt.metas.load(idx).0, size);
         }
     }
 

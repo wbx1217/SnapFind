@@ -1,143 +1,143 @@
+<div align="center">
+
 # 闪搜 · SnapFind
 
-面向 **HarmonyOS PC（2in1，兼容 HarmonyOS 6.0.0(20)+）** 的极速本地文件搜索工具：底层采用 **Rust N-API** 紧凑内存索引与流式 Top-K 引擎，上层基于 **ArkTS / ArkUI 状态管理 V2** 打造轻盈三栏桌面工作台，支持毫秒级多词检索、实时预览、全键盘操作与系统级分享联动。
+**面向 HarmonyOS PC 的极速本地文件搜索与空间分析工具**
+
+Rust 零拷贝 mmap 引擎 × 原生 ArkUI V2 桌面体验 · 毫秒级检索 · 纯本地零上传
+
+[![Platform](https://img.shields.io/badge/HarmonyOS%20PC-6.0.0(20)+-0A59F7?style=flat-square)](https://developer.huawei.com/)
+[![Engine](https://img.shields.io/badge/Engine-Rust%20N--API-DEA584?style=flat-square&logo=rust&logoColor=white)](./native)
+[![UI](https://img.shields.io/badge/UI-ArkTS%20%2F%20ArkUI%20V2-3178C6?style=flat-square)](./entry)
+[![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg?style=flat-square)](./LICENSE)
+[![GitHub stars](https://img.shields.io/github/stars/wbx1217/SnapFind?style=flat-square)](https://github.com/wbx1217/SnapFind/stargazers)
+[![GitHub issues](https://img.shields.io/github/issues/wbx1217/SnapFind?style=flat-square)](https://github.com/wbx1217/SnapFind/issues)
+
+[核心特性](#-核心特性) · [搜索语法](#-搜索语法) · [键盘快捷键](#-键盘快捷键) · [构建与验证](#-构建与验证) · [隐私承诺](#-隐私与权限承诺) · [反馈与支持](#-反馈与支持)
+
+</div>
 
 ---
 
-## 核心特性
+## ✨ 核心特性
 
-### 极速 Rust 检索引擎（`native/`）
-- **紧凑 Arena 内存模型**：16B `CompactEntry` + 双字节池（`lower_arena` / `orig_arena`）+ CSR 目录索引；20 万级条目（含去重名池、`char_mask` 与拼音索引）堆内存控制在 **≤ 21 MB**（旧版约 16 MB，Rust 测试断言上界），搜索时仅需一次 `Arc::clone`。
-- **两阶段扫描 + 无锁校准**：
-  1. 阶段一仅遍历命名空间并原子发布不可变 `IndexStore`，索引瞬间可搜；
-  2. 阶段二后台按目录 `fstatat` 异步校准文件大小与修改时间，并支持视口级按需水合（`hydratePaths`）；元数据格采用 16B `seqlock`（`size`/`mtime` + 单字原子状态位），保证无撕裂读且 `verified`/`failed` 严格互斥。
-  - **二进制快照秒开**：V4 只读索引 `mmap`（`index.v4.*.ro`）+ 元数据侧车（`index.v4.meta`）+ 原子清单，应用退后台同步落盘（`flushSnapshot`），冷启动直接恢复上次索引；托盘闲置时按需 `trimMemory()` 回收干净页。
-- **多词 AND + 流式有界 Top-K**：支持空格分词多关键词、全部命中高亮合并（UTF-16 码元精准对齐中文/Emoji）、分类位掩码、后缀白名单及按名称/修改时间/大小升降序排序。
+### ⚡ 毫秒级检索 & 极低后台内存
+- **V5 零拷贝 mmap 常驻架构**：只读命名空间（`.ro`）与 4B 紧致元数据（`.meta` + 大文件溢出表）全部零拷贝映射到只读内存页，校准落盘后释放全部匿名堆；退后台或托盘闲置自动清扫运行期缓存并回收干净页，百万级文件后台常驻依然轻盈。
+- **两阶段扫描 + 增量剪枝**：阶段一秒级建立可搜索引，阶段二后台异步校准大小与修改时间，支持目录级增量剪枝与视口级按需水合，二次启动冷恢复仅需数毫秒。
+- **短词自适应加速**：多词 AND 匹配、高频 1~2 字符短词自适应直扫、UTF-16 精准高亮合并与流式有界 Top-K。
 
-### HarmonyOS PC 桌面交互体验（`entry/`）
-- **三栏自适应工作台**：左侧智能分类与索引目录边栏 + 中间虚拟滚动（`Repeat.virtualScroll()`）结果列表 + 右侧快速详情与操作面板。
-- **一次授权、精细范围控制**：通过系统 `DocumentViewPicker` 结合 `ohos.permission.FILE_ACCESS_PERSIST` 持久化授权（优先读写，失败降级只读）；右侧抽屉 `DirectoryScopeSheet` 支持任意层级目录懒加载三态勾选（含「全选挖洞」排除子目录）与可开关排除规则。应用内不提供手动撤销目录授权入口；如需收回授权，请在系统设置中管理该应用的权限/数据或卸载应用。启动时若检测到系统侧授权已失效/被撤销，会清理陈旧授权记录并引导重新授权；瞬时 IPC 错误则保留授权与范围并提示稍后重试。主工作台在只读授权下执行删除失败会提示并引导重新授权写权限（全局快搜遇到只读授权仅提示「缺少写入权限」、不自动拉起 Picker，需回到主工作台重新授权）；全局排除名单按 ASCII 忽略大小写，与引擎剪枝一致。
-- **完整系统能力集成**：支持系统默认应用打开、文件管理器定位、系统 QuickLook 快速预览、路径复制、复制文件/多选批量复制、移入系统回收站（二次确认）、ShareKit 系统分享与面板生命周期同步的**碰一碰分享**（`harmonyShare`）。
-- **全局快搜与托盘常驻**：独立悬浮窗（约 560vp 宽，零态单行 56vp，输入后渐进展开最多 7 条结果），默认热键 `Alt + Q`（被占用时依次回退 `Alt + Space` → `Ctrl + Alt + Q`，可在设置中从 5 个预设组合切换）；系统托盘常驻，关闭主窗默认隐藏到托盘（可关闭该行为）。
-- **克制的视觉反馈**：顶栏一体化刷新胶囊整枚可点击，按 扫描中 / 校验中 / 扫描完成 / 扫描失败 / 未索引 N 项 等状态切换文案与色彩，完成时平滑切换至绿色打勾动效并短暂停留。
+### 🔤 懂中文、懂容错、越用越顺手
+- **拼音 / 首字母 / 多音字直搜**：不用切换输入法，输入全拼（`baogao`）、首字母（`bg`）或多音字（`yinhang` / `yinxing`、`zhuolu`）均可直接命中并精准高亮对应汉字。
+- **智能相关度 & 常用度排序**：精确匹配、前缀匹配、包含匹配与拼音匹配分层排序，结合本机常用度（Frecency）加权，常用文件越搜越靠前（可在「偏好设置」中开关或一键清除记录）。
+- **相似结果兜底**：漏字或拼错（如 `rprt` 搜 `report.pdf`）时自动在底部提供不重复的模糊相似结果；前缀加单引号（如 `'report`）可切换严格字面模式。
+
+### 🚀 全局快速搜索浮窗 & 托盘常驻
+- **随按随搜**：在任意应用或桌面按下 `Alt + Q`（可在「偏好设置」中切换至 `Alt + Space`、`Ctrl + Alt + Q` 等 5 套预设）即可在屏幕中央唤起极简无边框毛玻璃搜索框，实时展示 Top-7 命中，回车直达、`Esc` 或失焦即收起。
+- **系统托盘联动**：开启「关闭主窗口时隐藏到托盘」后常驻系统状态栏；关闭开关则立即移除托盘图标并随主窗关闭退出，不留后台残留。
+
+### 📊 空间分布可视化（Treemap）
+- **复用索引零二次扫描**：一键切入空间分布视图，实时呈现最多 6 层嵌套目录占比，支持按「占用体积」与「文件数量」双维度切换。
+- **交互式下钻**：支持鼠标滚轮缩放、点击逐层深入、面包屑回退，以及右侧类型构成统计与大项排行，大文件与空间占用一目了然。
+
+### 🖥️ 原生鸿蒙桌面效率体验
+- **内联条件胶囊与简洁筛选**：搜索框内输入条件后敲空格自动转为可删除的小标签，并与筛选栏中的「大小 / 时间 / 排序 / 显示数量」及智能分类实时联动。
+- **精细范围与排除管理**：基于 `DocumentViewPicker` 一次持久化授权，通过异步懒加载目录树三态勾选任意子目录（支持「全选挖洞」），内置常见开发依赖/缓存排除规则并支持自定义排除目录名。
+- **高效文件操作**：支持 `Ctrl` / `Shift` 列表多选、批量复制文件、二次确认移入系统回收站、系统快速预览（`Space`）、打开所在目录、复制路径、系统分享及碰一碰分享；适配深浅色模式与响应式布局。
 
 ---
 
-## 键盘快捷键
+## 🔍 搜索语法
 
-| 快捷键 | 作用域 | 功能说明 |
+无需记忆复杂语法也能直接上手；需要精准定位时，在搜索框输入以下条件并敲空格即可自动转为条件标签：
+
+| 语法 | 示例 | 说明 |
 | --- | --- | --- |
-| `Ctrl + F` | 全局 | 聚焦主搜索框并开始输入 |
-| `↑` / `↓` | 主工作台 / 搜索框 | 上下切换选中搜索结果并自动滚入视口（焦点在搜索框时自动退出编辑并移交焦点） |
-| `Enter` | 主工作台 / 搜索框 | 打开当前选中的文件或目录 |
-| `Space` | 主工作台 | 调用系统快速预览当前选中文件 |
-| `Ctrl + Shift + C` | 主工作台（搜索框聚焦时不触发） | 复制当前选中项的完整文件路径 |
-| `Esc` | 全局 | 依次 关闭弹层/菜单 → 清空多选 → 清空关键词 → 清空条件胶囊 → 清空目录范围 → 退出输入框焦点 |
+| 拼音 / 首字母 | `baogao`、`bg`、`yinxing` | 免切输入法搜索中文文件名，支持常见多音字 |
+| 多关键词 AND | `2026 报告 pdf` | 空格分隔，同时满足全部关键词 |
+| 按后缀筛选 | `ext:pdf;docx`、`*.png` | 筛选指定扩展名（支持中文冒号 `ext：`） |
+| 按类型筛选 | `type:图片`、`type:doc;pdf` | 按文档、图片、视频、音频、压缩包、代码、文件夹筛选 |
+| 按大小筛选 | `size:<10mb`、`size:>1gb`、`size:1mb..50mb` | 按文件体积范围过滤 |
+| 按时间筛选 | `dm:今天`、`dm:7d`、`dm:2026-11` | 按修改时间（今天 / 近 N 天 / 年月 / 日期区间）过滤 |
+| 限定目录 | `文档/报告`、`in:Documents` | 在指定目录名或路径前缀下检索 |
+| 文件 / 文件夹 | `file:`、`folder:` | 仅搜文件或仅搜文件夹 |
+| 严格字面模式 | `'report` | 前缀单引号，仅匹配字面内容，不触发拼音与相似兜底 |
 
 ---
 
-## 目录结构
+## ⌨️ 键盘快捷键
 
-```text
-snapfind/
-├── AppScope/                       # 应用级配置与图标资源（com.pangyou.snapfind）
-├── entry/
-│   ├── libs/                       # 预编译的 Rust 引擎 .so（arm64-v8a / x86_64）
-│   └── src/main/
-│       ├── cpp/types/libfilesearch/ # ArkTS 侧 N-API 类型声明
-│       └── ets/
-│           ├── common/             # 常量、主题令牌（AppTheme）、格式化与高亮工具
-│           ├── components/         # 三栏组件、顶栏状态胶囊、范围抽屉等
-│           ├── data/               # N-API 桥接、持久化 Store、文件/授权/热键/托盘 Service
-│           ├── domain/             # 纯业务规则（选择归一化、排除策略、后缀过滤等）
-│           ├── pages/              # 主工作台页面（Index.ets）
-│           └── viewmodel/          # ArkUI V2 @ObservedV2 状态编排
-├── native/                         # Rust N-API 检索引擎（ohos-rs）
-│   ├── build-ohos.sh               # 交叉编译 arm64-v8a + x86_64 并安装到 entry/libs/
-│   └── src/                        # scanner / index / query / model / snapshot / hydrate / napi_api
-├── tools/
-│   ├── check.sh                    # 一键运行 domain 护栏测试
-│   ├── verify-all.sh / verify-all.mjs  # 全量验证门禁（Rust / domain / 契约 / HAP）
-│   ├── contract-check.mjs          # N-API 静态契约检查（Rust ↔ d.ts ↔ 桥接层）
-│   ├── contract-check.selftest.mjs # 契约门禁负向自测（返回类型/实参顺序/裸 #[napi] 变异）
-│   └── domain-guard/               # 脱离模拟器的纯 Node.js 领域层单测（用例数见「测试」）
-└── docs/                           # 术语表（GLOSSARY）、规格（SPEC-*）、功能盘点与架构决策记录（ADR-001~005）
-```
+### 主工作台
+| 快捷键 | 功能说明 |
+| --- | --- |
+| `Ctrl + F` | 聚焦搜索框并开始输入 |
+| `↑` / `↓` | 切换选中搜索结果并自动滚入视口 |
+| `Enter` | 打开当前选中的文件或目录 |
+| `Space` | 调用系统快速预览当前选中文件 |
+| `Ctrl + C` / `Ctrl + Shift + C` | 复制选中文件（支持多选批量复制） / 复制完整路径 |
+| `Delete` | 将选中文件或目录移入系统回收站（二次确认） |
+| `Esc` | 依次关闭弹层 → 清空多选 → 清空关键词 → 清空标签 → 退出焦点（空间分布下重置缩放） |
+
+### 全局快速搜索浮窗
+| 快捷键 | 功能说明 |
+| --- | --- |
+| `Alt + Q`（默认） | 全局唤起 / 收起快速搜索浮窗（可在偏好设置切换预设） |
+| `↑` / `↓` / `Enter` | 切换命中项并直接打开 |
+| `Ctrl + P` | 快速预览当前命中文件 |
+| `Ctrl + K` | 打开动作菜单（打开 / 预览 / 复制 / 定位 / 移至回收站等） |
+| `Ctrl + Enter` | 无损移交当前搜索条件至主窗口查看全部结果 |
+| `Esc` | 关闭动作菜单或收起快速搜索浮窗 |
 
 ---
 
-## 环境要求与构建
+## 🛠️ 构建与验证
 
-### 1. 环境准备
-- **DevEco Studio**（HarmonyOS SDK `26.0.0` 及以上，包含 Native SDK）
-- **Rust 工具链**（`rustc >= 1.88`）与 [`ohrs`](https://ohos.rs/)（仅在修改 `native/src/` 后重编 `.so` 时需要）
-- **Node.js ≥ 22.18（或 ≥ 23.6；已验证 v24.14.0）**：`domain-guard` / `verify-all.mjs` / `contract-check.mjs` 直接使用 `import.meta.dirname` 与 Node 原生 TypeScript 类型擦除（`import './x.ts'`）；Node 22.6–22.17 与 23.0–23.5 需额外加 `--experimental-strip-types`。
+### 环境要求
+- **DevEco Studio**（HarmonyOS SDK `26.0.0` 及以上，含 Native SDK）
+- **Node.js ≥ 22.18**（或 ≥ 23.6，用于运行领域层单测与契约门禁）
+- **Rust ≥ 1.88** + [`ohrs`](https://ohos.rs/)（仅在修改 `native/src/` 后重新编译 `.so` 时需要）
 
-### 2. 直接运行 ArkTS 工程
-仓库已预置编译好的 `arm64-v8a` 与 `x86_64` 引擎产物（`entry/libs/`）：
-1. 使用 DevEco Studio 打开工程根目录；
-2. 配置本机自动签名（不会提交到仓库，已由 `.gitignore` 忽略 `.sign/`）；
-3. 连接 HarmonyOS PC 真机或 2in1 模拟器，直接点击 **Run** 即可。
+### 快速运行
+仓库已预置编译好的 `arm64-v8a` 与 `x86_64` 原生引擎产物（`entry/libs/`）：
+1. 克隆仓库并用 DevEco Studio 打开 `fileSearch_ohos` 目录；
+2. 配置本机自动签名（`.sign/` 已加入 `.gitignore`，不会入库）；
+3. 连接 HarmonyOS PC 真机或 2in1 模拟器，点击 **Run** 即可运行。
 
-### 3. 修改 Rust 引擎后重新编译 `.so`
-> 注意：Hvigor 默认不会自动触发 Rust 编译。改动 `native/src/` 后需先重编 `.so`，再由 DevEco Studio / Hvigor 打包。
-
-```bash
-# 在 native/ 目录下执行（自动探测 DevEco Studio Native SDK）
-cd native
-bash build-ohos.sh
-```
-
-命令行打包 HAP：
-```bash
-hvigorw assembleHap --mode module -p product=default --no-daemon
-```
-
-全量验证门禁（依次执行 Rust 单测、`cargo check --lib` 项目零 warning、`.so` 新鲜度、`domain-guard`、N-API 契约检查及负向自测、HAP 构建与 `ohosTest` 测试目标编译）：
-```bash
-bash tools/verify-all.sh            # 改了 native/src/ 时追加 --native 重编两个 ABI
-node tools/verify-all.mjs --native  # 等效 Node 入口（Git Bash 管道异常时使用）
-```
-
-> Windows 实测环境提示：若 `hvigorw` 报 `ENOENT ... \.hvigor\project_caches\...\@ohos\hvigor\bin\hvigor.js`，可将环境变量 `HVIGOR_USER_HOME` 指向工作区内的专用缓存目录（例如 `D:\Harmony\file-search\.tmp\hvigor-home`）后重跑 `node tools/verify-all.mjs`（Node 校验器会继承该环境变量）。本机以此方式跑通全量门禁：Rust 170 passed / 1 ignored、host 与 OHOS release 均 0 project warning、`.so` 新鲜、N-API 契约一致、domain-guard 217/217、HAP `BUILD SUCCESSFUL`。
-
----
-
-## 测试
+### 验证与打包命令
 
 ```bash
-# 1. Rust 引擎单元测试（171 项：170 passed / 0 failed / 1 ignored；ignored 需真实 hmdfs 目录）
-cargo test --manifest-path native/Cargo.toml
+# 全量验证门禁（Rust 单测 + 0 warning + .so 新鲜度 + domain-guard + N-API 契约 + HAP / ohosTest 编译）
+node tools/verify-all.mjs
 
-# 2. ArkTS domain 层纯逻辑护栏测试（217 个用例；含 domain 纯净性 + 种子/用例注册覆盖完整性）
-node tools/domain-guard/run.mjs
-
-# 3. N-API 静态契约检查（Rust ↔ 手写 d.ts ↔ 生成 d.ts ↔ SearchEngineBridge）
-node tools/contract-check.mjs
-node tools/contract-check.selftest.mjs  # 负向自测：返回类型 / 实参顺序 / 裸 #[napi] 变异必须被拒绝
-
-# 4. 全量门禁（Rust 单测 / cargo check 零 warning / .so 新鲜度 / domain-guard / 契约 / HAP）
+# 修改了 native/src/ 时，先交叉编译 arm64-v8a + x86_64 原生库再跑全量门禁
 node tools/verify-all.mjs --native
+
+# 单独运行各项测试
+cargo test --manifest-path native/Cargo.toml   # Rust 引擎单元测试
+node tools/domain-guard/run.mjs                # ArkTS 领域层纯逻辑护栏测试
+node tools/contract-check.mjs                  # N-API 四向契约静态检查
 ```
 
-> 说明：`entry/src/ohosTest/ets/test/Ability.test.ets` 由 `verify-all` 的 `ohosTest` 目标编译（防止测试与生产 API 失配），实际执行仍需 DevEco Studio / 真机测试目标；`entry/src/test/LocalUnit.test.ets` 需用 DevEco Studio 的 Local Test 手动运行。自动化断言覆盖以 Rust 单测、domain-guard（217 例）、N-API 契约及负向自测、`.so` 双 ABI 构建/新鲜度与 HAP 构建为准。
+> Windows 提示：若本机默认 `hvigorw` 缓存报 `@ohos\hvigor\bin\hvigor.js` `ENOENT`，可设置环境变量 `HVIGOR_USER_HOME` 指向专用缓存目录后再执行 `node tools/verify-all.mjs`。
 
 ---
 
-## 架构文档
+## 🔒 隐私与权限承诺
 
-项目关键设计决策与演进脉络均记录在 [`docs/`](docs/) 中：
-- [`docs/GLOSSARY.md`](docs/GLOSSARY.md) — 核心术语与工程实现口径
-- [`docs/adr/ADR-001-directory-scope-and-permission.md`](docs/adr/ADR-001-directory-scope-and-permission.md) — 单次 Picker 持久化授权策略
-- [`docs/adr/ADR-002-directory-tree-and-blacklist.md`](docs/adr/ADR-002-directory-tree-and-blacklist.md) — 懒加载目录树与三态归一化
-- [`docs/adr/ADR-003-default-excludes-and-conflict.md`](docs/adr/ADR-003-default-excludes-and-conflict.md) — 默认排除名单与冲突规则
-- [`docs/adr/ADR-004-navigation-hds-and-v2.md`](docs/adr/ADR-004-navigation-hds-and-v2.md) — ArkUI V2 状态管理规范
-- [`docs/adr/ADR-005-result-identity-and-incremental-updates.md`](docs/adr/ADR-005-result-identity-and-incremental-updates.md) — 结果身份、Repeat 复用与两阶段扫描引擎
+- **纯本地、零网络、零遥测**：所有文件索引、检索、拼音解析、常用度记录与空间分析均在本地完成，不申请联网权限，不上传任何文件名、路径或文件内容。
+- **最小化权限**：仅使用持久化目录授权（`FILE_ACCESS_PERSIST`，仅访问你通过系统选择器明确授权的目录）与置顶快搜浮窗（`WINDOW_TOPMOST`），零受限 ACL 权限。
+- 详细说明请参阅 [PRIVACY.md](./PRIVACY.md)。
 
 ---
 
-## 版权与许可
+## 💬 反馈与支持
 
-`Copyright (c) 2026 wbx. All Rights Reserved.`
+如果你在使用中遇到任何问题、有好用的功能建议，或者发现可以继续压榨性能的地方，欢迎随时前往 GitHub 仓库交流：
 
-本项目当前处于早期打磨阶段，**暂未开放开源协议与二次开发授权**，仅供浏览、学习与交流。未经作者明确许可，请勿复制、修改、二次开发或重新分发本仓库代码及构建产物；后续版本稳定后将正式开放开源许可。
+- 🐛 **问题反馈 / 功能建议**：[提交 Issue](https://github.com/wbx1217/SnapFind/issues)
+- ⭐ **喜欢闪搜？** 欢迎给 [wbx1217/SnapFind](https://github.com/wbx1217/SnapFind) 点一颗 **Star**，这对独立开发者来说是最大的鼓励！
+
+---
+
+## 📄 开源协议
+
+本项目基于 [GNU General Public License v3.0 (GPL-3.0)](./LICENSE) 协议开源。你可以自由使用、学习与修改本项目代码；若你分发修改后的版本或衍生作品，请同样在 GPL-3.0 协议下开源。

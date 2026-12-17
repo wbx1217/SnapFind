@@ -27,11 +27,10 @@ pub fn hydrate_paths(store: &IndexStore, paths: &[String], gen: u64) -> (Vec<Hyd
         let Some(idx) = store.find_by_path(path.as_str()) else {
             continue;
         };
-        let cell = &store.metas[idx];
-        if cell.is_live_attempted(gen) {
-            let verified = cell.is_live_verified(gen);
-            let failed = cell.is_failed(gen);
-            let (size, mtime) = cell.load();
+        if store.metas.is_live_attempted(idx, gen) {
+            let verified = store.metas.is_live_verified(idx, gen);
+            let failed = store.metas.is_failed(idx, gen);
+            let (size, mtime) = store.metas.load(idx);
             out.push(Hydrated {
                 path: path.clone(),
                 size,
@@ -44,7 +43,7 @@ pub fn hydrate_paths(store: &IndexStore, paths: &[String], gen: u64) -> (Vec<Hyd
         }
         match read_meta_result(path.as_str()) {
             Ok((size, mtime)) => {
-                cell.store(size, mtime, gen);
+                store.metas.store(idx, size, mtime, gen);
                 mutated = true;
                 out.push(Hydrated {
                     path: path.clone(),
@@ -56,9 +55,9 @@ pub fn hydrate_paths(store: &IndexStore, paths: &[String], gen: u64) -> (Vec<Hyd
                 });
             }
             Err(err_kind) => {
-                cell.mark_failed(gen);
+                store.metas.mark_failed(idx, gen);
                 let not_found = err_kind == std::io::ErrorKind::NotFound;
-                let (size, mtime) = cell.load();
+                let (size, mtime) = store.metas.load(idx);
                 out.push(Hydrated {
                     path: path.clone(),
                     size,
@@ -110,8 +109,8 @@ mod tests {
         assert!(out[0].verified);
         assert!(!out[0].failed);
         assert_eq!(out[0].size, 5);
-        assert!(store.metas[0].is_verified(7));
-        assert!(!store.metas[0].is_verified(8));
+        assert!(store.metas.is_verified(0, 7));
+        assert!(!store.metas.is_verified(0, 8));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -129,7 +128,7 @@ mod tests {
         assert!(!out[0].verified);
         assert!(out[0].failed);
         assert_eq!(out[0].size, 1234);
-        assert_eq!(store.metas[0].load(), (1234, 999));
+        assert_eq!(store.metas.load(0), (1234, 999));
     }
 
     #[test]
@@ -167,8 +166,8 @@ mod tests {
         // 模拟增量剪枝继承自快照的旧元数据（size=3），本代 gen=5 下 is_verified=true 但 is_live_verified=false
         b.push_in_dir_inherited(d_id, "doc.txt", KIND_DOCUMENT, 3, 100, 5);
         let store = b.finish();
-        assert!(store.metas[0].is_verified(5));
-        assert!(!store.metas[0].is_live_verified(5));
+        assert!(store.metas.is_verified(0, 5));
+        assert!(!store.metas.is_live_verified(0, 5));
 
         // 视口水合必须对 inherited 条目做真实 stat 并升级为 live_verified
         let (out, mutated) = hydrate_paths(&store, std::slice::from_ref(&p), 5);
@@ -176,7 +175,7 @@ mod tests {
         assert_eq!(out.len(), 1);
         assert!(out[0].verified);
         assert_eq!(out[0].size, 10);
-        assert!(store.metas[0].is_live_verified(5));
+        assert!(store.metas.is_live_verified(0, 5));
 
         // 升级为 live_verified 后，同代二次水合应跳过 stat（mutated=false）
         let (out2, mutated2) = hydrate_paths(&store, std::slice::from_ref(&p), 5);

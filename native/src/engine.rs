@@ -238,6 +238,18 @@ impl SearchEngine {
             ScanMode::Incremental
         };
         let job_hash = snapshot::config_hash(&cfg.roots, &cfg.exclude_names, &cfg.exclude_paths);
+        // 若当前常驻索引已释放 `dir_metas` 匿名堆，增量扫描前按需从磁盘 `.meta` 读回目录时间戳供剪枝。
+        let prev_dir_metas = if mode == ScanMode::Incremental {
+            let prev = self.index.current_store();
+            if !prev.is_empty() && !prev.has_dir_metas() && prev.ro_id() != 0 {
+                Self::snapshot_path_from(&cfg.cache_dir)
+                    .and_then(|p| snapshot::load_dir_metas(&p, prev.ro_id(), prev.dir_count()))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let job = ScanJob::new(
             cfg.roots,
             cfg.exclude_names,
@@ -246,7 +258,8 @@ impl SearchEngine {
             gen,
         )
         .with_mode(mode)
-        .with_config_hash(job_hash);
+        .with_config_hash(job_hash)
+        .with_prev_dir_metas(prev_dir_metas);
         // 阶段 1 命名空间完成立刻裁剪扫描前旧 Overlay 并落一次盘；
         // 阶段 2 元数据校准完成再补落一次盘（force=true，确保真实 mtime/size 持久化）。
         let me_ns = Arc::clone(self);
@@ -379,8 +392,14 @@ impl SearchEngine {
         if cur_ver == 0 && self.index.is_empty() && saved_hash == 0 && hash == 0 {
             return false;
         }
+        let cur_store = self.index.current_store();
+        let need_meta_mmap = !self.index.snapshot().calibrating
+            && !cur_store.is_empty()
+            && !cur_store.is_meta_mapped();
         cur_ver != self.saved_persist_version.load(Ordering::Acquire)
             || hash != saved_hash
+            || cur_store.metas.has_patches()
+            || need_meta_mmap
     }
 
     /// 检查自上次成功落盘以来索引数据或（store 对应的）配置是否发生过变化。
@@ -459,43 +478,92 @@ impl SearchEngine {
         // 会认为 A 的条目满足 B 的 roots/excludes 而跳过 entry_allowed_by_config 过滤。
         // 此时以 A 的 hash 落盘（或按 unsaved 判断跳过）；B 的扫描提交后会把 store+hash
         // 原子切换为 B，下一次 flush 再写 B。
-        let (store, store_hash) = self.index.store_with_config_hash();
+        let (store, store_hash, meta_base_gen, calibrating) = self.index.store_for_snapshot();
         let live_hash = snapshot::config_hash(&cfg.roots, &cfg.exclude_names, &cfg.exclude_paths);
         let hash = if store_hash != 0 { store_hash } else { live_hash };
         if !self.has_unsaved_changes_for(hash) {
             return;
         }
+        let allow_meta_mmap = !calibrating;
+        let expected_write_seq = store.metas.write_seq();
         let started = std::time::Instant::now();
-        match snapshot::save_v4_ro_and_meta(&path, &store, hash, now as i64) {
-            Ok(maybe_mapped) => {
+        match snapshot::save_v5_ro_and_meta(
+            &path,
+            &store,
+            hash,
+            now as i64,
+            allow_meta_mmap,
+            meta_base_gen,
+        ) {
+            Ok(outcome) => {
                 self.saved_persist_version
                     .fetch_max(snap_ver, Ordering::AcqRel);
                 self.saved_config_hash.store(hash, Ordering::Release);
-                if let Some(mapped) = maybe_mapped {
+                if let Some(mapped) = outcome.swapped_store {
                     let entry_count = store.len();
-                    let new_ro_id = mapped.ro_id();
-                    let guard_ref = mapped.mmap_guard_cloned();
-                    let swapped = self.index.swap_mapped_store(&store.metas, mapped);
-                    // 显式先释放旧 Owned `Arc<IndexStore>`，避免继续持有旧堆内存。
-                    // P2-39：保存/热切换之后绝不再立刻 `trim_memory()`（MADV_DONTNEED），
-                    // 只保留显式后台/托盘闲置时由 `trim_memory()` 触发的回收。
+                    let new_ro_id = outcome.ro_id;
+                    let new_meta_id = outcome.meta_id;
+                    let ro_guard_ref = mapped.mmap_guard_cloned();
+                    let meta_guard_ref = mapped.metas.mmap_guard_cloned();
+                    let swapped = self.index.swap_mapped_store(
+                        &store.metas,
+                        expected_write_seq,
+                        meta_base_gen,
+                        mapped,
+                    );
+                    // 显式先释放旧 Owned `Arc<IndexStore>`，并通知内核回收刚校验/落盘 page-in 的
+                    // 只读 mmap 干净页（MADV_DONTNEED），使首次扫描落盘后 RSS 及时回落。
                     drop(store);
                     if swapped {
-                        snapshot::cleanup_stale_files(&path, new_ro_id);
-                    } else if let Some(g) = guard_ref {
-                        // 落盘期间已有更新一代提交：标记本次过期的 .ro 文件在释放后自动清理
+                        snapshot::cleanup_stale_files_keeping(&path, new_ro_id, new_meta_id);
+                        self.index.current_store().trim_memory();
+                    } else {
+                        // 落盘期间已有更新一代或并发水合提交：标记本次过期的 .ro/.meta 文件延迟清理
+                        if let Some(g) = ro_guard_ref {
+                            g.mark_delete_on_drop();
+                        }
+                        if let Some(g) = meta_guard_ref {
+                            g.mark_delete_on_drop();
+                        }
+                    }
+                    crate::log_info!(
+                        "snapshot v5 saved {} entries in {}ms (mapped_swap={}, meta_mmap={})",
+                        entry_count,
+                        started.elapsed().as_millis(),
+                        swapped,
+                        allow_meta_mmap
+                    );
+                } else if let Some(mapped_meta) = outcome.mapped_meta {
+                    let entry_count = store.len();
+                    let ro_id = outcome.ro_id;
+                    let meta_id = outcome.meta_id;
+                    let meta_guard_ref = mapped_meta.mmap_guard_cloned();
+                    let swapped = self.index.swap_mapped_meta(
+                        ro_id,
+                        meta_base_gen,
+                        &store.metas,
+                        expected_write_seq,
+                        mapped_meta,
+                        true,
+                    );
+                    drop(store);
+                    if swapped {
+                        snapshot::cleanup_stale_files_keeping(&path, ro_id, meta_id);
+                        self.index.current_store().trim_memory();
+                    } else if let Some(g) = meta_guard_ref {
                         g.mark_delete_on_drop();
                     }
                     crate::log_info!(
-                        "snapshot v4 saved {} entries in {}ms (mapped_swap={})",
+                        "snapshot v5 meta swapped {} entries in {}ms (swapped={})",
                         entry_count,
                         started.elapsed().as_millis(),
                         swapped
                     );
                 } else {
                     let entry_count = store.len();
+                    store.trim_memory();
                     crate::log_info!(
-                        "snapshot v4 meta saved {} entries in {}ms",
+                        "snapshot v5 meta saved {} entries in {}ms",
                         entry_count,
                         started.elapsed().as_millis()
                     );
@@ -505,8 +573,11 @@ impl SearchEngine {
         }
     }
 
-    /// 退后台/托盘闲置时通知内核回收只读 `mmap` 干净页，压低常驻 RSS。
+    /// 退后台/托盘闲置时清扫非必要运行期缓存（收窄命中集、空间分布聚合树），
+    /// 并通知内核回收只读 `mmap` 干净页，压低常驻 RSS。
     pub fn trim_memory(&self) {
+        *self.narrow_cache.lock() = None;
+        *self.treemap_cache.lock() = None;
         self.index.current_store().trim_memory();
     }
 
@@ -1895,6 +1966,146 @@ mod tests {
             .read()
             .added_entries()
             .any(|e| e.path.ends_with("new.txt")));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn trim_memory_clears_runtime_caches_and_preserves_search() {
+        use crate::file_kind::{KIND_ALL, KIND_DOCUMENT};
+        use crate::model::IndexBuilder;
+        use crate::query::{SortField, SortSpec};
+        use crate::query_parser::SearchMode;
+        use crate::treemap::Metric;
+
+        let engine = SearchEngine::new();
+        engine.config.write().roots = vec!["/root".to_string()];
+        let gen = engine.index.begin_generation();
+        let mut b = IndexBuilder::with_capacity(4);
+        b.push_path("/root/alpha.txt", KIND_DOCUMENT, 128, 1_700_000_000);
+        b.push_path("/root/beta.txt", KIND_DOCUMENT, 256, 1_700_000_001);
+        engine.index.commit_namespace(gen, b.finish(), true).unwrap();
+        engine.index.finish_calibration(gen, true);
+
+        let (before, _) = engine.search_with_mode(
+            "alpha",
+            KIND_ALL,
+            10,
+            SortSpec::new(SortField::Relevance, false),
+            &[],
+            SearchMode::Primary,
+            0,
+        );
+        assert_eq!(before.total_matched, 1);
+        assert!(engine.narrow_cache.lock().is_some());
+
+        let tm_before = engine.compute_treemap("", 800.0, 600.0, 3, Metric::Bytes);
+        assert_eq!(tm_before.total_files, 2);
+        assert!(engine.treemap_cache.lock().is_some());
+
+        engine.trim_memory();
+        assert!(engine.narrow_cache.lock().is_none(), "trim_memory must clear narrow_cache");
+        assert!(engine.treemap_cache.lock().is_none(), "trim_memory must clear treemap_cache");
+
+        // 清理缓存后，再次搜索与 Treemap 必须透明重建并返回一致结果。
+        let (after, _) = engine.search_with_mode(
+            "alpha",
+            KIND_ALL,
+            10,
+            SortSpec::new(SortField::Relevance, false),
+            &[],
+            SearchMode::Primary,
+            0,
+        );
+        assert_eq!(after.total_matched, 1);
+        assert_eq!(after.hits[0].path, "/root/alpha.txt");
+        let tm_after = engine.compute_treemap("", 800.0, 600.0, 3, Metric::Bytes);
+        assert_eq!(tm_after.total_files, 2);
+        assert_eq!(tm_after.total_bytes, tm_before.total_bytes);
+    }
+
+    #[test]
+    fn v5_calibration_swaps_to_mmap_meta_hydrates_and_persists_dir_metas() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target/test-tmp")
+            .join(format!("v5_e2e_{}", std::process::id()));
+        let cache = root.join("cache");
+        let docs = root.join("docs");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::create_dir_all(&docs).unwrap();
+        let f1 = docs.join("alpha.txt");
+        std::fs::write(&f1, b"hello").unwrap();
+
+        let engine = Arc::new(SearchEngine::new());
+        let docs_str = docs.to_string_lossy().into_owned();
+        let cache_str = cache.to_string_lossy().into_owned();
+        engine
+            .update_and_start_scan(vec![docs_str.clone()], vec![], vec![], Some(cache_str.clone()), true)
+            .unwrap();
+        // 等待扫描与阶段二校准完成
+        for _ in 0..200 {
+            let st = engine.index.snapshot();
+            if !st.scanning && !st.calibrating && st.count >= 1 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        engine.flush_snapshot_sync();
+
+        let st1 = engine.index.current_store();
+        assert!(st1.is_mapped(), ".ro must be mmapped after flush");
+        assert!(st1.is_meta_mapped(), ".meta must be mmapped after calibration flush");
+        assert!(!st1.has_dir_metas(), "dir_metas heap must be released after flush");
+        assert_eq!(st1.approx_heap_bytes(), 0, "resident anonymous heap must drop to 0");
+        let ro_id = st1.ro_id();
+        let snap_path = cache.join(snapshot::SNAPSHOT_FILE);
+        let dms_before = snapshot::load_dir_metas(&snap_path, ro_id, st1.dir_count())
+            .expect("dir_metas must be readable from disk .meta");
+        assert!(dms_before.iter().any(|&(m, _)| m != 0));
+        drop(st1);
+
+        // 在 Mapped 态下通过水合路径写入新元数据（覆盖热补丁层）
+        std::fs::write(&f1, b"hello world 12345").unwrap();
+        let idx = engine
+            .index
+            .current_store()
+            .find_by_path(&f1.to_string_lossy())
+            .unwrap();
+        let next_gen = engine.index.generation() + 1;
+        engine
+            .index
+            .current_store()
+            .metas
+            .store(idx, 17, 1_700_005_000, next_gen);
+        assert!(engine.index.current_store().metas.has_patches());
+        assert_eq!(engine.index.current_store().metas.load(idx), (17, 1_700_005_000));
+
+        // 再次 flushSnapshot：合并补丁落盘、清理旧 .meta、透传原有 dir_metas
+        engine.flush_snapshot_sync();
+        let st2 = engine.index.current_store();
+        assert!(st2.is_meta_mapped());
+        assert!(!st2.metas.has_patches(), "patches must be merged into new mapped .meta");
+        assert_eq!(st2.metas.load(idx), (17, 1_700_005_000));
+        let dms_after = snapshot::load_dir_metas(&snap_path, st2.ro_id(), st2.dir_count())
+            .expect("dir_metas must survive patch-merge rewrite");
+        assert_eq!(dms_after, dms_before);
+        drop(st2);
+
+        // 发起增量重扫（dir_metas 已从内存释放，需按需从磁盘读回）
+        engine
+            .update_and_start_scan(vec![docs_str], vec![], vec![], Some(cache_str), false)
+            .unwrap();
+        for _ in 0..200 {
+            let st = engine.index.snapshot();
+            if !st.scanning && !st.calibrating {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        let st3 = engine.index.current_store();
+        let idx3 = st3.find_by_path(&f1.to_string_lossy()).unwrap();
+        assert_eq!(st3.metas.load(idx3).0, 17);
 
         let _ = std::fs::remove_dir_all(&root);
     }

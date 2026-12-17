@@ -15,6 +15,54 @@ use std::collections::BinaryHeap;
 
 pub const CHUNK_SIZE: usize = 16_384;
 pub const MAX_NARROW_IDS: usize = 100_000;
+/// 仅当全部搜索词有效字符数 <= SHORT_TERM 时，采样判断唯一名第一遍是否划算。
+const SHORT_TERM: usize = 2;
+/// 采样唯一名数量上限（约 20 µs 级别）。
+const SAMPLE_NAMES: usize = 4096;
+/// 掩码通过率达到 BROAD_SHARE / BROAD_OF（50%）时跳过唯一名第一遍，改为直接逐条评估。
+const BROAD_SHARE: usize = 8;
+const BROAD_OF: usize = 16;
+
+#[cfg(test)]
+thread_local! {
+    /// 单测可强制开启/关闭唯一名第一遍，以验证两条路径在结果与排序上完全等价。
+    static FORCE_FIRST_PASS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// 采样判断「唯一名第一遍」是否划算：
+/// 当查询仅含 1~2 字符短词且大多数唯一名都能通过字符掩码时（如单字母 `a` / `e`），
+/// 跳过整池 `Dense` 表分配与第一遍遍历，改为在阶段二逐条直接求值，减少内存分配与耗时。
+fn first_pass_pays(store: &IndexStore, prepared: &[PreparedToken<'_>], unique_count: usize) -> bool {
+    #[cfg(test)]
+    if let Some(forced) = FORCE_FIRST_PASS.with(|c| c.get()) {
+        return forced;
+    }
+    if unique_count == 0 {
+        return false;
+    }
+    let all_short = prepared.iter().all(|pt| pt.raw.chars().count() <= SHORT_TERM);
+    if !all_short {
+        return true;
+    }
+    let step = (unique_count / SAMPLE_NAMES).max(1);
+    let mut sampled = 0usize;
+    let mut passed = 0usize;
+    let mut id = 0usize;
+    while id < unique_count && sampled < SAMPLE_NAMES {
+        let nid = id as u32;
+        let n_mask = store.unique_name_mask(nid);
+        let p_mask = store.unique_name_pinyin_mask(nid);
+        let may_match = prepared.iter().all(|pt| {
+            (n_mask & pt.mask) == pt.mask || (pt.can_pinyin && (p_mask & pt.mask) == pt.mask)
+        });
+        sampled += 1;
+        if may_match {
+            passed += 1;
+        }
+        id += step;
+    }
+    passed * BROAD_OF < sampled * BROAD_SHARE
+}
 
 /// 排序字段。数值编码跨 NAPI 边界，比字符串省心。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -225,7 +273,7 @@ impl<'a> TopK<'a> {
                 }
             }
             TopK::Mtime(heap) => {
-                let (_, mtime) = store.metas[idx].load();
+                let (_, mtime) = store.metas.load(idx);
                 let item = HeapEntry {
                     key: mtime,
                     idx,
@@ -241,7 +289,7 @@ impl<'a> TopK<'a> {
                 }
             }
             TopK::Size(heap) => {
-                let (size, _) = store.metas[idx].load();
+                let (size, _) = store.metas.load(idx);
                 let item = HeapEntry {
                     key: size,
                     idx,
@@ -367,10 +415,9 @@ fn pass_entry_filters(
         }
     }
     if size_range.is_some() || mtime_range.is_some() {
-        let meta = &store.metas[idx];
-        let (size, mtime) = meta.load();
+        let (size, mtime) = store.metas.load(idx);
         // 阶段二尚未校准且无有效快照值时，跳过区间误判，避免 0B/0s 污染结果。
-        if !meta.is_verified(gen) && size == 0 && mtime == 0 {
+        if !store.metas.is_verified(idx, gen) && size == 0 && mtime == 0 {
             return false;
         }
         if let Some((min_s, max_s)) = size_range {
@@ -795,13 +842,16 @@ pub fn search_with_options(
     enum NameMatchTable {
         Dense(Vec<NameMatchMeta>),
         Sparse(FxHashMap<u32, NameMatchMeta>),
+        /// 高频短词跳过唯一名第一遍：零中间表分配，在阶段二按需直接评估。
+        Direct,
     }
     impl NameMatchTable {
         #[inline]
-        fn get(&self, name_id: u32) -> NameMatchMeta {
+        fn get(&self, name_id: u32, eval: &impl Fn(u32) -> NameMatchMeta) -> NameMatchMeta {
             match self {
                 NameMatchTable::Dense(v) => v[name_id as usize],
                 NameMatchTable::Sparse(m) => m.get(&name_id).copied().unwrap_or_default(),
+                NameMatchTable::Direct => eval(name_id),
             }
         }
     }
@@ -822,6 +872,8 @@ pub fn search_with_options(
             chunk_start = chunk_end;
         }
         NameMatchTable::Sparse(map)
+    } else if !first_pass_pays(store, &prepared, unique_count) {
+        NameMatchTable::Direct
     } else if unique_count >= 64_000 {
         // 百万级索引（>= 64K 唯一名）：按分块并行评估唯一名，每块边界检查取消标志。
         let mut vec_matches = vec![NameMatchMeta::default(); unique_count];
@@ -926,7 +978,7 @@ pub fn search_with_options(
                     continue;
                 }
                 let entry = &store.entries[idx];
-                let nm = name_matches.get(entry.name_id);
+                let nm = name_matches.get(entry.name_id, &eval_name);
                 if !nm.matched {
                     continue;
                 }
@@ -989,7 +1041,7 @@ pub fn search_with_options(
                     continue;
                 }
                 let name_id = store.entries[idx].name_id;
-                if !name_matches.get(name_id).matched {
+                if !name_matches.get(name_id, &eval_name).matched {
                     continue;
                 }
                 if let Some(ov) = active_overlay {
@@ -1306,10 +1358,9 @@ fn match_overlay_name(
 #[inline]
 fn build_hit(store: &IndexStore, idx: usize, gen: u64, ranges: Vec<MatchRange>) -> SearchHit {
     // 读顺序与 MetaCell::store 配对：先 Acquire 读 gen，再读 size/mtime。
-    let meta = &store.metas[idx];
-    let verified = meta.is_verified(gen);
-    let failed = meta.is_failed(gen);
-    let (size, mtime) = meta.load();
+    let verified = store.metas.is_verified(idx, gen);
+    let failed = store.metas.is_failed(idx, gen);
+    let (size, mtime) = store.metas.load(idx);
     SearchHit {
         name: store.name(idx).to_string(),
         path: store.full_path(idx),
@@ -2355,6 +2406,71 @@ mod tests {
                 "SimilarOnly Top-K selection must use relevance for {spec:?}"
             );
             assert_eq!(top2.total_matched, 4);
+        }
+    }
+
+    #[test]
+    fn direct_scan_and_first_pass_produce_identical_results_for_short_queries() {
+        let mut b = IndexBuilder::with_capacity(64);
+        for i in 0..32 {
+            b.push_path(
+                &format!("/docs/alpha_{i:02}.txt"),
+                KIND_DOCUMENT,
+                100 + i as u64,
+                1_700_000_000 + i as i64,
+            );
+            b.push_path(
+                &format!("/notes/报告_{i:02}.docx"),
+                KIND_DOCUMENT,
+                200 + i as u64,
+                1_700_001_000 + i as i64,
+            );
+        }
+        b.push_path("/misc/beta.pdf", KIND_DOCUMENT, 50, 1_700_002_000);
+        let store = b.finish();
+
+        for q in ["a", "bg", "al", "报告", "a ext:txt"] {
+            for mode in [SearchMode::Primary, SearchMode::SimilarOnly] {
+                let run = |force_first: bool| {
+                    FORCE_FIRST_PASS.with(|c| c.set(Some(force_first)));
+                    let res = search_with_options(
+                        &store,
+                        0,
+                        &SearchOptions {
+                            query: q,
+                            type_mask: KIND_ALL,
+                            limit: 20,
+                            spec: SortSpec::new(SortField::Relevance, false),
+                            exts: &[],
+                            mode,
+                            now_sec: 1_700_003_000,
+                            utc_offset_sec: 0,
+                            rank_ctx: &RankContext::empty(),
+                            within: None,
+                            collect_matched: true,
+                            cancel: None,
+                            overlay: None,
+                        },
+                    );
+                    FORCE_FIRST_PASS.with(|c| c.set(None));
+                    res
+                };
+                let with_first = run(true);
+                let direct = run(false);
+                assert_eq!(with_first.total_matched, direct.total_matched, "q={q} mode={mode:?}");
+                assert_eq!(with_first.matched_ids, direct.matched_ids, "q={q} mode={mode:?}");
+                let p1: Vec<_> = with_first
+                    .hits
+                    .iter()
+                    .map(|h| (h.path.as_str(), h.ranges.iter().map(|r| (r.start, r.end)).collect::<Vec<_>>()))
+                    .collect();
+                let p2: Vec<_> = direct
+                    .hits
+                    .iter()
+                    .map(|h| (h.path.as_str(), h.ranges.iter().map(|r| (r.start, r.end)).collect::<Vec<_>>()))
+                    .collect();
+                assert_eq!(p1, p2, "q={q} mode={mode:?}");
+            }
         }
     }
 }

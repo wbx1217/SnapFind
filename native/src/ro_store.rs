@@ -18,6 +18,7 @@ use std::sync::Arc;
 pub unsafe trait Pod: Copy + 'static {}
 
 unsafe impl Pod for u32 {}
+unsafe impl Pod for u64 {}
 
 /// 只读 `mmap` 生命周期与延迟清理守卫。
 ///
@@ -148,6 +149,7 @@ impl Drop for MmapGuard {
 }
 
 /// 统一只读字节切片（支持 `Owned` 堆字节与 `Mapped` 零拷贝段）。
+#[derive(Clone)]
 pub enum RoBytes {
     Owned(Vec<u8>),
     Mapped {
@@ -205,6 +207,7 @@ impl Deref for RoBytes {
 }
 
 /// 统一只读定长 POD 切片（`Deref<Target = [T]>`，对所有现有索引与搜索调用零侵入）。
+#[derive(Clone)]
 pub enum RoSlice<T: Pod> {
     Owned(Vec<T>),
     Mapped {

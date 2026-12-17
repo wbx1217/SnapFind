@@ -368,9 +368,8 @@ export class DirectoryTreeViewModel {
   /**
    * 读取一层子目录。
    *
-   * 先让出一帧让「读取中」状态上屏，再调用同步 N-API `listSubdirs`（当前原生未提供异步导出，
-   * 真正读盘期间仍会占用 UI 线程——这是已知接口限制）；失败时不再伪装成空目录，
-   * 而是保留展开态、记录 loadErrorPath 供行内与顶部错误条显示并支持重试（P2-35）。
+   * 异步在后台线程读取一层子目录（`listSubdirsAsync`），不阻塞 UI 主线程；
+   * 失败时不再伪装成空目录，而是保留展开态、记录 loadErrorPath 供行内与顶部错误条显示并支持重试（P2-35）。
    */
   private async loadChildren(node: TreeNode): Promise<void> {
     if (this.disposed || this.isNodeLoading(node.path)) {
@@ -384,16 +383,7 @@ export class DirectoryTreeViewModel {
       this.loadErrorPath = '';
       this.loadErrorText = '';
     }
-    // 让出宏任务：先绘制展开箭头与“读取中”提示，不在点击当帧同步阻塞首帧。
-    await new Promise<void>((resolve: () => void) => {
-      setTimeout((): void => {
-        resolve();
-      }, 0);
-    });
-    if (this.disposed) {
-      return;
-    }
-    const result: DirListResult = DirectoryTreeRepository.listDirs(node.path, names);
+    const result: DirListResult = await DirectoryTreeRepository.listDirsAsync(node.path, names);
     this.loadingPaths = this.loadingPaths.filter((p: string) => p !== node.path);
     if (this.disposed) {
       return;

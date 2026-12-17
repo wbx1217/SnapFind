@@ -7,11 +7,14 @@
 //! `MmapGuard` 释放后自动清理，彻底杜绝半写损坏与 `SIGBUS`。
 
 use crate::model::{
-    join_dir_name, CompactEntry, DirMeta, IndexBuilder, IndexStore, MetaCell, UniqueName,
+    join_dir_name, CompactEntry, DirMeta, IndexBuilder, IndexStore, MetaCell, MetaStore,
+    UniqueName, META_FLAG_EVER_VERIFIED, META_FLAG_FAILED, META_FLAG_INHERITED,
+    META_FLAG_LIVE_VERIFIED,
 };
 use crate::ro_store::{pod_slice_as_bytes, MmapGuard, RoBytes, RoSlice};
+use parking_lot::RwLock;
 use std::fs::{self, File};
-use std::io::{self, BufWriter, Write};
+use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -20,16 +23,18 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// 历史 V3 快照文件名（升级时自动清理，不残留磁盘垃圾）。
 pub const SNAPSHOT_FILE: &str = "filesearch-index.snap";
 pub const MANIFEST_FILE: &str = "index.v4.manifest";
-const META_FILE: &str = "index.v4.meta";
+const LEGACY_META_FILE: &str = "index.v4.meta";
 const RO_PREFIX: &str = "index.v4.";
 const RO_SUFFIX: &str = ".ro";
+const META_SUFFIX: &str = ".meta";
 
 const RO_MAGIC: &[u8; 4] = b"FSR4";
 const RO_TRAILER_MAGIC: &[u8; 4] = b"4RSF";
-const META_MAGIC: &[u8; 4] = b"FSM4";
-const META_TRAILER_MAGIC: &[u8; 4] = b"4MSF";
-const MANIFEST_MAGIC: &[u8; 4] = b"FSF4";
+const META_MAGIC: &[u8; 4] = b"FSM5";
+const META_TRAILER_MAGIC: &[u8; 4] = b"5MSF";
+const MANIFEST_MAGIC: &[u8; 4] = b"FSF5";
 const FORMAT_VERSION: u32 = 4;
+const META_FORMAT_VERSION: u32 = 5;
 const ENDIAN_TAG: u32 = 0x0102_0304;
 const SECTION_COUNT: usize = 10;
 
@@ -38,8 +43,11 @@ const SECTION_COUNT: usize = 10;
 const RO_HEADER_LEN: usize = 48 + SECTION_COUNT * 16;
 /// Trailer: magic(4) + pad(4) + ro_id(8) + total_bytes(8) = 24B
 const RO_TRAILER_LEN: usize = 24;
-
-const FLAG_EVER_VERIFIED: u8 = 1 << 0;
+/// V5 `.meta` Header: magic(4) + ver(4) + endian(4) + pad(4) + ro_id(8) + meta_id(8)
+/// + saved_at_sec(8) + dir_count(4) + entry_count(4) + big_count(4) + pad2(4) = 56B（8B 对齐）
+const META_HEADER_LEN: usize = 56;
+/// V5 `.meta` Trailer: magic(4) + pad(4) + ro_id(8) + total_bytes(8) = 24B（8B 对齐）
+const META_TRAILER_LEN: usize = 24;
 
 static NEXT_RO_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -82,8 +90,8 @@ fn ro_path_for(cache_dir: &Path, ro_id: u64) -> PathBuf {
     cache_dir.join(format!("{RO_PREFIX}{ro_id}{RO_SUFFIX}"))
 }
 
-fn meta_path_for(cache_dir: &Path) -> PathBuf {
-    cache_dir.join(META_FILE)
+fn meta_path_for_id(cache_dir: &Path, ro_id: u64, meta_id: u64) -> PathBuf {
+    cache_dir.join(format!("{RO_PREFIX}{ro_id}.{meta_id}{META_SUFFIX}"))
 }
 
 fn manifest_path_for(cache_dir: &Path) -> PathBuf {
@@ -163,38 +171,106 @@ pub struct Loaded {
     pub config_matches: bool,
 }
 
-/// 写出只读命名空间 `.ro` 文件并返回零拷贝 `Mapped` `IndexStore`（共享原 `Arc<Vec<MetaCell>>` 不丢并发校准进度）。
-pub fn save_v4_ro_and_meta(
+/// 落盘结果：阶段一返回热切换 `.ro` 的 `swapped_store`；阶段二校准完毕可返回只读 `mapped_meta`。
+pub struct SaveOutcome {
+    pub swapped_store: Option<IndexStore>,
+    pub mapped_meta: Option<Arc<MetaStore>>,
+    pub ro_id: u64,
+    pub meta_id: u64,
+}
+
+/// 写出只读命名空间 `.ro` + V5 元数据 `.meta`（4B `u32` + 大文件溢出表）：
+/// - 当 `allow_meta_mmap == true`（校准已结束）时，同时只读映射新 `.meta` 返回 `mapped_meta`，
+///   供引擎热切换释放 `Mutable` 匿名堆与 `dir_metas`。
+pub fn save_v5_ro_and_meta(
     cache_dir: &Path,
     store: &IndexStore,
     config_hash: u64,
     saved_at_ms: i64,
-) -> io::Result<Option<IndexStore>> {
+    allow_meta_mmap: bool,
+    meta_base_gen: u64,
+) -> io::Result<SaveOutcome> {
     let saved_at_sec = saved_at_ms / 1000;
     let dir = cache_dir_from(cache_dir);
     if store.is_empty() {
         let _ = fs::remove_file(manifest_path_for(dir));
-        let _ = fs::remove_file(meta_path_for(dir));
-        cleanup_stale_files(dir, 0);
-        return Ok(None);
+        let _ = fs::remove_file(dir.join(LEGACY_META_FILE));
+        cleanup_stale_files_keeping(dir, 0, 0);
+        return Ok(SaveOutcome {
+            swapped_store: None,
+            mapped_meta: None,
+            ro_id: 0,
+            meta_id: 0,
+        });
     }
 
-    // 已经映射到有效 .ro 文件：仅轻量重写 .meta 侧车 + manifest，不重写 70MB 只读段。
+    // 若当前常驻索引已释放 `dir_metas`（如运行期水合后退后台重写 `.meta`），
+    // 从旧 `.meta` 按需读回原有目录时间戳透传写入，保证下次冷启动增量剪枝依然有效。
+    let fallback_dir_metas = if !store.has_dir_metas() && store.ro_id() != 0 {
+        load_dir_metas(dir, store.ro_id(), store.dir_count())
+    } else {
+        None
+    };
+
+    // 已经映射到有效 .ro 文件：仅轻量写新版本 .meta 侧车 + manifest，不重写只读段。
     if store.is_mapped() && store.ro_id() != 0 && ro_path_for(dir, store.ro_id()).exists() {
-        write_meta_file(&meta_path_for(dir), store, store.ro_id(), saved_at_sec)?;
-        write_manifest_file(&manifest_path_for(dir), store.ro_id(), config_hash)?;
-        return Ok(None);
+        let ro_id = store.ro_id();
+        let meta_id = alloc_ro_id();
+        let meta_path = meta_path_for_id(dir, ro_id, meta_id);
+        write_meta_file(
+            &meta_path,
+            store,
+            ro_id,
+            meta_id,
+            saved_at_sec,
+            meta_base_gen,
+            fallback_dir_metas.as_deref(),
+        )?;
+        write_manifest_file(&manifest_path_for(dir), ro_id, meta_id, config_hash)?;
+        let mapped_meta = if allow_meta_mmap {
+            open_and_validate_meta(&meta_path, ro_id, meta_id, store.dir_count(), store.len(), meta_base_gen)
+                .map(|(_, m)| Arc::new(m))
+        } else {
+            None
+        };
+        return Ok(SaveOutcome {
+            swapped_store: None,
+            mapped_meta,
+            ro_id,
+            meta_id,
+        });
     }
 
     let ro_id = alloc_ro_id();
+    let meta_id = alloc_ro_id();
     let ro_path = ro_path_for(dir, ro_id);
+    let meta_path = meta_path_for_id(dir, ro_id, meta_id);
     write_ro_file(&ro_path, store, ro_id, config_hash)?;
-    write_meta_file(&meta_path_for(dir), store, ro_id, saved_at_sec)?;
-    write_manifest_file(&manifest_path_for(dir), ro_id, config_hash)?;
+    write_meta_file(
+        &meta_path,
+        store,
+        ro_id,
+        meta_id,
+        saved_at_sec,
+        meta_base_gen,
+        fallback_dir_metas.as_deref(),
+    )?;
+    write_manifest_file(&manifest_path_for(dir), ro_id, meta_id, config_hash)?;
 
-    // 立即只读映射并与当前 `metas`/`dir_metas` 共享组装 `Mapped` 实例，释放 ~70MB Owned 堆内存。
-    let (dir_metas, metas) = store.share_metas();
-    let mapped = open_mapped_ro(
+    let mapped_meta = if allow_meta_mmap {
+        open_and_validate_meta(&meta_path, ro_id, meta_id, store.dir_count(), store.len(), meta_base_gen)
+            .map(|(_, m)| Arc::new(m))
+    } else {
+        None
+    };
+
+    // 立即只读映射 `.ro`；若校准未完则共享原 `metas`/`dir_metas`，若校准已完且映射成功可直接挂载只读 `mapped_meta`。
+    let (dir_metas, metas) = if let Some(ref mm) = mapped_meta {
+        (Arc::new(RwLock::new(None)), Arc::clone(mm))
+    } else {
+        store.share_metas()
+    };
+    let swapped_store = open_mapped_ro(
         ro_path,
         ro_id,
         dir_metas,
@@ -202,7 +278,23 @@ pub fn save_v4_ro_and_meta(
         saved_at_sec,
         store.config_matches_snapshot,
     );
-    Ok(mapped)
+    Ok(SaveOutcome {
+        swapped_store,
+        mapped_meta,
+        ro_id,
+        meta_id,
+    })
+}
+
+/// 兼容旧入口（仅单测使用）：写出 `.ro` + V5 `.meta` 并返回共享原 `metas` 的 `Mapped` 实例。
+#[cfg(test)]
+pub fn save_v4_ro_and_meta(
+    cache_dir: &Path,
+    store: &IndexStore,
+    config_hash: u64,
+    saved_at_ms: i64,
+) -> io::Result<Option<IndexStore>> {
+    Ok(save_v5_ro_and_meta(cache_dir, store, config_hash, saved_at_ms, false, 0)?.swapped_store)
 }
 
 /// 兼容旧 `save(snap_path, store, config_hash, saved_at_ms)` 入口（供单测调用）。
@@ -289,64 +381,162 @@ fn write_meta_file(
     meta_path: &Path,
     store: &IndexStore,
     ro_id: u64,
+    meta_id: u64,
     saved_at_sec: i64,
+    gen_for_flags: u64,
+    fallback_dir_metas: Option<&[(i64, i64)]>,
 ) -> io::Result<()> {
-    write_atomic_file(meta_path, |w| {
-        w.write_all(META_MAGIC)?;
-        w.write_all(&FORMAT_VERSION.to_le_bytes())?;
-        w.write_all(&ro_id.to_le_bytes())?;
-        w.write_all(&saved_at_sec.to_le_bytes())?;
-        w.write_all(&(store.dir_count() as u32).to_le_bytes())?;
-        w.write_all(&(store.len() as u32).to_le_bytes())?;
+    let entry_count = store.len();
+    let dir_count = store.dir_count();
+    let sizes_bytes = entry_count * 4;
+    let mtimes_bytes = entry_count * 4;
+    let flags_bytes = entry_count;
+    let dir_metas_bytes = dir_count * 16;
 
-        for d in 0..store.dir_count() {
-            let (dm, dc) = store.dir_meta(d as u32);
+    let pad_zeros = [0u8; 8];
+    write_atomic_file(meta_path, |w| {
+        // 先写 56B 占位 Header，单遍流式写出 sizes_u32 同时收集精确的 big_ids/big_sizes，
+        // 彻底消除两遍 load() 跨 u32::MAX 边界的并发竞态；写完后 seek(0) 回填真实 big_count。
+        let placeholder = [0u8; META_HEADER_LEN];
+        w.write_all(&placeholder)?;
+
+        let mut big_ids: Vec<u32> = Vec::new();
+        let mut big_sizes: Vec<u64> = Vec::new();
+        // 段 0: sizes_u32（单遍采样，与 big_ids/big_sizes 严格一致）
+        for i in 0..entry_count {
+            let (size, _) = store.metas.load(i);
+            let s32 = if size >= u64::from(u32::MAX) {
+                big_ids.push(i as u32);
+                big_sizes.push(size);
+                u32::MAX
+            } else {
+                size as u32
+            };
+            w.write_all(&s32.to_le_bytes())?;
+        }
+        w.write_all(&pad_zeros[..align8(sizes_bytes) - sizes_bytes])?;
+
+        // 段 1: mtimes_u32
+        for i in 0..entry_count {
+            let (_, mtime) = store.metas.load(i);
+            let m32 = if mtime <= 0 {
+                0u32
+            } else if mtime >= i64::from(u32::MAX) {
+                u32::MAX
+            } else {
+                mtime as u32
+            };
+            w.write_all(&m32.to_le_bytes())?;
+        }
+        w.write_all(&pad_zeros[..align8(mtimes_bytes) - mtimes_bytes])?;
+
+        // 段 2: flags_u8（精确区分 EVER_VERIFIED / FAILED / LIVE_VERIFIED / INHERITED）
+        for i in 0..entry_count {
+            let mut flags = 0u8;
+            if store.metas.is_ever_verified(i) {
+                flags |= META_FLAG_EVER_VERIFIED;
+            }
+            if gen_for_flags != 0 {
+                if store.metas.is_failed(i, gen_for_flags) {
+                    flags |= META_FLAG_FAILED;
+                } else if store.metas.is_live_verified(i, gen_for_flags) {
+                    flags |= META_FLAG_LIVE_VERIFIED;
+                } else if store.metas.is_verified(i, gen_for_flags) {
+                    flags |= META_FLAG_INHERITED;
+                }
+            }
+            w.write_all(&[flags])?;
+        }
+        w.write_all(&pad_zeros[..align8(flags_bytes) - flags_bytes])?;
+
+        let big_count = big_ids.len();
+        let big_ids_bytes = big_count * 4;
+        let big_sizes_bytes = big_count * 8;
+
+        // 段 3: big_ids
+        w.write_all(pod_slice_as_bytes(&big_ids))?;
+        w.write_all(&pad_zeros[..align8(big_ids_bytes) - big_ids_bytes])?;
+
+        // 段 4: big_sizes
+        w.write_all(pod_slice_as_bytes(&big_sizes))?;
+        w.write_all(&pad_zeros[..align8(big_sizes_bytes) - big_sizes_bytes])?;
+
+        // 段 5: dir_metas（放在文件尾部，常驻只读搜索期间不触碰其页面）
+        for d in 0..dir_count {
+            let (dm, dc) = if let Some(fb) = fallback_dir_metas {
+                fb.get(d).copied().unwrap_or((0, 0))
+            } else {
+                store.dir_meta(d as u32)
+            };
             w.write_all(&dm.to_le_bytes())?;
             w.write_all(&dc.to_le_bytes())?;
         }
-        for i in 0..store.len() {
-            let cell = &store.metas[i];
-            let (size, mtime) = cell.load();
-            let flags = if cell.is_ever_verified() {
-                FLAG_EVER_VERIFIED
-            } else {
-                0
-            };
-            w.write_all(&size.to_le_bytes())?;
-            w.write_all(&(mtime as u32).to_le_bytes())?;
-            w.write_all(&[flags])?;
-        }
+        w.write_all(&pad_zeros[..align8(dir_metas_bytes) - dir_metas_bytes])?;
+
+        let total_bytes = (META_HEADER_LEN
+            + align8(sizes_bytes)
+            + align8(mtimes_bytes)
+            + align8(flags_bytes)
+            + align8(big_ids_bytes)
+            + align8(big_sizes_bytes)
+            + align8(dir_metas_bytes)
+            + META_TRAILER_LEN) as u64;
+
+        // Trailer (24B)
         w.write_all(META_TRAILER_MAGIC)?;
+        w.write_all(&0u32.to_le_bytes())?;
         w.write_all(&ro_id.to_le_bytes())?;
+        w.write_all(&total_bytes.to_le_bytes())?;
+
+        // 回填真实 56B Header
+        w.seek(SeekFrom::Start(0))?;
+        w.write_all(META_MAGIC)?;
+        w.write_all(&META_FORMAT_VERSION.to_le_bytes())?;
+        w.write_all(&ENDIAN_TAG.to_le_bytes())?;
+        w.write_all(&0u32.to_le_bytes())?;
+        w.write_all(&ro_id.to_le_bytes())?;
+        w.write_all(&meta_id.to_le_bytes())?;
+        w.write_all(&saved_at_sec.to_le_bytes())?;
+        w.write_all(&(dir_count as u32).to_le_bytes())?;
+        w.write_all(&(entry_count as u32).to_le_bytes())?;
+        w.write_all(&(big_count as u32).to_le_bytes())?;
+        w.write_all(&0u32.to_le_bytes())?;
         Ok(())
     })
 }
 
-fn write_manifest_file(manifest_path: &Path, ro_id: u64, config_hash: u64) -> io::Result<()> {
+fn write_manifest_file(
+    manifest_path: &Path,
+    ro_id: u64,
+    meta_id: u64,
+    config_hash: u64,
+) -> io::Result<()> {
     write_atomic_file(manifest_path, |w| {
         w.write_all(MANIFEST_MAGIC)?;
-        w.write_all(&FORMAT_VERSION.to_le_bytes())?;
+        w.write_all(&META_FORMAT_VERSION.to_le_bytes())?;
         w.write_all(&ro_id.to_le_bytes())?;
+        w.write_all(&meta_id.to_le_bytes())?;
         w.write_all(&config_hash.to_le_bytes())?;
         Ok(())
     })
 }
 
-fn read_manifest(manifest_path: &Path) -> Option<(u64, u64)> {
+fn read_manifest(manifest_path: &Path) -> Option<(u64, u64, u64)> {
     let bytes = fs::read(manifest_path).ok()?;
-    if bytes.len() != 24 || &bytes[0..4] != MANIFEST_MAGIC {
+    if bytes.len() != 32 || &bytes[0..4] != MANIFEST_MAGIC {
         return None;
     }
     let ver = u32::from_le_bytes(bytes[4..8].try_into().ok()?);
-    if ver != FORMAT_VERSION {
+    if ver != META_FORMAT_VERSION {
         return None;
     }
     let ro_id = u64::from_le_bytes(bytes[8..16].try_into().ok()?);
-    let cfg_hash = u64::from_le_bytes(bytes[16..24].try_into().ok()?);
-    if ro_id == 0 {
+    let meta_id = u64::from_le_bytes(bytes[16..24].try_into().ok()?);
+    let cfg_hash = u64::from_le_bytes(bytes[24..32].try_into().ok()?);
+    if ro_id == 0 || meta_id == 0 {
         return None;
     }
-    Some((ro_id, cfg_hash))
+    Some((ro_id, meta_id, cfg_hash))
 }
 
 struct ValidatedRo {
@@ -677,13 +867,18 @@ fn open_and_validate_ro(ro_path: PathBuf, expected_ro_id: u64) -> Option<Validat
 fn open_mapped_ro(
     ro_path: PathBuf,
     ro_id: u64,
-    dir_metas: Arc<Vec<DirMeta>>,
-    metas: Arc<Vec<MetaCell>>,
+    dir_metas: Arc<RwLock<Option<Arc<Vec<DirMeta>>>>>,
+    metas: Arc<MetaStore>,
     saved_at_sec: i64,
     config_matches: bool,
 ) -> Option<IndexStore> {
     let v = open_and_validate_ro(ro_path, ro_id)?;
-    if dir_metas.len() != v.dir_count || metas.len() != v.entry_count {
+    if let Some(dm) = dir_metas.read().as_ref() {
+        if dm.len() != v.dir_count {
+            return None;
+        }
+    }
+    if metas.len() != v.entry_count {
         return None;
     }
     Some(IndexStore::from_mapped_v4(
@@ -706,80 +901,242 @@ fn open_mapped_ro(
     ))
 }
 
-fn read_meta_sidecar(
-    meta_path: &Path,
+struct MetaLayout {
+    saved_at_sec: i64,
+    sizes_off: usize,
+    sizes_bytes: usize,
+    mtimes_off: usize,
+    mtimes_bytes: usize,
+    flags_off: usize,
+    flags_bytes: usize,
+    big_ids_off: usize,
+    big_ids_bytes: usize,
+    big_sizes_off: usize,
+    big_sizes_bytes: usize,
+}
+
+fn parse_meta_header(
+    bytes: &[u8],
     expected_ro_id: u64,
+    expected_meta_id: Option<u64>,
     expected_dirs: usize,
     expected_entries: usize,
-) -> Option<(i64, Vec<DirMeta>, Vec<MetaCell>)> {
-    let bytes = fs::read(meta_path).ok()?;
-    let header_len = 32usize;
-    let trailer_len = 12usize;
-    let dir_bytes = expected_dirs.checked_mul(16)?;
-    let entry_bytes = expected_entries.checked_mul(13)?;
-    let total = header_len
-        .checked_add(dir_bytes)?
-        .checked_add(entry_bytes)?
-        .checked_add(trailer_len)?;
-    if bytes.len() != total || &bytes[0..4] != META_MAGIC {
+) -> Option<MetaLayout> {
+    if bytes.len() < META_HEADER_LEN + META_TRAILER_LEN || &bytes[0..4] != META_MAGIC {
         return None;
     }
     let ver = u32::from_le_bytes(bytes[4..8].try_into().ok()?);
-    let ro_id = u64::from_le_bytes(bytes[8..16].try_into().ok()?);
-    let saved_at_sec = i64::from_le_bytes(bytes[16..24].try_into().ok()?);
-    let dir_count = u32::from_le_bytes(bytes[24..28].try_into().ok()?) as usize;
-    let entry_count = u32::from_le_bytes(bytes[28..32].try_into().ok()?) as usize;
-    if ver != FORMAT_VERSION
+    let endian = u32::from_le_bytes(bytes[8..12].try_into().ok()?);
+    let ro_id = u64::from_le_bytes(bytes[16..24].try_into().ok()?);
+    let meta_id = u64::from_le_bytes(bytes[24..32].try_into().ok()?);
+    let saved_at_sec = i64::from_le_bytes(bytes[32..40].try_into().ok()?);
+    let dir_count = u32::from_le_bytes(bytes[40..44].try_into().ok()?) as usize;
+    let entry_count = u32::from_le_bytes(bytes[44..48].try_into().ok()?) as usize;
+    let big_count = u32::from_le_bytes(bytes[48..52].try_into().ok()?) as usize;
+    if ver != META_FORMAT_VERSION
+        || endian != ENDIAN_TAG
         || ro_id != expected_ro_id
+        || expected_meta_id.is_some_and(|id| meta_id != id)
         || dir_count != expected_dirs
         || entry_count != expected_entries
+        || big_count > entry_count
     {
         return None;
     }
-    let t_start = total - trailer_len;
-    if &bytes[t_start..t_start + 4] != META_TRAILER_MAGIC {
+
+    let sizes_bytes = entry_count.checked_mul(4)?;
+    let mtimes_bytes = entry_count.checked_mul(4)?;
+    let flags_bytes = entry_count;
+    let big_ids_bytes = big_count.checked_mul(4)?;
+    let big_sizes_bytes = big_count.checked_mul(8)?;
+    let dir_metas_bytes = dir_count.checked_mul(16)?;
+
+    let sizes_off = META_HEADER_LEN;
+    let mtimes_off = sizes_off.checked_add(align8(sizes_bytes))?;
+    let flags_off = mtimes_off.checked_add(align8(mtimes_bytes))?;
+    let big_ids_off = flags_off.checked_add(align8(flags_bytes))?;
+    let big_sizes_off = big_ids_off.checked_add(align8(big_ids_bytes))?;
+    let dir_metas_off = big_sizes_off.checked_add(align8(big_sizes_bytes))?;
+    let trailer_off = dir_metas_off.checked_add(align8(dir_metas_bytes))?;
+    let total_bytes = trailer_off.checked_add(META_TRAILER_LEN)?;
+
+    if bytes.len() != total_bytes {
         return None;
     }
-    let t_ro_id = u64::from_le_bytes(bytes[t_start + 4..t_start + 12].try_into().ok()?);
-    if t_ro_id != expected_ro_id {
+    if &bytes[trailer_off..trailer_off + 4] != META_TRAILER_MAGIC {
         return None;
     }
-
-    let mut cur = header_len;
-    let mut dir_metas = Vec::with_capacity(expected_dirs);
-    for _ in 0..expected_dirs {
-        let dm = i64::from_le_bytes(bytes[cur..cur + 8].try_into().ok()?);
-        let dc = i64::from_le_bytes(bytes[cur + 8..cur + 16].try_into().ok()?);
-        cur += 16;
-        dir_metas.push(DirMeta::new(dm, dc));
+    let t_ro_id = u64::from_le_bytes(bytes[trailer_off + 8..trailer_off + 16].try_into().ok()?);
+    let t_total = usize::try_from(u64::from_le_bytes(
+        bytes[trailer_off + 16..trailer_off + 24].try_into().ok()?,
+    ))
+    .ok()?;
+    if t_ro_id != expected_ro_id || t_total != total_bytes {
+        return None;
     }
-
-    let mut metas = Vec::with_capacity(expected_entries);
-    for _ in 0..expected_entries {
-        let size = u64::from_le_bytes(bytes[cur..cur + 8].try_into().ok()?);
-        let mtime = u32::from_le_bytes(bytes[cur + 8..cur + 12].try_into().ok()?);
-        let flags = bytes[cur + 12];
-        cur += 13;
-        metas.push(MetaCell::new_restored(
-            size,
-            i64::from(mtime),
-            (flags & FLAG_EVER_VERIFIED) != 0,
-        ));
-    }
-    Some((saved_at_sec, dir_metas, metas))
+    Some(MetaLayout {
+        saved_at_sec,
+        sizes_off,
+        sizes_bytes,
+        mtimes_off,
+        mtimes_bytes,
+        flags_off,
+        flags_bytes,
+        big_ids_off,
+        big_ids_bytes,
+        big_sizes_off,
+        big_sizes_bytes,
+    })
 }
 
-/// 清理历史 V3 快照、残留临时文件及非当前 `keep_ro_id` 的孤儿 `.ro` 文件。
-///
-/// 仅清理 SnapFind 自有命名空间：精确的旧版 `filesearch-index.snap`、`index.v4.*.ro`
-/// 孤儿文件、[`is_owned_temp_name`] 识别的 `index.v4.*` 临时文件，以及
-/// [`is_legacy_v3_temp_name`] 识别的 V3 残留临时文件 `filesearch-index.snap.*.tmp`。
-/// 共享 cacheDir 中任何无关的 `.tmp` 文件（如 `other.tmp`、`x.tmp.bak`）都保持不动。
-pub fn cleanup_stale_files(cache_dir: &Path, keep_ro_id: u64) {
+/// 打开并 O(N) 校验 V5 `.meta` 只读映射（0 匿名堆，不触碰尾部 `dir_metas` 页面）。
+fn open_and_validate_meta(
+    meta_path: &Path,
+    expected_ro_id: u64,
+    expected_meta_id: u64,
+    expected_dirs: usize,
+    expected_entries: usize,
+    base_gen: u64,
+) -> Option<(i64, MetaStore)> {
+    let guard = MmapGuard::open(meta_path.to_path_buf()).ok()?;
+    let bytes = guard.as_bytes();
+    let layout = parse_meta_header(
+        bytes,
+        expected_ro_id,
+        Some(expected_meta_id),
+        expected_dirs,
+        expected_entries,
+    )?;
+
+    let sizes = RoSlice::<u32>::from_mapped(Arc::clone(&guard), layout.sizes_off, layout.sizes_bytes)?;
+    let mtimes = RoSlice::<u32>::from_mapped(Arc::clone(&guard), layout.mtimes_off, layout.mtimes_bytes)?;
+    let flags = RoBytes::from_mapped(Arc::clone(&guard), layout.flags_off, layout.flags_bytes)?;
+    let big_ids = RoSlice::<u32>::from_mapped(Arc::clone(&guard), layout.big_ids_off, layout.big_ids_bytes)?;
+    let big_sizes = RoSlice::<u64>::from_mapped(Arc::clone(&guard), layout.big_sizes_off, layout.big_sizes_bytes)?;
+
+    if big_ids.len() != big_sizes.len() {
+        return None;
+    }
+    // 校验 big_ids 严格递增且均在界内，且每个溢出条目对应的 sizes_u32 必须为 u32::MAX 哨兵。
+    let mut prev_id: Option<u32> = None;
+    for &id in big_ids.as_slice() {
+        if id as usize >= expected_entries {
+            return None;
+        }
+        if prev_id.is_some_and(|p| id <= p) {
+            return None;
+        }
+        if sizes[id as usize] != u32::MAX {
+            return None;
+        }
+        prev_id = Some(id);
+    }
+    // 校验 sizes_u32 中所有 u32::MAX 哨兵条目个数与 big_ids 长度一致（确保无悬空哨兵）。
+    let sentinel_count = sizes.iter().filter(|&&s| s == u32::MAX).count();
+    if sentinel_count != big_ids.len() {
+        return None;
+    }
+
+    let meta_store = MetaStore::from_mapped(
+        guard,
+        sizes,
+        mtimes,
+        flags,
+        big_ids,
+        big_sizes,
+        base_gen,
+    );
+    Some((layout.saved_at_sec, meta_store))
+}
+
+/// 按需从磁盘 V5 `.meta` 文件尾部读取 `dir_metas`（供释放 `dir_metas` 后的下次增量扫描使用）。
+pub fn load_dir_metas(
+    snap_path: &Path,
+    expected_ro_id: u64,
+    expected_dirs: usize,
+) -> Option<Vec<(i64, i64)>> {
+    let dir = cache_dir_from(snap_path);
+    let (ro_id, meta_id, _) = read_manifest(&manifest_path_for(dir))?;
+    if ro_id != expected_ro_id {
+        return None;
+    }
+    let meta_path = meta_path_for_id(dir, ro_id, meta_id);
+    let mut file = File::open(&meta_path).ok()?;
+    let file_len = usize::try_from(file.metadata().ok()?.len()).ok()?;
+    if file_len < META_HEADER_LEN + META_TRAILER_LEN {
+        return None;
+    }
+    let mut hdr = [0u8; META_HEADER_LEN];
+    file.read_exact(&mut hdr).ok()?;
+    if &hdr[0..4] != META_MAGIC {
+        return None;
+    }
+    let ver = u32::from_le_bytes(hdr[4..8].try_into().ok()?);
+    let endian = u32::from_le_bytes(hdr[8..12].try_into().ok()?);
+    let h_ro_id = u64::from_le_bytes(hdr[16..24].try_into().ok()?);
+    let h_meta_id = u64::from_le_bytes(hdr[24..32].try_into().ok()?);
+    let dir_count = u32::from_le_bytes(hdr[40..44].try_into().ok()?) as usize;
+    let entry_count = u32::from_le_bytes(hdr[44..48].try_into().ok()?) as usize;
+    let big_count = u32::from_le_bytes(hdr[48..52].try_into().ok()?) as usize;
+    if ver != META_FORMAT_VERSION
+        || endian != ENDIAN_TAG
+        || h_ro_id != expected_ro_id
+        || h_meta_id != meta_id
+        || dir_count != expected_dirs
+        || big_count > entry_count
+    {
+        return None;
+    }
+    let dir_metas_off = META_HEADER_LEN
+        .checked_add(align8(entry_count.checked_mul(4)?))?
+        .checked_add(align8(entry_count.checked_mul(4)?))?
+        .checked_add(align8(entry_count))?
+        .checked_add(align8(big_count.checked_mul(4)?))?
+        .checked_add(align8(big_count.checked_mul(8)?))?;
+    let dir_metas_bytes = dir_count.checked_mul(16)?;
+    let trailer_off = dir_metas_off.checked_add(align8(dir_metas_bytes))?;
+    let total_bytes = trailer_off.checked_add(META_TRAILER_LEN)?;
+    if file_len != total_bytes {
+        return None;
+    }
+
+    // 校验尾部 Trailer
+    let mut tr = [0u8; META_TRAILER_LEN];
+    file.seek(SeekFrom::Start(trailer_off as u64)).ok()?;
+    file.read_exact(&mut tr).ok()?;
+    if &tr[0..4] != META_TRAILER_MAGIC {
+        return None;
+    }
+    let t_ro_id = u64::from_le_bytes(tr[8..16].try_into().ok()?);
+    let t_total = usize::try_from(u64::from_le_bytes(tr[16..24].try_into().ok()?)).ok()?;
+    if t_ro_id != expected_ro_id || t_total != total_bytes {
+        return None;
+    }
+
+    let mut raw = vec![0u8; dir_metas_bytes];
+    file.seek(SeekFrom::Start(dir_metas_off as u64)).ok()?;
+    file.read_exact(&mut raw).ok()?;
+    let mut out = Vec::with_capacity(dir_count);
+    for chunk in raw.chunks_exact(16) {
+        let dm = i64::from_le_bytes(chunk[0..8].try_into().ok()?);
+        let dc = i64::from_le_bytes(chunk[8..16].try_into().ok()?);
+        out.push((dm, dc));
+    }
+    Some(out)
+}
+
+/// 清理历史 V3/V4 快照、残留临时文件及非当前 `(keep_ro_id, keep_meta_id)` 的孤儿 `.ro`/`.meta` 文件。
+pub fn cleanup_stale_files_keeping(cache_dir: &Path, keep_ro_id: u64, keep_meta_id: u64) {
     let dir = cache_dir_from(cache_dir);
     let _ = fs::remove_file(dir.join(SNAPSHOT_FILE));
-    let keep_name = if keep_ro_id != 0 {
+    let _ = fs::remove_file(dir.join(LEGACY_META_FILE));
+    let keep_ro_name = if keep_ro_id != 0 {
         Some(format!("{RO_PREFIX}{keep_ro_id}{RO_SUFFIX}"))
+    } else {
+        None
+    };
+    let keep_meta_name = if keep_ro_id != 0 && keep_meta_id != 0 {
+        Some(format!("{RO_PREFIX}{keep_ro_id}.{keep_meta_id}{META_SUFFIX}"))
     } else {
         None
     };
@@ -801,23 +1158,43 @@ pub fn cleanup_stale_files(cache_dir: &Path, keep_ro_id: u64) {
         let orphan_ro = name_str.starts_with(RO_PREFIX)
             && name_str.ends_with(RO_SUFFIX)
             && name_str.len() > RO_PREFIX.len() + RO_SUFFIX.len()
-            && keep_name.as_deref() != Some(name_str);
-        if orphan_ro || is_owned_temp_name(name_str) || is_legacy_v3_temp_name(name_str) {
+            && keep_ro_name.as_deref() != Some(name_str);
+        let orphan_meta = name_str.starts_with(RO_PREFIX)
+            && name_str.ends_with(META_SUFFIX)
+            && name_str.len() > RO_PREFIX.len() + META_SUFFIX.len()
+            && keep_meta_name.as_deref() != Some(name_str);
+        if orphan_ro || orphan_meta || is_owned_temp_name(name_str) || is_legacy_v3_temp_name(name_str) {
             let _ = fs::remove_file(entry.path());
         }
     }
 }
 
-pub fn cleanup_stale_temps(snap_path: &Path) {
-    let dir = cache_dir_from(snap_path);
-    let keep = read_manifest(&manifest_path_for(dir))
-        .map(|(id, _)| id)
-        .unwrap_or(0);
-    cleanup_stale_files(dir, keep);
+/// 兼容旧签名（仅单测使用）：保留当前 `keep_ro_id` 以及 manifest 指向的活跃 `.meta`（若匹配）。
+#[cfg(test)]
+pub fn cleanup_stale_files(cache_dir: &Path, keep_ro_id: u64) {
+    let dir = cache_dir_from(cache_dir);
+    let keep_meta_id = if keep_ro_id != 0 {
+        read_manifest(&manifest_path_for(dir))
+            .filter(|(r, _, _)| *r == keep_ro_id)
+            .map(|(_, m, _)| m)
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    cleanup_stale_files_keeping(dir, keep_ro_id, keep_meta_id);
 }
 
-/// 加载 V4 零拷贝 `mmap` 索引。
-/// - 配置指纹匹配：零拷贝映射 `.ro`（< 5ms），加载 `.meta` 侧车（缺失时优雅降级为空元数据，仍立即可搜）。
+pub fn cleanup_stale_temps(snap_path: &Path) {
+    let dir = cache_dir_from(snap_path);
+    let (keep_ro, keep_meta) = read_manifest(&manifest_path_for(dir))
+        .map(|(r, m, _)| (r, m))
+        .unwrap_or((0, 0));
+    cleanup_stale_files_keeping(dir, keep_ro, keep_meta);
+}
+
+/// 加载 V4/V5 零拷贝 `mmap` 索引：
+/// - 配置指纹匹配：零拷贝映射 `.ro` + 只读映射 V5 `.meta`（0 匿名堆，缺失时优雅降级为空元数据，仍立即可搜），
+///   并按需读取 `dir_metas` 供冷启动后的首轮增量扫描剪枝（校准落盘后再释放）。
 /// - 配置指纹不匹配：按 `allow_on_mismatch` 过滤重建 `Owned` 索引。
 pub fn load_filtered<F>(
     path: &Path,
@@ -828,16 +1205,26 @@ where
     F: FnMut(&str) -> bool,
 {
     let dir = cache_dir_from(path);
-    let (ro_id, manifest_hash) = read_manifest(&manifest_path_for(dir))?;
+    let (ro_id, meta_id, manifest_hash) = read_manifest(&manifest_path_for(dir))?;
     let v = open_and_validate_ro(ro_path_for(dir, ro_id), ro_id)?;
+    let meta_path = meta_path_for_id(dir, ro_id, meta_id);
 
     let (saved_at_sec, dir_metas, metas) =
-        match read_meta_sidecar(&meta_path_for(dir), ro_id, v.dir_count, v.entry_count) {
-            Some(m) => m,
+        match open_and_validate_meta(&meta_path, ro_id, meta_id, v.dir_count, v.entry_count, 0) {
+            Some((ts, mapped_meta)) => {
+                let dms: Vec<DirMeta> = load_dir_metas(dir, ro_id, v.dir_count)
+                    .map(|pairs| pairs.into_iter().map(|(m, c)| DirMeta::new(m, c)).collect())
+                    .unwrap_or_else(|| (0..v.dir_count).map(|_| DirMeta::new(0, 0)).collect());
+                (ts, Arc::new(RwLock::new(Some(Arc::new(dms)))), Arc::new(mapped_meta))
+            }
             None => (
                 0,
-                (0..v.dir_count).map(|_| DirMeta::new(0, 0)).collect(),
-                (0..v.entry_count).map(|_| MetaCell::new(0, 0)).collect(),
+                Arc::new(RwLock::new(Some(Arc::new(
+                    (0..v.dir_count).map(|_| DirMeta::new(0, 0)).collect(),
+                )))),
+                Arc::new(MetaStore::from_mutable(
+                    (0..v.entry_count).map(|_| MetaCell::new(0, 0)).collect(),
+                )),
             ),
         };
 
@@ -855,8 +1242,8 @@ where
         v.orig_arena,
         v.pinyin_arena,
         v.entries,
-        Arc::new(dir_metas),
-        Arc::new(metas),
+        dir_metas,
+        metas,
         saved_at_sec,
         config_matches,
     );
@@ -887,15 +1274,14 @@ where
                 builder.set_dir_meta(id, dm, dc);
                 id
             });
-            let cell = &mapped_store.metas[idx];
-            let (size, mtime) = cell.load();
+            let (size, mtime) = mapped_store.metas.load(idx);
             builder.push_in_dir_restored(
                 pid,
                 name,
                 mapped_store.kind(idx),
                 size,
                 mtime,
-                cell.is_ever_verified(),
+                mapped_store.metas.is_ever_verified(idx),
             );
         }
     }
@@ -992,13 +1378,14 @@ mod tests {
         );
 
         // 并发校准写回验证：修改 owned.metas 应立即可见于 swapped.metas（共享同一 Arc）
-        owned.metas[0].store(9999, 1700_001_000, 3);
-        assert_eq!(swapped.metas[0].load(), (9999, 1700_001_000));
+        owned.metas.store(0, 9999, 1700_001_000, 3);
+        assert_eq!(swapped.metas.load(0), (9999, 1700_001_000));
 
         // 冷启动重新映射验证
-        let loaded = load(&dir, cfg).expect("V4 加载必须成功");
+        let loaded = load(&dir, cfg).expect("V5 加载必须成功");
         assert!(loaded.config_matches);
         assert!(loaded.store.is_mapped());
+        assert!(loaded.store.is_meta_mapped());
         assert_eq!(loaded.store.len(), 4);
         assert_eq!(loaded.store.dir_count(), 2);
         assert_eq!(
@@ -1009,8 +1396,8 @@ mod tests {
             .store
             .find_by_path("/storage/Users/currentUser/Documents/年度报告.pdf")
             .expect("必须按路径找到中文文件");
-        assert_eq!(loaded.store.metas[idx].load(), (4096, 1700_000_050));
-        assert!(loaded.store.metas[idx].is_ever_verified());
+        assert_eq!(loaded.store.metas.load(idx), (4096, 1700_000_050));
+        assert!(loaded.store.metas.is_ever_verified(idx));
         assert_eq!(loaded.store.dir_meta(d1), (1700_000_100, 1700_000_200));
 
         let _ = fs::remove_dir_all(&dir);
@@ -1030,10 +1417,11 @@ mod tests {
         drop(swapped);
 
         // 1. 删除 .meta 侧车：仍应零拷贝加载 .ro，仅元数据归零
-        fs::remove_file(meta_path_for(&dir)).unwrap();
+        let (_, meta_id, _) = read_manifest(&manifest_path_for(&dir)).unwrap();
+        fs::remove_file(meta_path_for_id(&dir, ro_id, meta_id)).unwrap();
         let loaded = load(&dir, cfg).expect("缺失 .meta 时仍应复用 .ro 立即可搜");
         assert_eq!(loaded.store.len(), 1);
-        assert_eq!(loaded.store.metas[0].load(), (0, 0));
+        assert_eq!(loaded.store.metas.load(0), (0, 0));
         drop(loaded);
 
         // 2. 截断 .ro 文件：安全返回 None，绝不 panic
@@ -1493,6 +1881,81 @@ mod tests {
         for name in unrelated {
             assert!(dir.join(name).exists(), "unrelated {name} must survive cleanup(0)");
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v5_meta_mmap_big_sizes_zero_heap_and_corruption_safety() {
+        let dir = tmp_dir("v5_big_meta");
+        let mut b = IndexBuilder::with_capacity(8);
+        let d0 = b.intern_dir("/big");
+        b.set_dir_meta(d0, 1_700_000_111, 1_700_000_222);
+        let s_small = 1024u64;
+        let s_below = u64::from(u32::MAX - 1);
+        let s_exact = u64::from(u32::MAX);
+        let s_5g = 5u64 * 1024 * 1024 * 1024 + 123;
+        let s_12g = 12u64 * 1024 * 1024 * 1024 + 456;
+        b.push_in_dir_restored(d0, "a_small.bin", KIND_DOCUMENT, s_small, 1001, true);
+        b.push_in_dir_restored(d0, "b_below.bin", KIND_DOCUMENT, s_below, 1002, true);
+        b.push_in_dir_restored(d0, "c_exact.bin", KIND_DOCUMENT, s_exact, 1003, true);
+        b.push_in_dir_restored(d0, "d_5g.iso", KIND_DOCUMENT, s_5g, 1004, true);
+        b.push_in_dir_restored(d0, "e_12g.mkv", KIND_DOCUMENT, s_12g, 1005, false);
+        let owned = b.finish();
+        let cfg = config_hash(&["/big".into()], &[], &[]);
+
+        // 校准完成后落盘：.ro 与 .meta 同时只读 mmap，且 dir_metas 释放 -> 匿名堆严格为 0！
+        let out = save_v5_ro_and_meta(&dir, &owned, cfg, 1_700_000_999_000, true, 7).unwrap();
+        let swapped = out.swapped_store.expect("必须返回零拷贝 Mapped IndexStore");
+        assert!(swapped.is_mapped());
+        assert!(swapped.is_meta_mapped());
+        assert!(!swapped.has_dir_metas());
+        assert_eq!(swapped.approx_heap_bytes(), 0, "全量 mmap 常驻匿名堆必须为 0");
+
+        let check_store = |st: &IndexStore| {
+            let cases = [
+                ("/big/a_small.bin", s_small, 1001, true),
+                ("/big/b_below.bin", s_below, 1002, true),
+                ("/big/c_exact.bin", s_exact, 1003, true),
+                ("/big/d_5g.iso", s_5g, 1004, true),
+                ("/big/e_12g.mkv", s_12g, 1005, false),
+            ];
+            for (p, exp_s, exp_m, exp_v) in cases {
+                let idx = st.find_by_path(p).expect("path must exist");
+                assert_eq!(st.metas.load(idx), (exp_s, exp_m), "size/mtime mismatch for {p}");
+                assert_eq!(st.metas.is_ever_verified(idx), exp_v, "verified mismatch for {p}");
+            }
+        };
+        check_store(&swapped);
+
+        // 按需从磁盘读回 dir_metas
+        let loaded_dms = load_dir_metas(&dir, out.ro_id, swapped.dir_count()).expect("dir_metas readable");
+        assert_eq!(loaded_dms, vec![(1_700_000_111, 1_700_000_222)]);
+
+        // 冷启动重新加载也应还原全部 64-bit 大小与 dir_metas
+        let loaded = load(&dir, cfg).expect("V5 cold load must succeed");
+        assert!(loaded.store.is_meta_mapped());
+        check_store(&loaded.store);
+        assert_eq!(loaded.store.dir_meta(d0), (1_700_000_111, 1_700_000_222));
+        drop(loaded);
+        drop(swapped);
+
+        // 破坏 .meta 文件（截断）：不得 panic，应安全降级复用 .ro 并归零元数据
+        let meta_p = meta_path_for_id(&dir, out.ro_id, out.meta_id);
+        let orig_bytes = fs::read(&meta_p).unwrap();
+        fs::write(&meta_p, &orig_bytes[..orig_bytes.len() - 4]).unwrap();
+        assert!(load_dir_metas(&dir, out.ro_id, 1).is_none());
+        let degraded = load(&dir, cfg).expect("损坏 .meta 应安全降级复用 .ro");
+        assert_eq!(degraded.store.len(), 5);
+        assert_eq!(degraded.store.metas.load(0), (0, 0));
+        drop(degraded);
+
+        // 篡改 sizes_u32 制造悬空 u32::MAX 哨兵：校验必须拒绝该 .meta
+        let mut tampered = orig_bytes.clone();
+        tampered[META_HEADER_LEN..META_HEADER_LEN + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        fs::write(&meta_p, &tampered).unwrap();
+        let degraded2 = load(&dir, cfg).expect("悬空哨兵 .meta 应被拒绝并降级");
+        assert!(!degraded2.store.is_meta_mapped());
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

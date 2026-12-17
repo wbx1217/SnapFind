@@ -1,8 +1,9 @@
 use crate::ro_store::{MmapGuard, Pod, RoBytes, RoSlice};
 use crate::pinyin::SpellingRef;
+use parking_lot::RwLock;
 use rustc_hash::FxHashMap;
 use std::cmp::Ordering as CmpOrdering;
-use std::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 
 /// 把 `u64` 扫描代压到 30 位非零整数，最高两位分别留给 failed 与 inherited 标记。
@@ -223,6 +224,393 @@ impl MetaCell {
     }
 }
 
+/// V5 `.meta` 只读映射标志位：条目曾被成功校验过。
+pub const META_FLAG_EVER_VERIFIED: u8 = 1 << 0;
+/// V5 `.meta` 只读映射标志位：条目本代 stat 失败。
+pub const META_FLAG_FAILED: u8 = 1 << 1;
+/// V5 `.meta` 只读映射标志位：条目在本代经真实磁盘 stat 确认（不含继承态）。
+pub const META_FLAG_LIVE_VERIFIED: u8 = 1 << 2;
+/// V5 `.meta` 只读映射标志位：条目在本代经目录剪枝可信继承（视口水合仍需实时升级）。
+pub const META_FLAG_INHERITED: u8 = 1 << 3;
+
+/// 运行期水合对只读 `Mapped` 元数据的轻量覆盖记录。
+#[derive(Clone, Copy, Debug)]
+struct PatchedMeta {
+    size: u64,
+    mtime: u32,
+    /// 与 `MetaCell` 状态位同口径：`[FAILED:1][INHERITED:1][GEN:22][0:8]`
+    state: u32,
+}
+
+/// V5 只读零拷贝元数据后端（4B `sizes_u32` + 有序大文件溢出表 + 4B `mtimes_u32` + 1B `flags`），
+/// 配合常态为空的 `MetaPatch` 运行期补丁层支持 `hydratePaths` 实时写回。
+struct MappedMeta {
+    guard: Arc<MmapGuard>,
+    sizes: RoSlice<u32>,
+    mtimes: RoSlice<u32>,
+    flags: RoBytes,
+    big_ids: RoSlice<u32>,
+    big_sizes: RoSlice<u64>,
+    /// 落盘校准完成时的代次（冷启动恢复为 0，热切换为校准完成代次）。
+    base_gen: u64,
+    /// 原子快路径标志：常态为 false，读路径零锁直达只读 mmap。
+    has_patch: AtomicBool,
+    patches: RwLock<FxHashMap<u32, PatchedMeta>>,
+}
+
+impl MappedMeta {
+    #[inline]
+    fn base_size(&self, idx: usize) -> u64 {
+        let raw = self.sizes.get(idx).copied().unwrap_or(0);
+        if raw != u32::MAX {
+            u64::from(raw)
+        } else {
+            let id = idx as u32;
+            match self.big_ids.binary_search(&id) {
+                Ok(pos) => self.big_sizes.get(pos).copied().unwrap_or(u64::from(u32::MAX)),
+                Err(_) => u64::from(u32::MAX),
+            }
+        }
+    }
+
+    #[inline]
+    fn base_mtime(&self, idx: usize) -> i64 {
+        i64::from(self.mtimes.get(idx).copied().unwrap_or(0))
+    }
+
+    #[inline]
+    fn base_flags(&self, idx: usize) -> u8 {
+        self.flags.get(idx).copied().unwrap_or(0)
+    }
+
+    #[inline]
+    fn get_patch(&self, idx: usize) -> Option<PatchedMeta> {
+        if !self.has_patch.load(Ordering::Acquire) {
+            return None;
+        }
+        self.patches.read().get(&(idx as u32)).copied()
+    }
+}
+
+enum MetaBackend {
+    Mutable(Vec<MetaCell>),
+    Mapped(MappedMeta),
+}
+
+/// 统一条目元数据双态存储：
+/// - 扫描与阶段二校准期为 `Mutable(Vec<MetaCell>)`（无锁并发写）；
+/// - 校准完成落盘或冷启动恢复后为 `Mapped(MappedMeta)`（0 匿名堆 + 仅存水合热补丁）。
+pub struct MetaStore {
+    backend: MetaBackend,
+    /// 单调写入序号：每次 `store` / `mark_failed` 递增，供 `swap_mapped_meta` 检测并发水合写入。
+    write_seq: AtomicU64,
+}
+
+impl MetaStore {
+    pub fn empty() -> Self {
+        Self {
+            backend: MetaBackend::Mutable(Vec::new()),
+            write_seq: AtomicU64::new(0),
+        }
+    }
+
+    pub fn from_mutable(mut cells: Vec<MetaCell>) -> Self {
+        cells.shrink_to_fit();
+        Self {
+            backend: MetaBackend::Mutable(cells),
+            write_seq: AtomicU64::new(0),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_mapped(
+        guard: Arc<MmapGuard>,
+        sizes: RoSlice<u32>,
+        mtimes: RoSlice<u32>,
+        flags: RoBytes,
+        big_ids: RoSlice<u32>,
+        big_sizes: RoSlice<u64>,
+        base_gen: u64,
+    ) -> Self {
+        Self {
+            backend: MetaBackend::Mapped(MappedMeta {
+                guard,
+                sizes,
+                mtimes,
+                flags,
+                big_ids,
+                big_sizes,
+                base_gen,
+                has_patch: AtomicBool::new(false),
+                patches: RwLock::new(FxHashMap::default()),
+            }),
+            write_seq: AtomicU64::new(0),
+        }
+    }
+
+    #[inline]
+    pub fn write_seq(&self) -> u64 {
+        self.write_seq.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        match &self.backend {
+            MetaBackend::Mutable(v) => v.len(),
+            MetaBackend::Mapped(m) => m.sizes.len(),
+        }
+    }
+
+    #[inline]
+    pub fn is_mapped(&self) -> bool {
+        matches!(self.backend, MetaBackend::Mapped(_))
+    }
+
+    #[inline]
+    pub(crate) fn mmap_guard_cloned(&self) -> Option<Arc<MmapGuard>> {
+        match &self.backend {
+            MetaBackend::Mutable(_) => None,
+            MetaBackend::Mapped(m) => Some(Arc::clone(&m.guard)),
+        }
+    }
+
+    #[inline]
+    pub fn has_patches(&self) -> bool {
+        match &self.backend {
+            MetaBackend::Mutable(_) => false,
+            MetaBackend::Mapped(m) => m.has_patch.load(Ordering::Acquire),
+        }
+    }
+
+    pub fn trim_memory(&self) {
+        if let MetaBackend::Mapped(m) = &self.backend {
+            m.guard.advise_dontneed();
+        }
+    }
+
+    #[cfg(test)]
+    pub fn heap_bytes(&self) -> usize {
+        match &self.backend {
+            MetaBackend::Mutable(v) => v.capacity() * std::mem::size_of::<MetaCell>(),
+            MetaBackend::Mapped(m) => {
+                if !m.has_patch.load(Ordering::Acquire) {
+                    0
+                } else {
+                    m.patches.read().capacity()
+                        * (std::mem::size_of::<u32>() + std::mem::size_of::<PatchedMeta>())
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub fn load(&self, idx: usize) -> (u64, i64) {
+        match &self.backend {
+            MetaBackend::Mutable(v) => v.get(idx).map_or((0, 0), MetaCell::load),
+            MetaBackend::Mapped(m) => {
+                if let Some(p) = m.get_patch(idx) {
+                    return (p.size, i64::from(p.mtime));
+                }
+                (m.base_size(idx), m.base_mtime(idx))
+            }
+        }
+    }
+
+    #[inline]
+    pub fn is_verified(&self, idx: usize, gen: u64) -> bool {
+        match &self.backend {
+            MetaBackend::Mutable(v) => v.get(idx).is_some_and(|c| c.is_verified(gen)),
+            MetaBackend::Mapped(m) => {
+                let g = pack_gen(gen);
+                if g == 0 {
+                    return false;
+                }
+                if let Some(p) = m.get_patch(idx) {
+                    return p.state == g || p.state == (g | INHERITED_BIT);
+                }
+                if m.base_gen != 0 && pack_gen(m.base_gen) == g {
+                    let f = m.base_flags(idx);
+                    return (f & (META_FLAG_LIVE_VERIFIED | META_FLAG_INHERITED)) != 0
+                        && (f & META_FLAG_FAILED) == 0;
+                }
+                false
+            }
+        }
+    }
+
+    #[inline]
+    pub fn is_live_verified(&self, idx: usize, gen: u64) -> bool {
+        match &self.backend {
+            MetaBackend::Mutable(v) => v.get(idx).is_some_and(|c| c.is_live_verified(gen)),
+            MetaBackend::Mapped(m) => {
+                let g = pack_gen(gen);
+                if g == 0 {
+                    return false;
+                }
+                if let Some(p) = m.get_patch(idx) {
+                    return p.state == g;
+                }
+                if m.base_gen != 0 && pack_gen(m.base_gen) == g {
+                    let f = m.base_flags(idx);
+                    return (f & META_FLAG_LIVE_VERIFIED) != 0 && (f & META_FLAG_FAILED) == 0;
+                }
+                false
+            }
+        }
+    }
+
+    #[inline]
+    pub fn is_ever_verified(&self, idx: usize) -> bool {
+        match &self.backend {
+            MetaBackend::Mutable(v) => v.get(idx).is_some_and(MetaCell::is_ever_verified),
+            MetaBackend::Mapped(m) => {
+                if let Some(p) = m.get_patch(idx) {
+                    return (p.state & FAILED_BIT) == 0
+                        && ((p.state & GEN_FIELD_MASK) != 0 || (p.state & INHERITED_BIT) != 0);
+                }
+                let f = m.base_flags(idx);
+                (f & META_FLAG_EVER_VERIFIED) != 0 && (f & META_FLAG_FAILED) == 0
+            }
+        }
+    }
+
+    #[inline]
+    pub fn is_failed(&self, idx: usize, gen: u64) -> bool {
+        match &self.backend {
+            MetaBackend::Mutable(v) => v.get(idx).is_some_and(|c| c.is_failed(gen)),
+            MetaBackend::Mapped(m) => {
+                let g = pack_gen(gen);
+                if g == 0 {
+                    return false;
+                }
+                if let Some(p) = m.get_patch(idx) {
+                    return p.state == (g | FAILED_BIT);
+                }
+                if m.base_gen != 0 && pack_gen(m.base_gen) == g {
+                    return (m.base_flags(idx) & META_FLAG_FAILED) != 0;
+                }
+                false
+            }
+        }
+    }
+
+    #[inline]
+    pub fn is_attempted(&self, idx: usize, gen: u64) -> bool {
+        match &self.backend {
+            MetaBackend::Mutable(v) => v.get(idx).is_some_and(|c| c.is_attempted(gen)),
+            MetaBackend::Mapped(m) => {
+                let g = pack_gen(gen);
+                if g == 0 {
+                    return false;
+                }
+                if let Some(p) = m.get_patch(idx) {
+                    return (p.state & GEN_FIELD_MASK) == g;
+                }
+                m.base_gen != 0
+                    && pack_gen(m.base_gen) == g
+                    && (m.base_flags(idx)
+                        & (META_FLAG_LIVE_VERIFIED | META_FLAG_INHERITED | META_FLAG_FAILED))
+                        != 0
+            }
+        }
+    }
+
+    #[inline]
+    pub fn is_live_attempted(&self, idx: usize, gen: u64) -> bool {
+        match &self.backend {
+            MetaBackend::Mutable(v) => v.get(idx).is_some_and(|c| c.is_live_attempted(gen)),
+            MetaBackend::Mapped(m) => {
+                let g = pack_gen(gen);
+                if g == 0 {
+                    return false;
+                }
+                if let Some(p) = m.get_patch(idx) {
+                    return p.state == g || p.state == (g | FAILED_BIT);
+                }
+                m.base_gen != 0
+                    && pack_gen(m.base_gen) == g
+                    && (m.base_flags(idx) & (META_FLAG_LIVE_VERIFIED | META_FLAG_FAILED)) != 0
+            }
+        }
+    }
+
+    #[inline]
+    pub fn store(&self, idx: usize, size: u64, mtime: i64, gen: u64) {
+        match &self.backend {
+            MetaBackend::Mutable(v) => {
+                if let Some(cell) = v.get(idx) {
+                    cell.store(size, mtime, gen);
+                    self.write_seq.fetch_add(1, Ordering::Release);
+                }
+            }
+            MetaBackend::Mapped(m) => {
+                if idx >= m.sizes.len() {
+                    return;
+                }
+                let mut patches = m.patches.write();
+                patches.insert(
+                    idx as u32,
+                    PatchedMeta {
+                        size,
+                        mtime: clamp_mtime_u32(mtime),
+                        state: pack_gen(gen),
+                    },
+                );
+                m.has_patch.store(true, Ordering::Release);
+                self.write_seq.fetch_add(1, Ordering::Release);
+            }
+        }
+    }
+
+    #[inline]
+    pub fn mark_failed(&self, idx: usize, gen: u64) {
+        match &self.backend {
+            MetaBackend::Mutable(v) => {
+                if let Some(cell) = v.get(idx) {
+                    cell.mark_failed(gen);
+                    self.write_seq.fetch_add(1, Ordering::Release);
+                }
+            }
+            MetaBackend::Mapped(m) => {
+                let g = pack_gen(gen);
+                if g == 0 || idx >= m.sizes.len() {
+                    return;
+                }
+                let mut patches = m.patches.write();
+                let (prev_size, prev_mtime) = if let Some(existing) = patches.get(&(idx as u32)) {
+                    if existing.state == g || (existing.state & GEN_FIELD_MASK) > g {
+                        return;
+                    }
+                    (existing.size, existing.mtime)
+                } else {
+                    if m.base_gen != 0 {
+                        let bg = pack_gen(m.base_gen);
+                        let bf = m.base_flags(idx);
+                        if bg > g
+                            || (bg == g
+                                && (bf & META_FLAG_LIVE_VERIFIED) != 0
+                                && (bf & META_FLAG_FAILED) == 0)
+                        {
+                            return;
+                        }
+                    }
+                    (m.base_size(idx), clamp_mtime_u32(m.base_mtime(idx)))
+                };
+                patches.insert(
+                    idx as u32,
+                    PatchedMeta {
+                        size: prev_size,
+                        mtime: prev_mtime,
+                        state: g | FAILED_BIT,
+                    },
+                );
+                m.has_patch.store(true, Ordering::Release);
+                self.write_seq.fetch_add(1, Ordering::Release);
+            }
+        }
+    }
+}
+
 /// 目录级原子时间戳（16 字节/目录）：供增量扫描 `plocate` 剪枝与 Snapshot V3 持久化。
 #[derive(Debug)]
 pub struct DirMeta {
@@ -379,8 +767,8 @@ pub struct IndexStore {
     dir_str_offsets: RoSlice<u32>,
     /// 按 `dir_path` 字典序排列的 `dir_id` 索引（4B/目录）。
     dir_sorted_ids: RoSlice<u32>,
-    /// 目录级原子时间戳 `(dir_mtime, dir_ctime)`，用 `Arc` 包装供 `Owned -> Mapped` 零拷贝热切换共享。
-    pub dir_metas: Arc<Vec<DirMeta>>,
+    /// 目录级原子时间戳 `(dir_mtime, dir_ctime)`，扫描/校准期持有，落盘完成后释放为 `None` 以省匿名堆。
+    dir_metas: Arc<RwLock<Option<Arc<Vec<DirMeta>>>>>,
     /// 若由快照恢复，记录落盘时刻（Unix 秒），供 `racy-git` 2 秒防竞争窗口判定。
     pub saved_at_sec: i64,
     /// 快照配置指纹是否与当前扫描配置一致（不一致时禁用目录剪枝）。
@@ -398,8 +786,8 @@ pub struct IndexStore {
     pinyin_arena: RoBytes,
     /// 紧凑条目数组（16B/条）。
     pub entries: RoSlice<CompactEntry>,
-    /// 对应的无锁元数据数组（16B/条），用 `Arc` 包装供 `Owned -> Mapped` 零拷贝热切换保留并发校准进度。
-    pub metas: Arc<Vec<MetaCell>>,
+    /// 对应的条目元数据双态存储（校准期为 `Mutable` 堆，落盘后热切换为 0 匿名堆 `Mapped` + `MetaPatch`）。
+    pub metas: Arc<MetaStore>,
 }
 
 fn build_dir_sorted_ids(dir_arena: &[u8], dir_str_offsets: &[u32]) -> Vec<u32> {
@@ -437,7 +825,7 @@ impl IndexStore {
             dir_arena: RoBytes::empty(),
             dir_str_offsets: RoSlice::from_vec(vec![0]),
             dir_sorted_ids: RoSlice::empty(),
-            dir_metas: Arc::new(Vec::new()),
+            dir_metas: Arc::new(RwLock::new(Some(Arc::new(Vec::new())))),
             saved_at_sec: 0,
             config_matches_snapshot: false,
             dir_offsets: RoSlice::from_vec(vec![0]),
@@ -447,7 +835,7 @@ impl IndexStore {
             orig_arena: RoBytes::empty(),
             pinyin_arena: RoBytes::empty(),
             entries: RoSlice::empty(),
-            metas: Arc::new(Vec::new()),
+            metas: Arc::new(MetaStore::empty()),
         }
     }
 
@@ -472,16 +860,57 @@ impl IndexStore {
         self.mmap_guard.as_ref()
     }
 
-    /// 托盘闲置/退后台时主动通知 OS 回收干净只读文件页。
+    /// 托盘闲置/退后台时主动通知 OS 回收只读 `.ro` 与 `.meta` 干净文件页。
     pub fn trim_memory(&self) {
         if let Some(guard) = &self.mmap_guard {
             guard.advise_dontneed();
         }
+        self.metas.trim_memory();
     }
 
     #[inline]
-    pub(crate) fn share_metas(&self) -> (Arc<Vec<DirMeta>>, Arc<Vec<MetaCell>>) {
+    pub fn is_meta_mapped(&self) -> bool {
+        self.metas.is_mapped()
+    }
+
+    #[inline]
+    pub fn has_dir_metas(&self) -> bool {
+        self.dir_metas.read().is_some()
+    }
+
+    /// 供 `Owned -> Mapped` 热切换共享同一份 `dir_metas` 槽与 `metas`。
+    #[inline]
+    pub(crate) fn share_metas(
+        &self,
+    ) -> (Arc<RwLock<Option<Arc<Vec<DirMeta>>>>>, Arc<MetaStore>) {
         (Arc::clone(&self.dir_metas), Arc::clone(&self.metas))
+    }
+
+    /// 零拷贝共享当前 `.ro` 映射段，仅将 `metas` 原子切换为只读 `Mapped` 并按需释放 `dir_metas`。
+    pub(crate) fn with_mapped_meta(&self, new_metas: Arc<MetaStore>, release_dir_metas: bool) -> Self {
+        let next_dir_metas = if release_dir_metas {
+            Arc::new(RwLock::new(None))
+        } else {
+            Arc::clone(&self.dir_metas)
+        };
+        Self {
+            mmap_guard: self.mmap_guard.as_ref().map(Arc::clone),
+            ro_id: self.ro_id,
+            dir_arena: self.dir_arena.clone(),
+            dir_str_offsets: self.dir_str_offsets.clone(),
+            dir_sorted_ids: self.dir_sorted_ids.clone(),
+            dir_metas: next_dir_metas,
+            saved_at_sec: self.saved_at_sec,
+            config_matches_snapshot: self.config_matches_snapshot,
+            dir_offsets: self.dir_offsets.clone(),
+            dir_docs: self.dir_docs.clone(),
+            unique_names: self.unique_names.clone(),
+            lower_arena: self.lower_arena.clone(),
+            orig_arena: self.orig_arena.clone(),
+            pinyin_arena: self.pinyin_arena.clone(),
+            entries: self.entries.clone(),
+            metas: new_metas,
+        }
     }
 
     #[inline]
@@ -515,8 +944,8 @@ impl IndexStore {
         orig_arena: RoBytes,
         pinyin_arena: RoBytes,
         entries: RoSlice<CompactEntry>,
-        dir_metas: Arc<Vec<DirMeta>>,
-        metas: Arc<Vec<MetaCell>>,
+        dir_metas: Arc<RwLock<Option<Arc<Vec<DirMeta>>>>>,
+        metas: Arc<MetaStore>,
         saved_at_sec: i64,
         config_matches_snapshot: bool,
     ) -> Self {
@@ -543,14 +972,18 @@ impl IndexStore {
     #[inline]
     pub fn dir_meta(&self, dir_id: u32) -> (i64, i64) {
         self.dir_metas
-            .get(dir_id as usize)
+            .read()
+            .as_ref()
+            .and_then(|v| v.get(dir_id as usize))
             .map_or((0, 0), DirMeta::load)
     }
 
     #[inline]
     pub fn set_dir_meta(&self, dir_id: u32, mtime: i64, ctime: i64) {
-        if let Some(dm) = self.dir_metas.get(dir_id as usize) {
-            dm.store(mtime, ctime);
+        if let Some(v) = self.dir_metas.read().as_ref() {
+            if let Some(dm) = v.get(dir_id as usize) {
+                dm.store(mtime, ctime);
+            }
         }
     }
 
@@ -565,7 +998,7 @@ impl IndexStore {
             if u32::from(entry.kind) == crate::file_kind::KIND_FOLDER {
                 continue;
             }
-            if !self.metas.get(idx).is_some_and(MetaCell::is_ever_verified) {
+            if !self.metas.is_ever_verified(idx) {
                 return false;
             }
         }
@@ -605,7 +1038,7 @@ impl IndexStore {
             dir_arena: RoBytes::from_vec(dir_arena),
             dir_str_offsets: RoSlice::from_vec(dir_str_offsets),
             dir_sorted_ids: RoSlice::from_vec(dir_sorted_ids),
-            dir_metas: Arc::new(dir_metas),
+            dir_metas: Arc::new(RwLock::new(Some(Arc::new(dir_metas)))),
             saved_at_sec,
             config_matches_snapshot,
             dir_offsets: RoSlice::from_vec(dir_offsets),
@@ -615,7 +1048,7 @@ impl IndexStore {
             orig_arena: RoBytes::from_vec(orig_arena),
             pinyin_arena: RoBytes::from_vec(pinyin_arena),
             entries: RoSlice::from_vec(entries),
-            metas: Arc::new(metas),
+            metas: Arc::new(MetaStore::from_mutable(metas)),
         }
     }
 
@@ -690,13 +1123,18 @@ impl IndexStore {
         }
     }
 
-    /// 估算 `IndexStore` 核心向量/字节池占用的 Rust 堆内存（`Mapped` 态下 10 个只读段均为 0）。
+    /// 估算 `IndexStore` 核心向量/字节池占用的 Rust 堆内存（`Mapped` 态下只读段与已释放段均为 0）。
     #[cfg(test)]
     pub fn approx_heap_bytes(&self) -> usize {
+        let dir_meta_bytes = self
+            .dir_metas
+            .read()
+            .as_ref()
+            .map_or(0, |v| v.capacity() * std::mem::size_of::<DirMeta>());
         self.dir_arena.heap_bytes()
             + self.dir_str_offsets.heap_bytes()
             + self.dir_sorted_ids.heap_bytes()
-            + self.dir_metas.capacity() * std::mem::size_of::<DirMeta>()
+            + dir_meta_bytes
             + self.dir_offsets.heap_bytes()
             + self.dir_docs.heap_bytes()
             + self.unique_names.heap_bytes()
@@ -704,7 +1142,7 @@ impl IndexStore {
             + self.orig_arena.heap_bytes()
             + self.pinyin_arena.heap_bytes()
             + self.entries.heap_bytes()
-            + self.metas.capacity() * std::mem::size_of::<MetaCell>()
+            + self.metas.heap_bytes()
     }
 
     #[inline]
@@ -847,8 +1285,7 @@ impl IndexStore {
     #[inline]
     pub fn lookup_meta_by_dir_id(&self, dir_id: u32, name: &str) -> Option<(u8, u64, i64)> {
         let idx = self.find_in_dir(dir_id, name)?;
-        let cell = self.metas.get(idx)?;
-        let (size, mtime) = cell.load();
+        let (size, mtime) = self.metas.load(idx);
         Some((self.entries.get(idx)?.kind, size, mtime))
     }
 }
@@ -1283,7 +1720,7 @@ impl IndexBuilder {
             dir_arena: RoBytes::from_vec(dir_arena),
             dir_str_offsets: RoSlice::from_vec(dir_str_offsets),
             dir_sorted_ids: RoSlice::from_vec(dir_sorted_ids),
-            dir_metas: Arc::new(dir_metas),
+            dir_metas: Arc::new(RwLock::new(Some(Arc::new(dir_metas)))),
             saved_at_sec: 0,
             config_matches_snapshot: false,
             dir_offsets: RoSlice::from_vec(dir_offsets),
@@ -1293,7 +1730,7 @@ impl IndexBuilder {
             orig_arena: RoBytes::from_vec(self.orig_arena),
             pinyin_arena: RoBytes::from_vec(self.pinyin_arena),
             entries: RoSlice::from_vec(self.entries),
-            metas: Arc::new(self.metas),
+            metas: Arc::new(MetaStore::from_mutable(self.metas)),
         }
     }
 }
@@ -1469,7 +1906,7 @@ mod tests {
         assert_eq!(store.name(idx), "Report.PDF");
         assert_eq!(store.name_lower(idx), "report.pdf");
         assert_eq!(store.full_path(idx), "/a/b/Report.PDF");
-        assert_eq!(store.metas[idx].load(), (10, 20));
+        assert_eq!(store.metas.load(idx), (10, 20));
 
         let idx2 = store.find_by_path("/a/b/lower.txt").unwrap();
         assert_eq!(store.entries[idx2].orig_off, u32::MAX, "纯小写共享 arena");

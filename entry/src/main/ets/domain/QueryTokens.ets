@@ -19,18 +19,16 @@ export interface SizeFilterOption {
 }
 
 /**
- * 大小筛选菜单与胶囊的唯一文案来源。
- *
- * 边界与 Rust `query_parser::parse_size_range` 保持一致：`<1mb` 表示严格小于 1 MB，
- * `>1gb` 表示严格大于 1 GB（不是「1 GB 以上」）。因此文案必须带比较符，不能只写「1 GB」。
+ * 大小筛选菜单与工具条按钮的唯一文案来源（简洁风格：不带 `<`/`>` 符号）。
+ * 底层查询仍使用 `<1mb`..`>1gb`，仅展示层保持简洁直白。
  */
 export const SIZE_FILTER_OPTIONS: SizeFilterOption[] = [
   { raw: '', label: '不限' },
-  { raw: '<1mb', label: '< 1 MB' },
-  { raw: '<10mb', label: '< 10 MB' },
-  { raw: '<100mb', label: '< 100 MB' },
-  { raw: '<1gb', label: '< 1 GB' },
-  { raw: '>1gb', label: '> 1 GB' },
+  { raw: '<1mb', label: '1 MB' },
+  { raw: '<10mb', label: '10 MB' },
+  { raw: '<100mb', label: '100 MB' },
+  { raw: '<1gb', label: '1 GB' },
+  { raw: '>1gb', label: '1 GB以上' },
 ];
 
 function typeLabelFor(alias: string): string | undefined {
@@ -235,7 +233,7 @@ export function formatSizeLabel(val: string): string {
 
 /**
  * 大小筛选按钮（菜单选项 + 工具条胶囊）的唯一文案入口。
- * 空串表示未筛选，返回按钮默认文案「大小」；其余值保留比较符（`< 1 MB` / `> 1 GB`）。
+ * 空串表示未筛选，返回按钮默认文案「大小」；预设档位返回简洁文案（`1 MB`..`1 GB以上`）。
  */
 export function sizeFilterLabel(raw: string): string {
   const normalized: string = raw.trim().toLowerCase();

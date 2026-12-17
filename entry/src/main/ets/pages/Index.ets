@@ -1808,13 +1808,17 @@ struct Index {
                   SymbolGlyph($r('sys.symbol.folder'))
                     .fontSize(11)
                     .fontColor([AppColor.folderPrimary])
-                  Text(`目录: ${scanRootLabel(this.vm.activeRootPath)}`)
+                  Text(
+                    this.windowWidth >= BP_COMPACT
+                      ? `目录: ${scanRootLabel(this.vm.activeRootPath)}`
+                      : scanRootLabel(this.vm.activeRootPath)
+                  )
                     .fontSize(11)
                     .fontColor(AppColor.textPrimary)
                     .fontWeight(FontWeight.Medium)
                     .maxLines(1)
                     .textOverflow({ overflow: TextOverflow.Ellipsis })
-                    .constraintSize({ maxWidth: this.windowWidth >= BP_COMPACT ? 112 : 84 })
+                    .constraintSize({ maxWidth: this.windowWidth >= BP_COMPACT ? 112 : 68 })
                   Stack() {
                     SymbolGlyph($r('sys.symbol.xmark'))
                       .fontSize(10)
@@ -1838,7 +1842,13 @@ struct Index {
               }
 
               if (this.vm.queryTokens.length > 0) {
-                if (shouldCollapseTokens(this.vm.queryTokens, this.searchBarWidth, 140)) {
+                if (shouldCollapseTokens(
+                  this.vm.queryTokens,
+                  (this.viewMode === 0 && this.vm.activeRootPath.length > 0)
+                    ? Math.max(0, this.searchBarWidth - (this.windowWidth >= BP_COMPACT ? 156 : 112))
+                    : this.searchBarWidth,
+                  140
+                )) {
                   Row({ space: 2 }) {
                     Text(`${this.vm.queryTokens.length} 个条件`)
                       .fontSize(11)

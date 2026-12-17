@@ -510,18 +510,67 @@ pub fn list_subdirs(
     }
     let limit = (limit as usize).min(crate::tree::MAX_TREE_LIMIT);
     let exclude_names = validate_exclude_names(exclude_names)?;
-    // 先真实探测可读性（tree::list_subdirs 为兼容旧调用仍把读失败当空）；
-    // 在 N-API 边界把失败显式抛出，避免 UI 把错误目录显示为“空目录”。
-    std::fs::read_dir(&path).map_err(|e| {
+    let nodes = crate::tree::try_list_subdirs(&path, limit, &exclude_names).map_err(|e| {
         Error::from_reason(format!("listSubdirs failed: {:?}", e.kind()))
     })?;
-    Ok(crate::tree::list_subdirs(&path, limit, &exclude_names)
+    Ok(nodes
         .into_iter()
         .map(|node| JsDirNode {
             name: node.name,
             blocked: node.blocked,
         })
         .collect())
+}
+
+pub struct ListSubdirsTask {
+    path: String,
+    limit: usize,
+    exclude_names: Vec<String>,
+}
+
+#[napi]
+impl Task for ListSubdirsTask {
+    type Output = Vec<JsDirNode>;
+    type JsValue = Vec<JsDirNode>;
+
+    fn compute(&mut self) -> Result<Self::Output> {
+        guard_panic(|| -> Result<Vec<JsDirNode>> {
+            let nodes = crate::tree::try_list_subdirs(&self.path, self.limit, &self.exclude_names)
+                .map_err(|e| {
+                    Error::from_reason(format!("listSubdirsAsync failed: {:?}", e.kind()))
+                })?;
+            Ok(nodes
+                .into_iter()
+                .map(|node| JsDirNode {
+                    name: node.name,
+                    blocked: node.blocked,
+                })
+                .collect())
+        })?
+    }
+
+    fn resolve(&mut self, _env: Env, output: Self::Output) -> Result<Self::JsValue> {
+        guard_panic(|| output)
+    }
+}
+
+/// 异步懒加载目录树：在后台线程列一层子目录，避免大目录展开阻塞 UI 主线程。
+#[napi(js_name = "listSubdirsAsync", catch_unwind)]
+pub fn list_subdirs_async(
+    path: String,
+    limit: u32,
+    exclude_names: Vec<String>,
+) -> Result<AsyncTask<ListSubdirsTask>> {
+    if !is_valid_abs_path(&path) {
+        return Err(Error::from_reason("invalid path"));
+    }
+    let limit = (limit as usize).min(crate::tree::MAX_TREE_LIMIT);
+    let exclude_names = validate_exclude_names(exclude_names)?;
+    Ok(AsyncTask::new(ListSubdirsTask {
+        path,
+        limit,
+        exclude_names,
+    }))
 }
 
 /// 后缀白名单归一化。**放在跨语言边界上，不依赖调用方守约。**

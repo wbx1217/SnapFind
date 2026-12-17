@@ -477,7 +477,7 @@ impl Overlay {
         // 3. 记录新增或变更的磁盘条目。
         for (full, (_name, kind, size, mtime)) in disk_items {
             let in_store = store.find_by_path(full).and_then(|idx| {
-                let (s, m) = store.metas[idx].load();
+                let (s, m) = store.metas.load(idx);
                 Some((store.kind(idx), s, m))
             });
             let matches_store = match in_store {

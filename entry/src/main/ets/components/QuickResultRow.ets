@@ -17,7 +17,7 @@ function parentDirOf(fullPath: string): string {
  * 快速搜索窗单列紧凑结果行（Raycast / Listary 范式，46vp 高）。
  *
  * - 固定 0.6vp 透明/显色边框，彻底消除悬停或选中时的内容内缩抖动；
- * - 鼠标悬停采用可打断的微幅放大上浮（scale 1.014 + zIndex 提层），快速划过即刻平滑回弹；
+ * - 鼠标悬停与选中直接切换背景色，无缩放或过渡动画；
  * - 右键复用 ResultContextMenu + 原生 bindContextMenu，严格跟随鼠标坐标弹出且支持直接右键切换目标项。
  */
 @ComponentV2
@@ -28,7 +28,6 @@ export struct QuickResultRow {
   @Event onPrimaryOpen: () => void = () => {};
   @Event onContextAction: (target: SearchHit, actionKey: string) => void = () => {};
   @Local hovered: boolean = false;
-  @Local hoverScale: number = 1.0;
   @Local contextMenuOpen: boolean = false;
 
   aboutToDisappear(): void {
@@ -120,22 +119,12 @@ export struct QuickResultRow {
       width: 0.6,
       color: this.contextMenuOpen || this.selected ? AppColor.glassBorder : Color.Transparent
     })
-    .zIndex(this.contextMenuOpen || this.hovered ? 2 : (this.selected ? 1 : 0))
-    .scale({ x: this.hoverScale, y: this.hoverScale })
-    .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.985 })
     .alignItems(VerticalAlign.Center)
     .onHover((isHover: boolean) => {
       this.hovered = isHover;
       if (isHover) {
         this.onHoverSelect();
       }
-      // ArkUI animateTo 天然可打断：快速划过时从当前插值立即回弹至 1.0
-      this.getUIContext().animateTo({
-        duration: isHover ? 120 : 100,
-        curve: Curve.EaseOut
-      }, () => {
-        this.hoverScale = isHover ? 1.014 : 1.0;
-      });
     })
     .onClick(() => {
       this.onPrimaryOpen();

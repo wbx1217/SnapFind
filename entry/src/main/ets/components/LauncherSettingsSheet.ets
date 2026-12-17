@@ -126,7 +126,7 @@ export struct LauncherSettingsSheet {
     if (this.closeToTray) {
       return '保持内存索引后台常驻，随时通过全局热键秒搜。';
     }
-    return '关闭主窗口将直接退出应用；托盘图标仍常驻，可随时打开主窗口或快搜。';
+    return '关闭主窗口将直接退出应用，同时移除系统托盘图标。';
   }
 
   build() {
@@ -258,7 +258,7 @@ export struct LauncherSettingsSheet {
             .width('100%')
             .alignItems(VerticalAlign.Center)
 
-            if (!this.trayReady) {
+            if (this.closeToTray && !this.trayReady) {
               Row({ space: 8 }) {
                 Text('系统托盘暂不可用，关闭主窗口将直接退出。')
                   .fontSize(11.5)
@@ -367,6 +367,7 @@ export struct LauncherSettingsSheet {
       }
       .width('100%')
       .layoutWeight(1)
+      .align(Alignment.TopStart)
       .scrollBar(BarState.Auto)
     }
     .width(this.sheetWidth)

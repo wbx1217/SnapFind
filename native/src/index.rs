@@ -170,6 +170,7 @@ impl FileIndex {
     }
 
     /// 同一次读锁内取当前 store 与其对应的配置指纹（0 = 未知/测试手工提交）。
+    #[cfg(test)]
     pub fn store_with_config_hash(&self) -> (Arc<IndexStore>, u64) {
         let data = self.data.read();
         (Arc::clone(&data.store), data.config_hash)
@@ -280,9 +281,22 @@ impl FileIndex {
 
     /// 零拷贝热切换（`Owned -> Mapped`）：仅当当前前台 `store` 仍持有同一份 `metas` `Arc`
     /// 时替换（无更新代次介入），不推进 `revision`（数据完全等价、UI 零闪烁），并立刻释放原 Owned 堆内存。
+    /// 供快照落盘原子采样 `(store, config_hash, generation, calibrating)`，消除多次读锁之间的代次漂移。
+    pub fn store_for_snapshot(&self) -> (Arc<IndexStore>, u64, u64, bool) {
+        let guard = self.data.read();
+        (
+            Arc::clone(&guard.store),
+            guard.config_hash,
+            guard.generation,
+            guard.calibrating,
+        )
+    }
+
     pub fn swap_mapped_store(
         &self,
-        expected_metas: &Arc<Vec<crate::model::MetaCell>>,
+        expected_metas: &Arc<crate::model::MetaStore>,
+        expected_write_seq: u64,
+        expected_gen: u64,
         mapped: IndexStore,
     ) -> bool {
         let old_store = {
@@ -290,8 +304,52 @@ impl FileIndex {
             if !Arc::ptr_eq(&guard.store.metas, expected_metas) {
                 return false;
             }
+            // 若新 store 直接挂了只读 MappedMeta，必须确保落盘期间无并发水合写入或换代，否则会丢失补丁。
+            if mapped.is_meta_mapped()
+                && (guard.calibrating
+                    || guard.generation != expected_gen
+                    || guard.store.metas.write_seq() != expected_write_seq)
+            {
+                return false;
+            }
             std::mem::replace(&mut guard.store, Arc::new(mapped))
         };
+        drop(old_store);
+        true
+    }
+
+    /// 阶段二校准落盘后热切换元数据后端（`Mutable -> Mapped`）或重写带水合补丁的新 `.meta`：
+    /// 仅当当前前台仍指向同一 `ro_id`、`expected_gen`、`expected_metas` 且无并发水合写入时替换，
+    /// 释放旧 `Mutable` 匿名堆与 `dir_metas`；若旧 `metas` 本身也是 `Mapped`，标记其旧文件延迟删除。
+    pub fn swap_mapped_meta(
+        &self,
+        expected_ro_id: u64,
+        expected_gen: u64,
+        expected_metas: &Arc<crate::model::MetaStore>,
+        expected_write_seq: u64,
+        new_metas: Arc<crate::model::MetaStore>,
+        release_dir_metas: bool,
+    ) -> bool {
+        let (old_store, old_meta_guard) = {
+            let mut guard = self.data.write();
+            if guard.calibrating
+                || guard.generation != expected_gen
+                || guard.store.ro_id() != expected_ro_id
+                || !Arc::ptr_eq(&guard.store.metas, expected_metas)
+                || guard.store.metas.write_seq() != expected_write_seq
+            {
+                return false;
+            }
+            let old_guard = guard.store.metas.mmap_guard_cloned();
+            let next_store = guard
+                .store
+                .with_mapped_meta(new_metas, release_dir_metas);
+            let old = std::mem::replace(&mut guard.store, Arc::new(next_store));
+            (old, old_guard)
+        };
+        if let Some(g) = old_meta_guard {
+            g.mark_delete_on_drop();
+        }
         drop(old_store);
         true
     }
@@ -521,7 +579,7 @@ mod tests {
         // 热切换为 Mapped 等价 store 时 hash 保持为同一配置。
         let metas = Arc::clone(&restored.current_store().metas);
         let mapped_like = make_store(&["/r"]);
-        assert!(restored.swap_mapped_store(&metas, mapped_like));
+        assert!(restored.swap_mapped_store(&metas, metas.write_seq(), restored.generation(), mapped_like));
         assert_eq!(restored.store_config_hash(), 333);
     }
 }

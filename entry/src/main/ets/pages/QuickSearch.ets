@@ -34,8 +34,8 @@ const SCOPE_OPTIONS: ScopeOption[] = [
 /**
  * 闪搜全局快速搜索浮窗（纯 ArkUI V2 极薄视图壳）。
  *
- * - 零态：仅 60vp 单行毛玻璃搜索容器，无热键徽标、无多余推荐列表；
- * - 展开态：打字后平滑动效展开渐进快筛行 + 单列紧凑 Top-7 列表 + 底部移交提示；
+ * - 零态：仅 56vp 单行毛玻璃搜索容器，无热键徽标、无多余推荐列表；
+ * - 展开态：打字后直接显示渐进快筛行 + 单列紧凑 Top-7 列表 + 底部移交提示（无过渡动画）；
  * - 键盘优先：焦点始终留在输入框，支持 ↑↓ / Enter / Ctrl+P / Ctrl+C / Ctrl+Shift+C / Ctrl+K / Ctrl+Enter / Esc。
  */
 @Entry
@@ -107,7 +107,7 @@ struct QuickSearch {
     }
     const idx: number = Math.max(0, Math.min(this.vm.selectedIndex, this.vm.hits.length - 1));
     try {
-      this.resultScroller.scrollToIndex(idx, true, ScrollAlign.AUTO);
+      this.resultScroller.scrollToIndex(idx, false, ScrollAlign.AUTO);
     } catch (_err) {
       // ignore scroll error
     }
@@ -444,7 +444,6 @@ struct QuickSearch {
             .height(28)
             .borderRadius(14)
             .hoverEffect(HoverEffect.Highlight)
-            .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.92 })
             .onClick(() => {
               this.vm.resetToZero();
               this.focusInput();
@@ -456,7 +455,7 @@ struct QuickSearch {
         .padding({ left: 16, right: 16 })
         .alignItems(VerticalAlign.Center)
 
-        // 渐进下拉展开区（零态完全隐藏，输入搜索词后伴随柔和下拉淡入动效展开）
+        // 渐进下拉展开区（零态隐藏，输入搜索词后直接显示，无过渡动画）
         if (this.vm.visualPhase !== 'zero') {
           Column() {
             Divider().strokeWidth(0.5).color(AppColor.divider)
@@ -472,7 +471,6 @@ struct QuickSearch {
                   .backgroundColor(this.vm.typeMask === opt.mask ? AppColor.rowSelected : Color.Transparent)
                   .borderRadius(AppRadius.pill)
                   .hoverEffect(HoverEffect.Highlight)
-                  .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.95 })
                   .onClick(() => {
                     this.vm.selectScope(opt.mask);
                     this.focusInput();
@@ -567,7 +565,6 @@ struct QuickSearch {
                   .padding({ left: 8, right: 8, top: 4, bottom: 4 })
                   .borderRadius(6)
                   .hoverEffect(HoverEffect.Highlight)
-                  .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
                   .onClick(() => {
                     this.vm.handoffToMain();
                   })
@@ -580,16 +577,6 @@ struct QuickSearch {
           }
           .width('100%')
           .layoutWeight(1)
-          .transition(
-            TransitionEffect.asymmetric(
-              TransitionEffect.OPACITY
-                .combine(TransitionEffect.translate({ y: -8 }))
-                .animation({ duration: 200, curve: Curve.Friction }),
-              TransitionEffect.OPACITY
-                .combine(TransitionEffect.translate({ y: -6 }))
-                .animation({ duration: 140, curve: Curve.EaseIn })
-            )
-          )
         }
       }
       .width('100%')
@@ -625,7 +612,6 @@ struct QuickSearch {
           }
         })
           .margin({ right: 14, bottom: 42 })
-          .transition(TransitionEffect.OPACITY.animation({ duration: 120, curve: Curve.EaseOut }))
       }
 
       // 轻量反馈 Toast（复制成功 / 已移入回收站）
@@ -639,7 +625,6 @@ struct QuickSearch {
           .borderRadius(AppRadius.pill)
           .border({ width: 0.5, color: AppColor.cardBorder })
           .margin({ right: 16, bottom: 40 })
-          .transition(TransitionEffect.OPACITY.animation({ duration: 120, curve: Curve.EaseOut }))
       }
     }
     .width('100%')

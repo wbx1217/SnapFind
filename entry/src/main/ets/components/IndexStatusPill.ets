@@ -100,15 +100,42 @@ export struct IndexStatusPill {
     return this.hasFatalError() ? AppColor.alert : AppColor.warning;
   }
 
+  /** 将引擎原始错误（含英文前缀）统一转为简洁中文说明，不把技术前缀直接暴露给用户。 */
+  private formatScanError(raw: string): string {
+    const trimmed: string = raw.trim();
+    if (trimmed.length === 0) {
+      return '';
+    }
+    const low: string = trimmed.toLowerCase();
+    if (low.indexOf('all roots failed') === 0) {
+      if (low.indexOf('permission') >= 0) {
+        return '所选目录权限不足，请检查授权后重试';
+      }
+      if (low.indexOf('notfound') >= 0 || low.indexOf('not found') >= 0) {
+        return '所选目录不存在或已被移除';
+      }
+      return '所选目录均无法读取，请检查权限后重试';
+    }
+    if (low.indexOf('partial scan') === 0) {
+      return this.failedCount > 0
+        ? `有 ${this.failedCount} 个项目无法读取`
+        : '部分目录无法读取';
+    }
+    if (low.indexOf('permissiondenied') >= 0 || low.indexOf('permission denied') >= 0) {
+      return '权限不足，无法读取部分目录';
+    }
+    return trimmed.length > 80 ? `${trimmed.slice(0, 80)}…` : trimmed;
+  }
+
   private issueDetail(): string {
     if (this.hasFatalError()) {
-      const detail: string = this.scanError.length > 80 ? `${this.scanError.slice(0, 80)}…` : this.scanError;
+      const detail: string = this.formatScanError(this.scanError);
       return `扫描失败：${detail}。点击重新扫描`;
     }
     if (this.failedCount > 0) {
       return `有 ${this.failedCount} 个项目未能建立索引，点击重新扫描`;
     }
-    const detail: string = this.scanError.length > 80 ? `${this.scanError.slice(0, 80)}…` : this.scanError;
+    const detail: string = this.formatScanError(this.scanError);
     return `部分索引未能完成：${detail}。点击重新扫描`;
   }
 
@@ -142,12 +169,12 @@ export struct IndexStatusPill {
       return '扫描完成';
     }
     if (this.hasFatalError()) {
-      return `扫描失败：${this.scanError}。按回车重新扫描`;
+      return `扫描失败：${this.formatScanError(this.scanError)}。按回车重新扫描`;
     }
     if (this.hasPartialFailure()) {
       return this.failedCount > 0
         ? `部分失败，有 ${this.failedCount} 个项目未能建立索引。按回车重新扫描`
-        : `部分失败：${this.scanError}。按回车重新扫描`;
+        : `部分失败：${this.formatScanError(this.scanError)}。按回车重新扫描`;
     }
     if (!this.authorized) {
       return '尚未授权，无法刷新索引';

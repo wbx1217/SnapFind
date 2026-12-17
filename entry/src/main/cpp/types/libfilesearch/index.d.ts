@@ -198,6 +198,7 @@ export function refreshDir(dirPath: string): Promise<boolean>;
 export function hydratePaths(paths: string[]): FileMeta[];
 export function getStatus(): EngineStatus;
 export function listSubdirs(path: string, limit: number, excludeNames: string[]): DirNode[];
+export function listSubdirsAsync(path: string, limit: number, excludeNames: string[]): Promise<DirNode[]>;
 /**
  * 空间分布布局。rootPath 传空串表示「全部目录」虚拟根。
  * @param maxDepth 1..6（边界内自动 clamp）
@@ -258,6 +259,7 @@ declare const engine: {
   hydratePaths(paths: string[]): FileMeta[];
   getStatus(): EngineStatus;
   listSubdirs(path: string, limit: number, excludeNames: string[]): DirNode[];
+  listSubdirsAsync(path: string, limit: number, excludeNames: string[]): Promise<DirNode[]>;
   computeTreemap(
     rootPath: string,
     width: number,
