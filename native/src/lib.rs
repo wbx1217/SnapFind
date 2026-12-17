@@ -15,6 +15,7 @@ mod pinyin;
 mod query;
 mod query_parser;
 mod rank;
+mod ro_store;
 mod scanner;
 mod snapshot;
 // 基准只在测试二进制里存在：`cargo test` 时参与编译，release .so 里一行都不进。

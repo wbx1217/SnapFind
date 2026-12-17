@@ -205,6 +205,24 @@ impl FileIndex {
         Some(arc)
     }
 
+    /// 零拷贝热切换（`Owned -> Mapped`）：仅当当前前台 `store` 仍持有同一份 `metas` `Arc`
+    /// 时替换（无更新代次介入），不推进 `revision`（数据完全等价、UI 零闪烁），并立刻释放原 Owned 堆内存。
+    pub fn swap_mapped_store(
+        &self,
+        expected_metas: &Arc<Vec<crate::model::MetaCell>>,
+        mapped: IndexStore,
+    ) -> bool {
+        let old_store = {
+            let mut guard = self.data.write();
+            if !Arc::ptr_eq(&guard.store.metas, expected_metas) {
+                return false;
+            }
+            std::mem::replace(&mut guard.store, Arc::new(mapped))
+        };
+        drop(old_store);
+        true
+    }
+
     /// 热目录优先校准完成首批后触发一次轻量刷新，让默认 `SORT_MTIME` 前 200 条尽快就位。
     pub fn notify_hot_calibrated(&self, gen: u64) {
         if self.generation() == gen {

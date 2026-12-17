@@ -51,11 +51,12 @@ export default class EntryAbility extends UIAbility {
   }
 
   onForeground(): void {
+    QuickLauncherCoordinator.cancelIdleTrim();
   }
 
   onBackground(): void {
-    // 退到后台时把索引落盘：这是「下次冷启动秒开」最关键的一次保存。
-    // SearchRepository.flushSnapshot() 内部已兜底异常并记日志。
+    // 退到后台时把索引落盘并预约闲置 mmap 页回收。
     SearchRepository.flushSnapshot();
+    QuickLauncherCoordinator.scheduleIdleTrim();
   }
 }

@@ -92,6 +92,15 @@ export class SearchRepository {
     }
   }
 
+  /** 托盘常驻闲置时释放只读 mmap 干净文件页，压低后台 RSS。 */
+  static trimMemory(): void {
+    try {
+      SearchEngineBridge.trimMemory();
+    } catch (_err) {
+      // ignore
+    }
+  }
+
   /**
    * 读取引擎状态。
    *

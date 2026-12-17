@@ -13,6 +13,7 @@ import {
   ReinvokeDecision
 } from '../../domain/QuickSessionState';
 import { LauncherPrefsStore } from '../repository/LauncherPrefsStore';
+import { SearchRepository } from '../repository/SearchRepository';
 import { GlobalHotkeyService, HotkeyBindResult } from './GlobalHotkeyService';
 import { StatusBarTrayService } from './StatusBarTrayService';
 
@@ -48,6 +49,25 @@ export class QuickLauncherCoordinator {
   private static onRescanCb: (() => void) | null = null;
   private static onPrefsChangedCb: (() => void) | null = null;
   private static pendingHandoff: HandoffPayload | null = null;
+  private static idleTrimTimer: number = -1;
+
+  /** 退后台/隐藏至托盘后延迟 15 秒释放只读 mmap 干净页，兼顾低常驻内存与短时切回零换页。 */
+  static scheduleIdleTrim(): void {
+    QuickLauncherCoordinator.cancelIdleTrim();
+    QuickLauncherCoordinator.idleTrimTimer = setTimeout(() => {
+      QuickLauncherCoordinator.idleTrimTimer = -1;
+      if (!QuickLauncherCoordinator.quickVisible) {
+        SearchRepository.trimMemory();
+      }
+    }, 15_000);
+  }
+
+  static cancelIdleTrim(): void {
+    if (QuickLauncherCoordinator.idleTrimTimer >= 0) {
+      clearTimeout(QuickLauncherCoordinator.idleTrimTimer);
+      QuickLauncherCoordinator.idleTrimTimer = -1;
+    }
+  }
 
   static async init(context: common.UIAbilityContext, mainWin: window.Window): Promise<void> {
     QuickLauncherCoordinator.mainContext = context;
@@ -192,6 +212,7 @@ export class QuickLauncherCoordinator {
     if (QuickLauncherCoordinator.quickVisible) {
       return;
     }
+    QuickLauncherCoordinator.cancelIdleTrim();
     QuickLauncherCoordinator.quickVisible = true;
     const hasInput = QuickLauncherCoordinator.hasQuickInputCb ? QuickLauncherCoordinator.hasQuickInputCb() : false;
     const decision = QuickLauncherCoordinator.sessionState.decideReinvoke(Date.now(), hasInput);
@@ -347,6 +368,7 @@ export class QuickLauncherCoordinator {
   }
 
   static hideMainToTray(): void {
+    QuickLauncherCoordinator.scheduleIdleTrim();
     const ctx = QuickLauncherCoordinator.mainContext;
     if (ctx) {
       ctx.hideAbility().catch((err: BusinessError) => {
@@ -369,6 +391,7 @@ export class QuickLauncherCoordinator {
   }
 
   static cleanup(): void {
+    QuickLauncherCoordinator.cancelIdleTrim();
     QuickLauncherCoordinator.hotkeyService.destroy();
     QuickLauncherCoordinator.trayService.destroy();
     QuickLauncherCoordinator.sessionState.resetHolds();

@@ -411,6 +411,12 @@ pub fn remove_indexed_path(path: String, is_dir: bool) {
     }
 }
 
+/// 后台常驻托盘闲置时触发：通知 OS 回收只读 `mmap` 干净页，显著降低后台 RSS。
+#[napi(js_name = "trimMemory")]
+pub fn trim_memory() {
+    engine().trim_memory();
+}
+
 #[napi(js_name = "updateScanRoots")]
 pub fn update_scan_roots(
     roots: Vec<String>,

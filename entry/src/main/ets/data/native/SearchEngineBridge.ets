@@ -108,4 +108,9 @@ export class SearchEngineBridge {
   ): TreemapResult {
     return engine.computeTreemap(rootPath, width, height, maxDepth, metric);
   }
+
+  /** 托盘闲置或退后台时通知内核回收只读 mmap 干净页。 */
+  static trimMemory(): void {
+    engine.trimMemory();
+  }
 }

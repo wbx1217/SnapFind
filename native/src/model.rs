@@ -1,3 +1,4 @@
+use crate::ro_store::{MmapGuard, Pod, RoBytes, RoSlice};
 use rustc_hash::FxHashMap;
 use std::cmp::Ordering as CmpOrdering;
 use std::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering};
@@ -275,6 +276,7 @@ pub fn char_mask(s: &str) -> u32 {
 }
 
 /// 唯一小写文件名表项（16B）：跨目录同名文件共享一份小写文本、字符掩码与拼音拼写。
+#[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct UniqueName {
     pub lower_off: u32,
@@ -284,6 +286,10 @@ pub struct UniqueName {
     pub name_len: u16,
     pub _pad: u16,
 }
+
+const _: () = assert!(std::mem::size_of::<UniqueName>() == 16);
+const _: () = assert!(std::mem::align_of::<UniqueName>() <= 8);
+unsafe impl Pod for UniqueName {}
 
 /// 遍历某个唯一名在 `pinyin_arena` 中的所有拼写，零堆分配。
 pub struct PinyinSpellings<'a> {
@@ -315,6 +321,7 @@ impl<'a> Iterator for PinyinSpellings<'a> {
 ///
 /// `orig_off == u32::MAX` 表示原始文件名本身就是 ASCII 小写，与 `lower_arena` 共享同一段字节，
 /// 省去一半文件名内存。
+#[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct CompactEntry {
     pub parent_id: u32,
@@ -325,41 +332,57 @@ pub struct CompactEntry {
     pub(crate) _pad: u8,
 }
 
-/// 不可变命名空间 + 无锁原子元数据存储。
-///
-/// 采用「扁平目录字节池 + 唯一小写名池 + 32-bit char_mask + 按需拼音池 + 16B CompactEntry + 16B MetaCell」：
-/// - 所有目录路径压入单段 `dir_arena`（零独立 `Arc<str>` 堆分配、丢弃 `FxHashMap`，改用 4B/目录的有序索引二分查找）；
-/// - 跨目录同名文件（`index.ts`、`README.md` 等）共享唯一名与拼音拼写；
-/// - 搜索时只需 `Arc::clone(&store)` **1 次**（O(1)）；
-/// - `dir_offsets`/`dir_docs` 天然按目录聚合，直接给阶段 2 与 `hydrate_paths` 提供 O(1) 目录定位。
+const _: () = assert!(std::mem::size_of::<CompactEntry>() == 16);
+const _: () = assert!(std::mem::align_of::<CompactEntry>() <= 8);
+unsafe impl Pod for CompactEntry {}
+
+/// 供 V4 只读段落盘使用的 10 段扁平视图。
+pub(crate) struct RoSections<'a> {
+    pub dir_arena: &'a [u8],
+    pub dir_str_offsets: &'a [u32],
+    pub dir_sorted_ids: &'a [u32],
+    pub dir_offsets: &'a [u32],
+    pub dir_docs: &'a [u32],
+    pub unique_names: &'a [UniqueName],
+    pub lower_arena: &'a [u8],
+    pub orig_arena: &'a [u8],
+    pub pinyin_arena: &'a [u8],
+    pub entries: &'a [CompactEntry],
+}
+
+/// 不可变命名空间（支持 `Owned` 堆内存与 `Mapped` 零拷贝只读 `mmap`）+ 无锁原子元数据存储。
 pub struct IndexStore {
+    /// 当为 `Some` 时表示 10 个只读段全部零拷贝映射到只读 `mmap` 文件。
+    mmap_guard: Option<Arc<MmapGuard>>,
+    /// 当前只读命名空间文件代号（0 表示尚未落盘为 V4 `.ro`）。
+    ro_id: u64,
     /// 连续存放全部去重父目录路径（UTF-8），零独立堆分配。
-    dir_arena: Vec<u8>,
+    dir_arena: RoBytes,
     /// 每个 `dir_id` 在 `dir_arena` 中的字节偏移（长 `dir_count + 1`）。
-    dir_str_offsets: Vec<u32>,
-    /// 按 `dir_path` 字典序排列的 `dir_id` 索引（4B/目录），替代原 `FxHashMap<Arc<str>, u32>`。
-    dir_sorted_ids: Vec<u32>,
-    /// 目录级原子时间戳 `(dir_mtime, dir_ctime)`，与目录数等长。
-    pub dir_metas: Vec<DirMeta>,
-    /// 若由 Snapshot V3 恢复，记录快照落盘时刻（Unix 秒），供 `racy-git` 2 秒防竞争窗口判定。
+    dir_str_offsets: RoSlice<u32>,
+    /// 按 `dir_path` 字典序排列的 `dir_id` 索引（4B/目录）。
+    dir_sorted_ids: RoSlice<u32>,
+    /// 目录级原子时间戳 `(dir_mtime, dir_ctime)`，用 `Arc` 包装供 `Owned -> Mapped` 零拷贝热切换共享。
+    pub dir_metas: Arc<Vec<DirMeta>>,
+    /// 若由快照恢复，记录落盘时刻（Unix 秒），供 `racy-git` 2 秒防竞争窗口判定。
     pub saved_at_sec: i64,
     /// 快照配置指纹是否与当前扫描配置一致（不一致时禁用目录剪枝）。
     pub config_matches_snapshot: bool,
     /// CSR 目录→子条目索引：`dir_docs[dir_offsets[d]..dir_offsets[d+1]]` 是目录 `d` 下的全部 `doc_id`。
-    dir_offsets: Vec<u32>,
-    dir_docs: Vec<u32>,
+    dir_offsets: RoSlice<u32>,
+    dir_docs: RoSlice<u32>,
     /// 唯一小写名表（16B/唯一名）。
-    pub unique_names: Vec<UniqueName>,
+    pub unique_names: RoSlice<UniqueName>,
     /// 连续存放去重后的 ASCII 小写文件名（UTF-8）。
-    lower_arena: Vec<u8>,
+    lower_arena: RoBytes,
     /// 仅存放含大写 ASCII 的原始文件名（UTF-8）。
-    orig_arena: Vec<u8>,
+    orig_arena: RoBytes,
     /// 仅存放含汉字唯一名的拼音拼写块：`[pinyin_mask: u32][count: u8]([len: u16][bytes])*`。
-    pinyin_arena: Vec<u8>,
+    pinyin_arena: RoBytes,
     /// 紧凑条目数组（16B/条）。
-    pub entries: Vec<CompactEntry>,
-    /// 对应的无锁元数据数组（16B/条，校准与水合可直接原子写回）。
-    pub metas: Vec<MetaCell>,
+    pub entries: RoSlice<CompactEntry>,
+    /// 对应的无锁元数据数组（16B/条），用 `Arc` 包装供 `Owned -> Mapped` 零拷贝热切换保留并发校准进度。
+    pub metas: Arc<Vec<MetaCell>>,
 }
 
 fn build_dir_sorted_ids(dir_arena: &[u8], dir_str_offsets: &[u32]) -> Vec<u32> {
@@ -385,20 +408,106 @@ fn dir_slice<'a>(dir_arena: &'a [u8], dir_str_offsets: &[u32], dir_id: u32) -> &
 impl IndexStore {
     pub fn empty() -> Self {
         Self {
-            dir_arena: Vec::new(),
-            dir_str_offsets: vec![0],
-            dir_sorted_ids: Vec::new(),
-            dir_metas: Vec::new(),
+            mmap_guard: None,
+            ro_id: 0,
+            dir_arena: RoBytes::empty(),
+            dir_str_offsets: RoSlice::from_vec(vec![0]),
+            dir_sorted_ids: RoSlice::empty(),
+            dir_metas: Arc::new(Vec::new()),
             saved_at_sec: 0,
             config_matches_snapshot: false,
-            dir_offsets: vec![0],
-            dir_docs: Vec::new(),
-            unique_names: Vec::new(),
-            lower_arena: Vec::new(),
-            orig_arena: Vec::new(),
-            pinyin_arena: Vec::new(),
-            entries: Vec::new(),
-            metas: Vec::new(),
+            dir_offsets: RoSlice::from_vec(vec![0]),
+            dir_docs: RoSlice::empty(),
+            unique_names: RoSlice::empty(),
+            lower_arena: RoBytes::empty(),
+            orig_arena: RoBytes::empty(),
+            pinyin_arena: RoBytes::empty(),
+            entries: RoSlice::empty(),
+            metas: Arc::new(Vec::new()),
+        }
+    }
+
+    #[inline]
+    pub fn is_mapped(&self) -> bool {
+        self.mmap_guard.is_some()
+    }
+
+    #[inline]
+    pub fn ro_id(&self) -> u64 {
+        self.ro_id
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn mmap_guard(&self) -> Option<&Arc<MmapGuard>> {
+        self.mmap_guard.as_ref()
+    }
+
+    /// 托盘闲置/退后台时主动通知 OS 回收干净只读文件页。
+    pub fn trim_memory(&self) {
+        if let Some(guard) = &self.mmap_guard {
+            guard.advise_dontneed();
+        }
+    }
+
+    #[inline]
+    pub(crate) fn share_metas(&self) -> (Arc<Vec<DirMeta>>, Arc<Vec<MetaCell>>) {
+        (Arc::clone(&self.dir_metas), Arc::clone(&self.metas))
+    }
+
+    #[inline]
+    pub(crate) fn ro_sections(&self) -> RoSections<'_> {
+        RoSections {
+            dir_arena: self.dir_arena.as_slice(),
+            dir_str_offsets: self.dir_str_offsets.as_slice(),
+            dir_sorted_ids: self.dir_sorted_ids.as_slice(),
+            dir_offsets: self.dir_offsets.as_slice(),
+            dir_docs: self.dir_docs.as_slice(),
+            unique_names: self.unique_names.as_slice(),
+            lower_arena: self.lower_arena.as_slice(),
+            orig_arena: self.orig_arena.as_slice(),
+            pinyin_arena: self.pinyin_arena.as_slice(),
+            entries: self.entries.as_slice(),
+        }
+    }
+
+    /// 供 V4 只读 `mmap` 加载或 `Owned -> Mapped` 热切换直接组装零拷贝 `IndexStore`。
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_mapped_v4(
+        mmap_guard: Arc<MmapGuard>,
+        ro_id: u64,
+        dir_arena: RoBytes,
+        dir_str_offsets: RoSlice<u32>,
+        dir_sorted_ids: RoSlice<u32>,
+        dir_offsets: RoSlice<u32>,
+        dir_docs: RoSlice<u32>,
+        unique_names: RoSlice<UniqueName>,
+        lower_arena: RoBytes,
+        orig_arena: RoBytes,
+        pinyin_arena: RoBytes,
+        entries: RoSlice<CompactEntry>,
+        dir_metas: Arc<Vec<DirMeta>>,
+        metas: Arc<Vec<MetaCell>>,
+        saved_at_sec: i64,
+        config_matches_snapshot: bool,
+    ) -> Self {
+        Self {
+            mmap_guard: Some(mmap_guard),
+            ro_id,
+            dir_arena,
+            dir_str_offsets,
+            dir_sorted_ids,
+            dir_metas,
+            saved_at_sec,
+            config_matches_snapshot,
+            dir_offsets,
+            dir_docs,
+            unique_names,
+            lower_arena,
+            orig_arena,
+            pinyin_arena,
+            entries,
+            metas,
         }
     }
 
@@ -431,56 +540,50 @@ impl IndexStore {
         true
     }
 
-    /// 供 Snapshot V3 零拷贝落盘读取只读 arena。
+    /// 供旧测试读取只读 arena。
+    #[cfg(test)]
     #[inline]
     pub(crate) fn arenas(&self) -> (&[u8], &[u8], &[u8]) {
         (&self.lower_arena, &self.orig_arena, &self.pinyin_arena)
     }
 
-    /// 供 Snapshot V3 直接组装已构建完成的 `IndexStore`（零哈希去重、零拼音重算、零排序）。
-    #[allow(clippy::too_many_arguments)]
+    /// 供旧测试/Owned 路径直接组装 `IndexStore`。
+    #[allow(clippy::too_many_arguments, dead_code)]
     pub(crate) fn from_snapshot_v3(
-        mut dir_arena: Vec<u8>,
-        mut dir_str_offsets: Vec<u32>,
+        dir_arena: Vec<u8>,
+        dir_str_offsets: Vec<u32>,
         mut dir_metas: Vec<DirMeta>,
-        mut dir_offsets: Vec<u32>,
-        mut dir_docs: Vec<u32>,
-        mut unique_names: Vec<UniqueName>,
-        mut lower_arena: Vec<u8>,
-        mut orig_arena: Vec<u8>,
-        mut pinyin_arena: Vec<u8>,
-        mut entries: Vec<CompactEntry>,
+        dir_offsets: Vec<u32>,
+        dir_docs: Vec<u32>,
+        unique_names: Vec<UniqueName>,
+        lower_arena: Vec<u8>,
+        orig_arena: Vec<u8>,
+        pinyin_arena: Vec<u8>,
+        entries: Vec<CompactEntry>,
         mut metas: Vec<MetaCell>,
         saved_at_sec: i64,
         config_matches_snapshot: bool,
     ) -> Self {
-        dir_arena.shrink_to_fit();
-        dir_str_offsets.shrink_to_fit();
         dir_metas.shrink_to_fit();
-        dir_offsets.shrink_to_fit();
-        dir_docs.shrink_to_fit();
-        unique_names.shrink_to_fit();
-        lower_arena.shrink_to_fit();
-        orig_arena.shrink_to_fit();
-        pinyin_arena.shrink_to_fit();
-        entries.shrink_to_fit();
         metas.shrink_to_fit();
         let dir_sorted_ids = build_dir_sorted_ids(&dir_arena, &dir_str_offsets);
         Self {
-            dir_arena,
-            dir_str_offsets,
-            dir_sorted_ids,
-            dir_metas,
+            mmap_guard: None,
+            ro_id: 0,
+            dir_arena: RoBytes::from_vec(dir_arena),
+            dir_str_offsets: RoSlice::from_vec(dir_str_offsets),
+            dir_sorted_ids: RoSlice::from_vec(dir_sorted_ids),
+            dir_metas: Arc::new(dir_metas),
             saved_at_sec,
             config_matches_snapshot,
-            dir_offsets,
-            dir_docs,
-            unique_names,
-            lower_arena,
-            orig_arena,
-            pinyin_arena,
-            entries,
-            metas,
+            dir_offsets: RoSlice::from_vec(dir_offsets),
+            dir_docs: RoSlice::from_vec(dir_docs),
+            unique_names: RoSlice::from_vec(unique_names),
+            lower_arena: RoBytes::from_vec(lower_arena),
+            orig_arena: RoBytes::from_vec(orig_arena),
+            pinyin_arena: RoBytes::from_vec(pinyin_arena),
+            entries: RoSlice::from_vec(entries),
+            metas: Arc::new(metas),
         }
     }
 
@@ -537,20 +640,20 @@ impl IndexStore {
         }
     }
 
-    /// 估算 `IndexStore` 核心向量/字节池占用的堆内存（用于性能与内存回归测试）。
+    /// 估算 `IndexStore` 核心向量/字节池占用的 Rust 堆内存（`Mapped` 态下 10 个只读段均为 0）。
     #[cfg(test)]
     pub fn approx_heap_bytes(&self) -> usize {
-        self.dir_arena.capacity()
-            + self.dir_str_offsets.capacity() * std::mem::size_of::<u32>()
-            + self.dir_sorted_ids.capacity() * std::mem::size_of::<u32>()
+        self.dir_arena.heap_bytes()
+            + self.dir_str_offsets.heap_bytes()
+            + self.dir_sorted_ids.heap_bytes()
             + self.dir_metas.capacity() * std::mem::size_of::<DirMeta>()
-            + self.dir_offsets.capacity() * std::mem::size_of::<u32>()
-            + self.dir_docs.capacity() * std::mem::size_of::<u32>()
-            + self.unique_names.capacity() * std::mem::size_of::<UniqueName>()
-            + self.lower_arena.capacity()
-            + self.orig_arena.capacity()
-            + self.pinyin_arena.capacity()
-            + self.entries.capacity() * std::mem::size_of::<CompactEntry>()
+            + self.dir_offsets.heap_bytes()
+            + self.dir_docs.heap_bytes()
+            + self.unique_names.heap_bytes()
+            + self.lower_arena.heap_bytes()
+            + self.orig_arena.heap_bytes()
+            + self.pinyin_arena.heap_bytes()
+            + self.entries.heap_bytes()
             + self.metas.capacity() * std::mem::size_of::<MetaCell>()
     }
 
@@ -1066,20 +1169,22 @@ impl IndexBuilder {
         dir_metas.shrink_to_fit();
 
         IndexStore {
-            dir_arena,
-            dir_str_offsets,
-            dir_sorted_ids,
-            dir_metas,
+            mmap_guard: None,
+            ro_id: 0,
+            dir_arena: RoBytes::from_vec(dir_arena),
+            dir_str_offsets: RoSlice::from_vec(dir_str_offsets),
+            dir_sorted_ids: RoSlice::from_vec(dir_sorted_ids),
+            dir_metas: Arc::new(dir_metas),
             saved_at_sec: 0,
             config_matches_snapshot: false,
-            dir_offsets,
-            dir_docs,
-            unique_names: self.unique_names,
-            lower_arena: self.lower_arena,
-            orig_arena: self.orig_arena,
-            pinyin_arena: self.pinyin_arena,
-            entries: self.entries,
-            metas: self.metas,
+            dir_offsets: RoSlice::from_vec(dir_offsets),
+            dir_docs: RoSlice::from_vec(dir_docs),
+            unique_names: RoSlice::from_vec(self.unique_names),
+            lower_arena: RoBytes::from_vec(self.lower_arena),
+            orig_arena: RoBytes::from_vec(self.orig_arena),
+            pinyin_arena: RoBytes::from_vec(self.pinyin_arena),
+            entries: RoSlice::from_vec(self.entries),
+            metas: Arc::new(self.metas),
         }
     }
 }

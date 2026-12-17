@@ -349,19 +349,38 @@ impl SearchEngine {
         let store = self.index.current_store();
         let hash = snapshot::config_hash(&cfg.roots, &cfg.exclude_names, &cfg.exclude_paths);
         let started = std::time::Instant::now();
-        match snapshot::save(&path, &store, hash, now as i64) {
-            Ok(()) => {
+        match snapshot::save_v4_ro_and_meta(&path, &store, hash, now as i64) {
+            Ok(maybe_mapped) => {
                 self.saved_persist_version
                     .fetch_max(snap_ver, Ordering::AcqRel);
                 self.saved_config_hash.store(hash, Ordering::Release);
-                crate::log_info!(
-                    "snapshot saved {} entries in {}ms",
-                    store.len(),
-                    started.elapsed().as_millis()
-                );
+                if let Some(mapped) = maybe_mapped {
+                    let new_ro_id = mapped.ro_id();
+                    let swapped = self.index.swap_mapped_store(&store.metas, mapped);
+                    if swapped {
+                        snapshot::cleanup_stale_files(&path, new_ro_id);
+                    }
+                    crate::log_info!(
+                        "snapshot v4 saved {} entries in {}ms (mapped_swap={})",
+                        store.len(),
+                        started.elapsed().as_millis(),
+                        swapped
+                    );
+                } else {
+                    crate::log_info!(
+                        "snapshot v4 meta saved {} entries in {}ms",
+                        store.len(),
+                        started.elapsed().as_millis()
+                    );
+                }
             }
             Err(err) => crate::log_warn!("snapshot save failed: kind={:?}", err.kind()),
         }
+    }
+
+    /// 退后台/托盘闲置时通知内核回收只读 `mmap` 干净页，压低常驻 RSS。
+    pub fn trim_memory(&self) {
+        self.index.current_store().trim_memory();
     }
 
     /// 异步落盘（供扫描线程回调使用），通过 `snapshot_io_lock` + `snapshot_seq` 保证顺序不倒挂。
@@ -643,7 +662,7 @@ mod tests {
             .join(format!("engine_flush_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&cache);
         std::fs::create_dir_all(&cache).unwrap();
-        let snap_path = cache.join(snapshot::SNAPSHOT_FILE);
+        let snap_path = cache.join(snapshot::MANIFEST_FILE);
 
         let engine = SearchEngine::new();
         {

@@ -249,6 +249,7 @@ declare const engine: {
     maxDepth: number,
     metric: number
   ): TreemapResult;
+  trimMemory(): void;
 };
 
 export default engine;
