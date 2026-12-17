@@ -38,6 +38,12 @@ const FEATURE_ITEMS: FeatureGuideItem[] = [
     colors: ['#D97706', '#F59E0B'],
   },
   {
+    title: '全局快搜',
+    desc: '随时按快捷键唤起悬浮搜索条，关闭主窗自动驻留系统托盘；可在右上角设置中自定义热键。',
+    icon: $r('sys.symbol.bolt_fill'),
+    colors: ['#2563EB', '#60A5FA'],
+  },
+  {
     title: '空间分布',
     desc: '顶部切换到「空间分布」，用面积透视各目录磁盘占用，支持滚轮缩放与逐层下钻。',
     icon: $r('sys.symbol.externaldrive'),
@@ -81,8 +87,10 @@ const TREEMAP_SHORTCUT_ITEMS: ShortcutGuideItem[] = [
 @ComponentV2
 export struct HelpGuideSheet {
   @Param sheetWidth: number = 460;
+  @Param activeHotkeyLabel: string = '';
   @Event onClose: () => void = (): void => {};
   @Event onTrySyntax: (sample: string) => void = (_sample: string): void => {};
+  @Event onOpenSettings: () => void = (): void => {};
 
   @Builder
   private sectionTitle(text: string) {
@@ -158,6 +166,64 @@ export struct HelpGuideSheet {
 
       Scroll() {
         Column({ space: AppSpace.lg }) {
+          // 0. 全局快搜热键速览条
+          Row({ space: 10 }) {
+            Stack() {
+              SymbolGlyph($r('sys.symbol.bolt_fill'))
+                .fontSize(15)
+                .renderingStrategy(SymbolRenderingStrategy.MULTIPLE_COLOR)
+                .fontColor(['#2563EB', '#60A5FA'])
+            }
+            .width(32)
+            .height(32)
+            .borderRadius(9)
+            .backgroundColor(AppColor.select)
+            .flexShrink(0)
+
+            Column({ space: 2 }) {
+              Row({ space: 6 }) {
+                Text('随时按')
+                  .fontSize(AppText.caption)
+                  .fontColor(AppColor.textSecondary)
+                Text(this.activeHotkeyLabel.length > 0 && this.activeHotkeyLabel !== '未启用'
+                  ? this.activeHotkeyLabel
+                  : '未设置热键')
+                  .fontSize(AppText.micro)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor(AppColor.textEmphasize)
+                  .padding({ left: 7, right: 7, top: 2, bottom: 2 })
+                  .borderRadius(6)
+                  .backgroundColor(AppColor.rowSelected)
+                Text('呼出快搜')
+                  .fontSize(AppText.caption)
+                  .fontColor(AppColor.textSecondary)
+              }
+              Text('关闭主窗自动收进右上角托盘，不打扰桌面')
+                .fontSize(AppText.micro)
+                .fontColor(AppColor.textTertiary)
+            }
+            .alignItems(HorizontalAlign.Start)
+            .layoutWeight(1)
+
+            Text('修改热键')
+              .fontSize(AppText.caption)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(AppColor.textEmphasize)
+              .padding({ left: 10, right: 10, top: 5, bottom: 5 })
+              .borderRadius(8)
+              .backgroundColor(AppColor.subtleSurface)
+              .hoverEffect(HoverEffect.Highlight)
+              .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+              .onClick(() => {
+                this.onOpenSettings();
+              })
+          }
+          .width('100%')
+          .padding(12)
+          .borderRadius(AppRadius.card)
+          .backgroundColor(AppColor.surface)
+          .border({ width: 0.6, color: AppColor.cardBorder })
+
           // 1. 核心能力
           Column() {
             this.sectionTitle('核心能力')

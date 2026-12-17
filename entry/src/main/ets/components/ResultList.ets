@@ -57,14 +57,11 @@ export struct ResultList {
       return true;
     }
     const path: string = this.vm.hits[index].path;
-    return path === this.vm.selectedPath || (this.contextMenuPath.length > 0 && path === this.contextMenuPath);
+    return this.vm.isPathSelected(path) || (this.contextMenuPath.length > 0 && path === this.contextMenuPath);
   }
 
   private hasActiveFilter(): boolean {
-    return this.vm.query.trim().length > 0
-      || this.vm.queryTokens.length > 0
-      || this.vm.activeMask !== KIND_ALL
-      || this.vm.extFilter.length > 0;
+    return this.vm.query.trim().length > 0 || this.vm.hasNonQueryFilters();
   }
 
   private emptyTitle(): string {
@@ -84,8 +81,15 @@ export struct ResultList {
     if (this.vm.selectedCount === 0) {
       return '请在右上角「范围」中勾选要索引的个人目录';
     }
+    if (this.vm.hasNonQueryFilters()) {
+      const labels = this.vm.activeFilterLabels();
+      if (labels.length > 0) {
+        return `当前筛选：${labels.join(' · ')}`;
+      }
+      return '当前启用了筛选条件，可尝试清除筛选后重搜';
+    }
     if (this.hasActiveFilter()) {
-      return '试试减少关键词、切换左侧分类或清除后缀筛选';
+      return '试试减少关键词或检查拼写';
     }
     if (this.vm.indexedCount === 0) {
       return '可在右上角「范围」中添加更多目录，或点击顶栏刷新重新扫描';
@@ -95,12 +99,28 @@ export struct ResultList {
 
   build() {
     Column() {
-      // 表头：精简只展示「匹配 n 项」，去掉底部分割线让列表自然衔接
+      // 表头：精简只展示「匹配 n 项」，多选态下右侧轻提示「已选 m 项 · 取消」
       Row() {
         Text(`匹配 ${this.vm.totalMatched} 项`)
           .fontSize(12)
           .fontWeight(FontWeight.Medium)
           .fontColor(AppColor.textTertiary)
+        Blank()
+        if (this.vm.selectedPaths.length > 1) {
+          Row({ space: 8 }) {
+            Text(`已选 ${this.vm.selectedPaths.length} 项`)
+              .fontSize(12)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(AppColor.textEmphasize)
+            Text('取消多选')
+              .fontSize(12)
+              .fontColor(AppColor.textTertiary)
+              .hoverEffect(HoverEffect.Highlight)
+              .onClick(() => {
+                this.vm.clearMultiSelect();
+              })
+          }
+        }
       }
       .width('100%')
       .height(32)
@@ -238,6 +258,33 @@ export struct ResultList {
           Text(this.emptySubtitle())
             .fontSize(AppText.caption)
             .fontColor(AppColor.textSecondary)
+            .maxLines(2)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .textAlign(TextAlign.Center)
+            .constraintSize({ maxWidth: 360 })
+
+          if (this.vm.hasNonQueryFilters()) {
+            Row({ space: 6 }) {
+              SymbolGlyph($r('sys.symbol.magnifyingglass'))
+                .fontSize(13)
+                .fontColor([AppColor.textEmphasize])
+              Text(this.vm.query.trim().length > 0 ? '在全部文件中搜索' : '清除全部筛选')
+                .fontSize(AppText.caption)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(AppColor.textEmphasize)
+            }
+            .height(32)
+            .padding({ left: 14, right: 14 })
+            .margin({ top: AppSpace.xs })
+            .borderRadius(16)
+            .backgroundColor(AppColor.select)
+            .border({ width: 0.6, color: AppColor.glassBorder })
+            .hoverEffect(HoverEffect.Highlight)
+            .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+            .onClick(() => {
+              this.vm.clearAllFiltersKeepQuery();
+            })
+          }
         }
         .width('100%')
         .layoutWeight(1)
@@ -266,16 +313,17 @@ export struct ResultList {
                 ListItem() {
                   ResultRow({
                     item: ri.item,
-                    selected: ri.item.path === this.vm.selectedPath,
+                    selected: this.vm.isPathSelected(ri.item.path),
                     hideDivider: this.hideDividerAfter(ri.index),
                     contextMenuFocused: this.contextMenuPath.length > 0 && ri.item.path === this.contextMenuPath,
                     contextMenuDimmed: this.contextMenuPath.length > 0 && ri.item.path !== this.contextMenuPath,
                     rowIndex: ri.index,
                     animBatch: this.vm.animBatch,
                     animBatchAt: this.vm.animBatchAt,
-                    onSelect: () => {
+                    onSelect: (ctrl: boolean, shift: boolean) => {
                       this.onRowInteract();
-                      this.vm.selectItem(ri.item);
+                      this.vm.recordRecentSearch();
+                      this.vm.selectItem(ri.item, ctrl, shift);
                     },
                     onHoverChanged: (hovered: boolean) => {
                       if (hovered) {
@@ -367,16 +415,17 @@ export struct ResultList {
                   ListItem() {
                     ResultRow({
                       item: simItem,
-                      selected: simItem.path === this.vm.selectedPath,
+                      selected: this.vm.isPathSelected(simItem.path),
                       hideDivider: simIdx === this.vm.similarHits.length - 1,
                       contextMenuFocused: this.contextMenuPath.length > 0 && simItem.path === this.contextMenuPath,
                       contextMenuDimmed: this.contextMenuPath.length > 0 && simItem.path !== this.contextMenuPath,
                       rowIndex: this.vm.hits.length + 1 + simIdx,
                       animBatch: this.vm.animBatch,
                       animBatchAt: this.vm.animBatchAt,
-                      onSelect: () => {
+                      onSelect: (ctrl: boolean, shift: boolean) => {
                         this.onRowInteract();
-                        this.vm.selectItem(simItem);
+                        this.vm.recordRecentSearch();
+                        this.vm.selectItem(simItem, ctrl, shift);
                       },
                       onHoverChanged: (_hovered: boolean) => {},
                       onContextMenuOpen: (path: string) => {

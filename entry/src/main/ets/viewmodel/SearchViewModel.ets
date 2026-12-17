@@ -5,7 +5,14 @@ import { EngineStatus, FileMeta, SearchHit } from 'libfilesearch.so';
 import { DEFAULT_DISPLAY_COUNT, LOG_DOMAIN, LOG_TAG, HYDRATE_BUFFER, HYDRATE_MAX, MAX_RESULTS, PROGRESS_POLL_MS, RESCAN_MIN_INTERVAL_MS, SEARCH_DEBOUNCE_MS } from '../common/constants/AppConfig';
 import {
   KIND_ALL,
+  KIND_ARCHIVE,
+  KIND_AUDIO,
+  KIND_CODE,
+  KIND_DOCUMENT,
   KIND_FOLDER,
+  KIND_IMAGE,
+  KIND_OTHER,
+  KIND_VIDEO,
   SEARCH_MODE_PRIMARY,
   SEARCH_MODE_SIMILAR_ONLY,
   SORT_NAME,
@@ -20,7 +27,7 @@ import { SearchSeqGate } from '../domain/SearchSeqGate';
 import { HandoffPayload } from '../domain/QuickSessionState';
 import { normalizeExtInput } from '../domain/ExtFilter';
 import { extsMatchMask } from '../domain/ExtTable';
-import { sortScanRoots } from '../common/util/FileKindIcon';
+import { scanRootLabel, sortScanRoots } from '../common/util/FileKindIcon';
 import { MERGE_DROP, MERGE_NEW, planMerge } from '../domain/ResultMerge';
 import {
   composeFullQuery,
@@ -33,6 +40,15 @@ import {
 } from '../domain/QueryTokens';
 import { ScanConfig } from '../domain/ScanConfig';
 import { ScanRootManager } from '../domain/ScanRootManager';
+import {
+  emptyMultiSelect,
+  MultiSelectState,
+  reconcileMultiSelect,
+  selectMultiRange,
+  selectSinglePath,
+  toggleMultiSelectPath
+} from '../domain/MultiSelectModel';
+import { pushRecentSearch, removeRecentSearch } from '../domain/RecentSearchHistory';
 import { SimilarListModel, SimilarMappingInput, SimilarRowRef, SimilarSectionState } from '../domain/SimilarListModel';
 
 /**
@@ -112,6 +128,9 @@ export class SearchViewModel {
   /** 当前选中的列表行路径与条目（供右侧快速预览栏联动）。 */
   @Trace selectedPath: string = '';
   @Trace selectedItem: ResultItem | null = null;
+  /** 多选路径列表（至少包含 selectedPath，长度 > 1 时进入多选汇总态）。 */
+  @Trace selectedPaths: string[] = [];
+  private multiSelectAnchor: string = '';
 
   /** 右侧详情栏显隐控制。 */
   @Trace showPreview: boolean = true;
@@ -147,7 +166,17 @@ export class SearchViewModel {
   @Trace similarFocused: boolean = false;
   /** 本次含元数据条件（size:/dm:）查询时后端元数据是否仍在校准中。 */
   @Trace queryCalibratingHint: boolean = false;
+  /** 首次授权并完成首次扫描后递增，驱动界面自动弹出使用指南抽屉。 */
+  @Trace onboardingGuideTrigger: number = 0;
+  /** 最近有效搜索历史（仅记录回车或点击命中项时的词，最多 6 条）。 */
+  @Trace recentSearches: string[] = [];
   private similarSeq: number = 0;
+  /** 是否已经展示过首次使用指南（持久化在 PreferenceStore）。 */
+  private onboardingGuideShown: boolean = false;
+  /** 冷启动异步读盘完成前，用户是否已手动打开过使用指南。 */
+  private userMarkedGuideShown: boolean = false;
+  /** 本次会话启动时处于未授权态且尚未看过指南，待首次扫描完毕后触发。 */
+  private pendingOnboardingGuide: boolean = false;
 
   private rootManager: ScanRootManager | null = null;
   private destroyed: boolean = false;
@@ -210,6 +239,12 @@ export class SearchViewModel {
         this.sortOrder = await this.prefs.readSortOrder(SortOrder.defaultOrder());
       }
       this.frecencyEnabled = await this.prefs.readFrecencyEnabled(true);
+      const persistedGuideShown: boolean = await this.prefs.readOnboardingGuideShown(false);
+      this.onboardingGuideShown = this.userMarkedGuideShown || persistedGuideShown;
+      if (this.userMarkedGuideShown && !persistedGuideShown) {
+        this.prefs.saveOnboardingGuideShown(true);
+      }
+      this.recentSearches = await this.prefs.readRecentSearches();
       SearchRepository.setFrecencyEnabled(this.frecencyEnabled);
       if (this.userSetDisplayCount || this.userSetSortOrder) {
         this.persistPrefs();
@@ -227,9 +262,66 @@ export class SearchViewModel {
     this.syncSelection();
     this.initialized = true;
     if (!this.authorized) {
+      if (!this.onboardingGuideShown) {
+        this.pendingOnboardingGuide = true;
+      }
       return;
     }
     this.applyScanConfig(false);
+  }
+
+  /** 标记首次使用指南已展示（自动弹出或用户手动打开时均调用），防止重复自动弹出。 */
+  markOnboardingGuideShown(): void {
+    this.userMarkedGuideShown = true;
+    this.pendingOnboardingGuide = false;
+    if (this.onboardingGuideShown) {
+      return;
+    }
+    this.onboardingGuideShown = true;
+    if (this.prefs !== null) {
+      this.prefs.saveOnboardingGuideShown(true);
+    }
+  }
+
+  /** 将当前或指定有效关键词记入最近搜索历史并持久化（仅在提交/打开结果时调用）。 */
+  recordRecentSearch(raw?: string): void {
+    const candidate: string = raw !== undefined ? raw : this.query;
+    const next: string[] = pushRecentSearch(this.recentSearches, candidate);
+    if (next.length === this.recentSearches.length &&
+      next.every((v: string, idx: number): boolean => v === this.recentSearches[idx])) {
+      return;
+    }
+    this.recentSearches = next;
+    if (this.prefs !== null) {
+      this.prefs.saveRecentSearches(next);
+    }
+  }
+
+  /** 点击最近搜索胶囊：直接填入关键词并立即搜索。 */
+  applyRecentSearch(term: string): void {
+    this.query = term;
+    this.recordRecentSearch(term);
+    this.doSearch(true);
+  }
+
+  /** 删除单条最近搜索记录。 */
+  removeRecentSearchItem(term: string): void {
+    const next: string[] = removeRecentSearch(this.recentSearches, term);
+    this.recentSearches = next;
+    if (this.prefs !== null) {
+      this.prefs.saveRecentSearches(next);
+    }
+  }
+
+  /** 清空全部最近搜索记录。 */
+  clearRecentSearches(): void {
+    if (this.recentSearches.length === 0) {
+      return;
+    }
+    this.recentSearches = [];
+    if (this.prefs !== null) {
+      this.prefs.saveRecentSearches([]);
+    }
   }
 
   /** 把当前偏好写回磁盘。失败静默：下次启动回到默认值，不影响本会话。 */
@@ -307,6 +399,9 @@ export class SearchViewModel {
       this.queryTokens = next;
       this.query = extracted.rest;
     } else {
+      if (value === this.query) {
+        return;
+      }
       this.query = value;
     }
     this.scheduleSearch();
@@ -385,6 +480,70 @@ export class SearchViewModel {
       return;
     }
     this.activeRootPath = '';
+    this.doSearch(true);
+  }
+
+  /** 是否存在除普通关键词之外的附加筛选条件（分类 / 目录 / 后缀 / 条件胶囊）。 */
+  hasNonQueryFilters(): boolean {
+    return this.activeMask !== KIND_ALL
+      || this.activeRootPath.length > 0
+      || this.extFilter.length > 0
+      || this.queryTokens.length > 0;
+  }
+
+  /** 汇总当前生效的附加筛选文案，供无结果空态清晰提示。 */
+  activeFilterLabels(): string[] {
+    const labels: string[] = [];
+    if (this.activeMask !== KIND_ALL) {
+      const maskLabel = this.kindMaskLabel(this.activeMask);
+      if (maskLabel.length > 0) {
+        labels.push(maskLabel);
+      }
+    }
+    if (this.activeRootPath.length > 0) {
+      labels.push(scanRootLabel(this.activeRootPath));
+    }
+    if (this.extFilter.length > 0) {
+      labels.push(this.extFilter.map((e: string): string => `.${e}`).join(' / '));
+    }
+    for (const tok of this.queryTokens) {
+      labels.push(tok.label);
+    }
+    return labels;
+  }
+
+  private kindMaskLabel(mask: number): string {
+    switch (mask) {
+      case KIND_DOCUMENT:
+        return '文档';
+      case KIND_IMAGE:
+        return '图片';
+      case KIND_VIDEO:
+        return '视频';
+      case KIND_AUDIO:
+        return '音频';
+      case KIND_ARCHIVE:
+        return '压缩包';
+      case KIND_CODE:
+        return '代码';
+      case KIND_FOLDER:
+        return '文件夹';
+      case KIND_OTHER:
+        return '其他';
+      default:
+        return '';
+    }
+  }
+
+  /** 一键清空分类、目录、后缀与条件胶囊，保留搜索框关键词并立即在全部文件中重搜。 */
+  clearAllFiltersKeepQuery(): void {
+    if (!this.hasNonQueryFilters()) {
+      return;
+    }
+    this.activeMask = KIND_ALL;
+    this.activeRootPath = '';
+    this.extFilter = [];
+    this.queryTokens = [];
     this.doSearch(true);
   }
 
@@ -545,11 +704,124 @@ export class SearchViewModel {
     }
   }
 
-  /** 选中某一行用于右侧预览栏展示。 */
-  selectItem(item: ResultItem): void {
+  /** 选中某一行（支持 Ctrl 切换多选与 Shift 区间多选）并联动右侧详情栏。 */
+  selectItem(item: ResultItem, ctrl: boolean = false, shift: boolean = false): void {
     this.similarFocused = false;
-    this.selectedPath = item.path;
-    this.selectedItem = item;
+    const currentState: MultiSelectState = {
+      paths: this.selectedPaths,
+      anchorPath: this.multiSelectAnchor,
+    };
+    let nextState: MultiSelectState;
+    if (shift) {
+      const hitPaths: string[] = this.hits.map((h: ResultItem): string => h.path);
+      if (hitPaths.indexOf(item.path) >= 0) {
+        nextState = selectMultiRange(currentState, hitPaths, item.path);
+      } else {
+        const simPaths: string[] = this.similarHits.map((s: ResultItem): string => s.path);
+        if (simPaths.indexOf(item.path) >= 0) {
+          nextState = selectMultiRange(currentState, simPaths, item.path);
+        } else {
+          nextState = selectSinglePath(item.path);
+        }
+      }
+    } else if (ctrl) {
+      nextState = toggleMultiSelectPath(currentState, item.path);
+    } else {
+      nextState = selectSinglePath(item.path);
+    }
+    this.selectedPaths = nextState.paths;
+    this.multiSelectAnchor = nextState.anchorPath;
+    if (nextState.paths.indexOf(item.path) >= 0) {
+      this.selectedPath = item.path;
+      this.selectedItem = item;
+    } else if (nextState.paths.length > 0) {
+      const lastPath: string = nextState.paths[nextState.paths.length - 1];
+      this.selectedPath = lastPath;
+      this.selectedItem = this.findItemByPath(lastPath);
+    }
+    // 跨屏 Shift 多选可能包含尚未水合的行，补一次水合确保汇总总大小准确。
+    if (nextState.paths.length > 1) {
+      const selected: ResultItem[] = this.selectedItems;
+      for (let i = 0; i < selected.length; i += HYDRATE_MAX) {
+        this.hydrateItems(selected.slice(i, i + HYDRATE_MAX));
+      }
+    }
+  }
+
+  isPathSelected(path: string): boolean {
+    if (this.selectedPaths.length > 0) {
+      return this.selectedPaths.indexOf(path) >= 0;
+    }
+    return path.length > 0 && path === this.selectedPath;
+  }
+
+  /** V2 计算属性：缓存当前选中项数组，避免父组件无关刷新时重复分配数组触发 PreviewPane 重绘。 */
+  @Computed
+  get selectedItems(): ResultItem[] {
+    if (this.selectedPaths.length === 0) {
+      return this.selectedItem !== null ? [this.selectedItem] : [];
+    }
+    const items: ResultItem[] = [];
+    for (const p of this.selectedPaths) {
+      const found: ResultItem | null = this.findItemByPath(p);
+      if (found !== null) {
+        items.push(found);
+      }
+    }
+    if (items.length === 0 && this.selectedItem !== null) {
+      return [this.selectedItem];
+    }
+    return items;
+  }
+
+  getSelectedItems(): ResultItem[] {
+    return this.selectedItems;
+  }
+
+  clearMultiSelect(): void {
+    if (this.selectedPaths.length <= 1) {
+      return;
+    }
+    const keep: string = this.selectedPath.length > 0 ? this.selectedPath : this.selectedPaths[0];
+    this.selectedPaths = keep.length > 0 ? [keep] : [];
+    this.multiSelectAnchor = keep;
+    this.selectedPath = keep;
+    this.selectedItem = keep.length > 0 ? this.findItemByPath(keep) : null;
+  }
+
+  private findItemByPath(path: string): ResultItem | null {
+    const inHits = this.hits.find((it: ResultItem): boolean => it.path === path);
+    if (inHits !== undefined) {
+      return inHits;
+    }
+    const inSim = this.similarHits.find((it: ResultItem): boolean => it.path === path);
+    return inSim !== undefined ? inSim : null;
+  }
+
+  private syncMultiSelectWithList(): void {
+    const visiblePaths: string[] = [];
+    for (const h of this.hits) {
+      visiblePaths.push(h.path);
+    }
+    for (const s of this.similarHits) {
+      visiblePaths.push(s.path);
+    }
+    const reconciled: MultiSelectState = reconcileMultiSelect(
+      { paths: this.selectedPaths, anchorPath: this.multiSelectAnchor },
+      visiblePaths,
+      this.selectedPath
+    );
+    this.selectedPaths = reconciled.paths;
+    this.multiSelectAnchor = reconciled.anchorPath;
+    // 强制保持不变量：主选中项必须落在已存活的 selectedPaths 内，避免高亮行与详情栏脱节。
+    if (reconciled.paths.length === 0) {
+      this.selectedPath = '';
+      this.selectedItem = null;
+    } else if (reconciled.paths.indexOf(this.selectedPath) < 0) {
+      const primary: string = reconciled.paths[reconciled.paths.length - 1];
+      this.selectedPath = primary;
+      this.selectedItem = this.findItemByPath(primary);
+    }
   }
 
   /**
@@ -566,7 +838,7 @@ export class SearchViewModel {
     const prevCount: number = this.hits.length;
     const prevIndex: number = this.hits.findIndex((it: ResultItem): boolean => matchesDeleted(it.path));
     const nextHits: ResultItem[] = this.hits.filter((it: ResultItem): boolean => !matchesDeleted(it.path));
-    const removedCount: number = Math.max(1, prevCount - nextHits.length);
+    const removedCount: number = prevCount - nextHits.length;
     this.lastRawHits = this.lastRawHits.filter((h: SearchHit): boolean => !matchesDeleted(h.path));
     this.similarHits = this.similarHits.filter((it: ResultItem): boolean => !matchesDeleted(it.path));
     this.hits = nextHits;
@@ -589,6 +861,7 @@ export class SearchViewModel {
         this.selectedItem = null;
       }
     }
+    this.syncMultiSelectWithList();
   }
 
   /**
@@ -645,6 +918,8 @@ export class SearchViewModel {
       : this.similarHits[resolved.index];
     this.selectedPath = target.path;
     this.selectedItem = target;
+    this.selectedPaths = [target.path];
+    this.multiSelectAnchor = target.path;
     return nextRow;
   }
 
@@ -850,6 +1125,8 @@ export class SearchViewModel {
     this.totalMatched = 0;
     this.selectedItem = null;
     this.selectedPath = '';
+    this.selectedPaths = emptyMultiSelect().paths;
+    this.multiSelectAnchor = '';
     this.searchCostMs = 0;
     this.similarState = 'hidden';
     this.similarHits = [];
@@ -1138,6 +1415,8 @@ export class SearchViewModel {
     if (next.length === 0) {
       this.selectedItem = null;
       this.selectedPath = '';
+      this.selectedPaths = [];
+      this.multiSelectAnchor = '';
     } else {
       const kept: ResultItem | undefined = next.find((it: ResultItem): boolean => it.path === this.selectedPath);
       if (kept !== undefined) {
@@ -1146,6 +1425,7 @@ export class SearchViewModel {
         this.selectedItem = next[0];
         this.selectedPath = next[0].path;
       }
+      this.syncMultiSelectWithList();
     }
     // 复用率是这条通路的验收指标：扫描期轮询应当全部 reuse、created=0。
     hilog.debug(LOG_DOMAIN, LOG_TAG,
@@ -1220,6 +1500,9 @@ export class SearchViewModel {
       }
       hilog.info(LOG_DOMAIN, LOG_TAG,
         `phase1 namespace scan finished in ${this.scanCostMs}ms, files=${count}`);
+      if (this.pendingOnboardingGuide && !this.onboardingGuideShown) {
+        this.onboardingGuideTrigger += 1;
+      }
     } else if (!wasCalibrating && calibrating && this.calibrationStartedAt === 0) {
       this.calibrationStartedAt = Date.now();
     }

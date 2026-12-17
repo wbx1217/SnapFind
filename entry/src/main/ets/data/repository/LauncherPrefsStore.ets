@@ -8,10 +8,12 @@ const TAG: string = 'LauncherPrefsStore';
 const STORE_NAME: string = 'launcher_prefs';
 const KEY_CUSTOM_HOTKEY: string = 'custom_hotkey';
 const KEY_CLOSE_TO_TRAY: string = 'close_to_tray';
+const KEY_TRAY_HINT_SHOWN: string = 'tray_hint_shown';
 
 export interface LauncherPrefs {
   customHotkey: HotkeySpec | null;
   closeToTray: boolean;
+  trayHintShown: boolean;
 }
 
 /**
@@ -40,10 +42,11 @@ export class LauncherPrefsStore {
 
   async readAll(): Promise<LauncherPrefs> {
     if (this.store === null) {
-      return { customHotkey: null, closeToTray: true };
+      return { customHotkey: null, closeToTray: true, trayHintShown: false };
     }
     let customHotkey: HotkeySpec | null = null;
     let closeToTray: boolean = true;
+    let trayHintShown: boolean = false;
     try {
       const rawHotkey = await this.store.get(KEY_CUSTOM_HOTKEY, '');
       if (typeof rawHotkey === 'string' && rawHotkey.length > 0) {
@@ -58,7 +61,13 @@ export class LauncherPrefsStore {
     } catch (_err) {
       closeToTray = true;
     }
-    return { customHotkey, closeToTray };
+    try {
+      const rawHint = await this.store.get(KEY_TRAY_HINT_SHOWN, false);
+      trayHintShown = typeof rawHint === 'boolean' ? rawHint : false;
+    } catch (_err) {
+      trayHintShown = false;
+    }
+    return { customHotkey, closeToTray, trayHintShown };
   }
 
   saveCustomHotkey(spec: HotkeySpec | null): Promise<void> {
@@ -89,6 +98,22 @@ export class LauncherPrefsStore {
         await store.flush();
       } catch (err) {
         hilog.warn(LOG_DOMAIN, TAG, 'save close_to_tray failed: %{public}s', JSON.stringify(err));
+      }
+    });
+    return this.saveChain;
+  }
+
+  saveTrayHintShown(shown: boolean): Promise<void> {
+    if (this.store === null) {
+      return Promise.resolve();
+    }
+    const store = this.store;
+    this.saveChain = this.saveChain.then(async () => {
+      try {
+        await store.put(KEY_TRAY_HINT_SHOWN, shown);
+        await store.flush();
+      } catch (err) {
+        hilog.warn(LOG_DOMAIN, TAG, 'save tray_hint_shown failed: %{public}s', JSON.stringify(err));
       }
     });
     return this.saveChain;

@@ -1,6 +1,6 @@
 import { common, StartOptions, Want } from '@kit.AbilityKit';
 import { BusinessError } from '@kit.BasicServicesKit';
-import { display, window } from '@kit.ArkUI';
+import { display, promptAction, window } from '@kit.ArkUI';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { LOG_DOMAIN } from '../../common/constants/AppConfig';
 import { HotkeySpec } from '../../domain/QuickLauncherPolicy';
@@ -36,6 +36,7 @@ export class QuickLauncherCoordinator {
   private static quickVisible: boolean = false;
   private static mainHiddenInTray: boolean = false;
   private static closeToTray: boolean = true;
+  private static trayHintShown: boolean = false;
   private static customHotkey: HotkeySpec | null = null;
   private static lastHeightVp: number = QUICK_HEIGHT_ZERO_VP;
 
@@ -83,6 +84,11 @@ export class QuickLauncherCoordinator {
     await store.initialize();
     const prefs = await store.readAll();
     QuickLauncherCoordinator.closeToTray = prefs.closeToTray;
+    const alreadyShownInSession: boolean = QuickLauncherCoordinator.trayHintShown;
+    QuickLauncherCoordinator.trayHintShown = alreadyShownInSession || prefs.trayHintShown;
+    if (alreadyShownInSession && !prefs.trayHintShown) {
+      store.saveTrayHintShown(true);
+    }
     QuickLauncherCoordinator.customHotkey = prefs.customHotkey;
 
     await QuickLauncherCoordinator.hotkeyService.registerBest(prefs.customHotkey, () => {
@@ -376,6 +382,27 @@ export class QuickLauncherCoordinator {
   static hideMainToTray(): void {
     QuickLauncherCoordinator.mainHiddenInTray = true;
     QuickLauncherCoordinator.scheduleIdleTrim();
+    if (!QuickLauncherCoordinator.trayHintShown) {
+      QuickLauncherCoordinator.trayHintShown = true;
+      if (QuickLauncherCoordinator.prefsStore) {
+        QuickLauncherCoordinator.prefsStore.saveTrayHintShown(true);
+      }
+      if (QuickLauncherCoordinator.mainWindow) {
+        try {
+          const hotkey = QuickLauncherCoordinator.hotkeyService.getActiveLabel();
+          const hint = hotkey.length > 0 && hotkey !== '未启用'
+            ? `已收至右上角托盘，按 ${hotkey} 可随时快搜`
+            : '已收至右上角托盘，点击托盘图标可重新打开';
+          QuickLauncherCoordinator.mainWindow.getUIContext().getPromptAction().showToast({
+            message: hint,
+            duration: 2800,
+            showMode: promptAction.ToastShowMode.TOP_MOST
+          });
+        } catch (_err) {
+          // ignore
+        }
+      }
+    }
     const ctx = QuickLauncherCoordinator.mainContext;
     if (ctx) {
       ctx.hideAbility().catch((err: BusinessError) => {

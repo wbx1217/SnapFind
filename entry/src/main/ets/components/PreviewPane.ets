@@ -2,6 +2,7 @@ import { common } from '@kit.AbilityKit';
 import { KIND_FOLDER } from '../common/constants/SearchKinds';
 import { AppColor, AppRadius, AppSpace, AppText } from '../common/theme/AppTheme';
 import { kindSymbol, kindSymbolColors } from '../common/util/FileKindIcon';
+import { formatSize } from '../common/util/FormatUtils';
 import { ResultItem } from '../data/model/ResultItem';
 import { FileActionService } from '../data/service/FileActionService';
 
@@ -17,9 +18,12 @@ import { FileActionService } from '../data/service/FileActionService';
 export struct PreviewPane {
   @Param item: ResultItem | null = null;
   @Param selectedPath: string = '';
+  @Param selectedItems: ResultItem[] = [];
   @Param paneWidth: number = 276;
   @Event onInteract: () => void = (): void => {};
   @Event onRequestDelete: (item: ResultItem) => void = (_item: ResultItem): void => {};
+  @Event onBatchCopy: (items: ResultItem[]) => void = (_items: ResultItem[]): void => {};
+  @Event onBatchDelete: (items: ResultItem[]) => void = (_items: ResultItem[]): void => {};
 
   @Local locateBounce: number = 0;
   @Local shareBounce: number = 0;
@@ -165,9 +169,131 @@ export struct PreviewPane {
     .padding({ top: 10, bottom: 10 })
   }
 
+  private batchSummarySubtitle(): string {
+    let totalBytes: bigint = 0n;
+    let folderCount: number = 0;
+    let fileCount: number = 0;
+    for (const it of this.selectedItems) {
+      if (it.isFolder) {
+        folderCount += 1;
+      } else {
+        fileCount += 1;
+        if (it.verified && !it.failed && it.hit.size.length > 0) {
+          try {
+            const parsed: bigint = BigInt(it.hit.size);
+            if (parsed > 0n) {
+              totalBytes += parsed;
+            }
+          } catch (_err) {
+            // ignore malformed size string
+          }
+        }
+      }
+    }
+    const parts: string[] = [];
+    if (fileCount > 0) {
+      parts.push(`${fileCount} 个文件`);
+    }
+    if (folderCount > 0) {
+      parts.push(`${folderCount} 个文件夹`);
+    }
+    if (totalBytes > 0n) {
+      parts.push(`共 ${formatSize(totalBytes.toString())}`);
+    }
+    return parts.join(' · ');
+  }
+
   build() {
     Column() {
-      if (this.item === null) {
+      if (this.selectedItems.length > 1) {
+        Column() {
+          Column({ space: AppSpace.md }) {
+            Stack() {
+              SymbolGlyph($r('sys.symbol.doc_text_on_doc_text'))
+                .fontSize(36)
+                .renderingStrategy(SymbolRenderingStrategy.MULTIPLE_COLOR)
+                .fontColor(['#2563EB', '#60A5FA'])
+            }
+            .width(68)
+            .height(68)
+            .borderRadius(18)
+            .backgroundColor(AppColor.subtleSurface)
+
+            Column({ space: 4 }) {
+              Text(`已选 ${this.selectedItems.length} 项`)
+                .fontSize(AppText.section)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(AppColor.textPrimary)
+              Text(this.batchSummarySubtitle())
+                .fontSize(AppText.micro)
+                .fontColor(AppColor.textTertiary)
+                .textAlign(TextAlign.Center)
+                .maxLines(2)
+            }
+            .width('100%')
+            .alignItems(HorizontalAlign.Center)
+          }
+          .width('100%')
+          .padding({ left: AppSpace.lg, right: AppSpace.lg, top: AppSpace.xl })
+          .layoutWeight(1)
+          .justifyContent(FlexAlign.Center)
+
+          Divider().strokeWidth(0.5).color(AppColor.divider)
+
+          Column({ space: AppSpace.sm }) {
+            Row({ space: 6 }) {
+              SymbolGlyph($r('sys.symbol.doc_text_on_doc_text'))
+                .fontSize(15)
+                .fontColor([Color.White])
+              Text('复制')
+                .fontSize(AppText.body)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(Color.White)
+            }
+            .width('100%')
+            .height(36)
+            .justifyContent(FlexAlign.Center)
+            .borderRadius(10)
+            .linearGradient({
+              direction: GradientDirection.Bottom,
+              colors: [['#3B82F6', 0.0], ['#2563EB', 1.0]],
+            })
+            .shadow({ radius: 6, color: 'rgba(37, 99, 235, 0.14)', offsetY: 2 })
+            .hoverEffect(HoverEffect.Highlight)
+            .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.97 })
+            .onClick(() => {
+              this.onInteract();
+              this.onBatchCopy(this.selectedItems);
+            })
+
+            Row({ space: 6 }) {
+              SymbolGlyph($r('sys.symbol.trash'))
+                .fontSize(15)
+                .fontColor([AppColor.danger])
+              Text('移入回收站')
+                .fontSize(AppText.body)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(AppColor.danger)
+            }
+            .width('100%')
+            .height(36)
+            .justifyContent(FlexAlign.Center)
+            .borderRadius(10)
+            .backgroundColor(AppColor.subtleSurface)
+            .border({ width: 0.6, color: AppColor.cardBorder })
+            .hoverEffect(HoverEffect.Highlight)
+            .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.97 })
+            .onClick(() => {
+              this.onInteract();
+              this.onBatchDelete(this.selectedItems);
+            })
+          }
+          .width('100%')
+          .padding(AppSpace.md)
+        }
+        .width('100%')
+        .height('100%')
+      } else if (this.item === null) {
         Column({ space: AppSpace.sm }) {
           Stack() {
             SymbolGlyph($r('sys.symbol.info_circle'))

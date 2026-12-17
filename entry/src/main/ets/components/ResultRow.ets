@@ -29,7 +29,7 @@ export struct ResultRow {
   @Param rowIndex: number = 0;
   @Param animBatch: number = 0;
   @Param animBatchAt: number = 0;
-  @Event onSelect: () => void = (): void => {};
+  @Event onSelect: (ctrl: boolean, shift: boolean) => void = (_ctrl: boolean, _shift: boolean): void => {};
   @Event onHoverChanged: (hovered: boolean) => void = (): void => {};
   @Event onContextMenuOpen: (path: string) => void = (): void => {};
   @Event onContextMenuClose: (path: string) => void = (): void => {};
@@ -362,10 +362,24 @@ export struct ResultRow {
         this.hoverScale = isHover ? 1.011 : 1.0;
       });
     })
-    .onClick(() => {
-      // 单击立刻选中联动预览（不与 TapGesture 竞争，零延迟）；320ms 内二次点击判定为双击打开。
+    .onClick((event: ClickEvent) => {
+      // 单击立刻选中联动预览（不与 TapGesture 竞争，零延迟）；按住 Ctrl/Shift 进入多选模式；320ms 内普通双击打开。
+      let ctrl: boolean = false;
+      let shift: boolean = false;
+      try {
+        if (event.getModifierKeyState !== undefined) {
+          ctrl = event.getModifierKeyState(['Ctrl']);
+          shift = event.getModifierKeyState(['Shift']);
+        }
+      } catch (_err) {
+        // ignore
+      }
+      this.onSelect(ctrl, shift);
+      if (ctrl || shift) {
+        this.lastClickAt = 0;
+        return;
+      }
       const now: number = Date.now();
-      this.onSelect();
       if (now - this.lastClickAt <= 320) {
         this.lastClickAt = 0;
         this.openNow();
@@ -393,7 +407,9 @@ export struct ResultRow {
       borderRadius: 12,
       aboutToAppear: () => {
         this.activeMenuPath = this.item.path;
-        this.onSelect();
+        if (!this.selected) {
+          this.onSelect(false, false);
+        }
         this.onContextMenuOpen(this.activeMenuPath);
       },
       aboutToDisappear: () => {

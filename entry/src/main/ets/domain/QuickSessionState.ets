@@ -6,7 +6,7 @@ export type DismissReason = 'light_dismiss' | 'escape' | 'hotkey_toggle' | 'exec
 /** 浮窗视觉阶段：零态单行、有词无结果空态、或 1..7 条结果展开态。 */
 export type QuickVisualPhase = 'zero' | 'empty' | 'results';
 
-export type ReinvokeDecision = 'keep_and_select' | 'reset';
+export type ReinvokeDecision = 'keep_and_select' | 'keep' | 'reset';
 
 export interface HandoffPayload {
   rawQuery: string;
@@ -92,8 +92,9 @@ export class QuickSessionState {
     if (!hasQueryOrTokens) {
       return 'reset';
     }
+    // 首次创建窗口尚未发生过任何收起，但用户已抢在 WINDOW_ACTIVE 前输入：保留用户输入且不全选，避免覆盖正在打的字。
     if (this.lastDismissReason === null || this.lastDismissAt < 0) {
-      return 'reset';
+      return 'keep';
     }
     if (this.lastDismissReason === 'executed' || this.lastDismissReason === 'handoff') {
       return 'reset';

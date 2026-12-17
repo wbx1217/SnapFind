@@ -26,7 +26,7 @@ import { TreemapCanvas } from '../components/TreemapCanvas';
 import { TreemapInspector } from '../components/TreemapInspector';
 import { ResultItem } from '../data/model/ResultItem';
 import { SearchRepository } from '../data/repository/SearchRepository';
-import { FileActionService } from '../data/service/FileActionService';
+import { CopyFileTarget, FileActionService } from '../data/service/FileActionService';
 import { SearchViewModel } from '../viewmodel/SearchViewModel';
 import { TreemapViewModel } from '../viewmodel/TreemapViewModel';
 
@@ -81,19 +81,22 @@ struct Index {
   @Local showScopeSheet: boolean = false;
   @Local showHelpSheet: boolean = false;
   @Local showSettingsSheet: boolean = false;
+  @Local activeHotkeyLabel: string = '';
   @Local scopeInitialSetup: boolean = false;
   @Local scopeCloseToken: number = 0;
   private listScroller: Scroller = new Scroller();
   private searchController: TextInputController = new TextInputController();
   private userToggledPanes: boolean = false;
   @Local searchInputFocused: boolean = false;
+  @Local showRecentSearches: boolean = false;
+  private recentBlurTimer: number = -1;
   @Local showTokenOverflowPopup: boolean = false;
   @Local searchBarWidth: number = 460;
   @Local showQuickActions: boolean = false;
   @Local quickActionIndex: number = 0;
   private deleteDialogOpen: boolean = false;
   private deleteDialogId: number = -1;
-  private pendingDeleteTarget: ResultItem | null = null;
+  private pendingDeleteTargets: ResultItem[] = [];
   private deletingPaths: Set<string> = new Set<string>();
   private searchCursorStart: number = 0;
   private searchCursorEnd: number = 0;
@@ -101,6 +104,7 @@ struct Index {
   private disposed: boolean = false;
   private authorizing: boolean = false;
   private openingDirectory: boolean = false;
+  private onboardingGuideTimer: number = -1;
   /** 同一份引擎状态既喂列表也喂空间视图；保存引用以便销毁时精确反注册。 */
   private statusListener: (status: EngineStatus) => void = (status: EngineStatus): void => {
     this.treemapVm.onEngineStatus(status);
@@ -122,6 +126,7 @@ struct Index {
   aboutToAppear(): void {
     this.disposed = false;
     this.vm.onStatus(this.statusListener);
+    this.activeHotkeyLabel = QuickLauncherCoordinator.getActiveHotkeyLabel();
     QuickLauncherCoordinator.setMainCallbacks(
       (payload: HandoffPayload) => {
         // 移交回主窗时自动收起所有抽屉与弹层，确保用户第一时间看到搜索结果
@@ -143,7 +148,9 @@ struct Index {
       () => {
         this.vm.rescan();
       },
-      null
+      () => {
+        this.activeHotkeyLabel = QuickLauncherCoordinator.getActiveHotkeyLabel();
+      }
     );
     this.initApp();
   }
@@ -152,8 +159,35 @@ struct Index {
     this.vm.refreshWatchedRoots();
   }
 
+  @Monitor('vm.onboardingGuideTrigger')
+  onOnboardingGuideTrigger(): void {
+    if (this.vm.onboardingGuideTrigger <= 0 || this.disposed) {
+      return;
+    }
+    if (this.onboardingGuideTimer >= 0) {
+      clearTimeout(this.onboardingGuideTimer);
+    }
+    // 稍作缓冲让首屏扫描结果先呈现，再平滑滑出使用指南；若用户正打开其它弹层则不打断。
+    this.onboardingGuideTimer = setTimeout(() => {
+      this.onboardingGuideTimer = -1;
+      if (this.disposed || this.showHelpSheet || this.showScopeSheet || this.showSettingsSheet ||
+        this.showQuickActions || this.deleteDialogOpen) {
+        return;
+      }
+      this.openHelpSheet();
+    }, 350) as number;
+  }
+
   aboutToDisappear(): void {
     this.disposed = true;
+    if (this.onboardingGuideTimer >= 0) {
+      clearTimeout(this.onboardingGuideTimer);
+      this.onboardingGuideTimer = -1;
+    }
+    if (this.recentBlurTimer >= 0) {
+      clearTimeout(this.recentBlurTimer);
+      this.recentBlurTimer = -1;
+    }
     QuickLauncherCoordinator.setMainCallbacks(null, null, null);
     this.closeDeleteDialog();
     this.vm.offStatus(this.statusListener);
@@ -214,6 +248,7 @@ struct Index {
       // ignore
     }
     this.searchInputFocused = false;
+    this.showRecentSearches = false;
     this.customExtFocused = false;
     try {
       this.getUIContext().getFocusController().requestFocus(WORKSPACE_FOCUS_ID);
@@ -568,9 +603,17 @@ struct Index {
     }
 
     if (ctrlPressed && shiftPressed && event.keyCode === KeyCode.KEYCODE_C) {
-      const target: ResultItem | null = this.vm.selectedItem;
-      if (target !== null) {
-        this.copySelectedPathByKey(target);
+      const selected: ResultItem[] = this.vm.selectedItems;
+      if (selected.length > 1) {
+        const joined: string = selected.map((it: ResultItem): string => it.path).join('\n');
+        FileActionService.copyPath(joined).then((ok: boolean) => {
+          if (!this.disposed) {
+            this.showToast(ok ? `已复制 ${selected.length} 条路径` : '复制路径失败');
+          }
+        });
+        event.stopPropagation();
+      } else if (selected.length === 1) {
+        this.copySelectedPathByKey(selected[0]);
         event.stopPropagation();
       }
       return;
@@ -578,9 +621,12 @@ struct Index {
 
     if (ctrlPressed && !shiftPressed && event.keyCode === KeyCode.KEYCODE_C
       && !this.searchInputFocused && !this.customExtFocused && this.viewMode === 0) {
-      const target: ResultItem | null = this.vm.selectedItem;
-      if (target !== null) {
-        this.copySelectedFileByKey(target);
+      const selected: ResultItem[] = this.vm.getSelectedItems();
+      if (selected.length > 1) {
+        this.batchCopyItems(selected);
+        event.stopPropagation();
+      } else if (selected.length === 1) {
+        this.copySelectedFileByKey(selected[0]);
         event.stopPropagation();
       }
       return;
@@ -612,6 +658,11 @@ struct Index {
     if (event.keyCode === KeyCode.KEYCODE_ESCAPE) {
       if (this.customExtFocused) {
         this.focusWorkspace();
+        event.stopPropagation();
+        return;
+      }
+      if (this.vm.selectedPaths.length > 1) {
+        this.vm.clearMultiSelect();
         event.stopPropagation();
         return;
       }
@@ -693,9 +744,12 @@ struct Index {
 
     if (event.keyCode === KeyCode.KEYCODE_FORWARD_DEL
       && !this.searchInputFocused && !this.customExtFocused && this.viewMode === 0) {
-      const target: ResultItem | null = this.vm.selectedItem;
-      if (target !== null) {
-        this.requestDeleteItem(target);
+      const selected: ResultItem[] = this.vm.getSelectedItems();
+      if (selected.length > 1) {
+        this.requestBatchDeleteItems(selected);
+        event.stopPropagation();
+      } else if (selected.length === 1) {
+        this.requestDeleteItem(selected[0]);
         event.stopPropagation();
       }
     }
@@ -730,11 +784,31 @@ struct Index {
     this.showToast(msg);
   }
 
+  private async batchCopyItems(items: ResultItem[]): Promise<void> {
+    const targets: CopyFileTarget[] = items.map((it: ResultItem): CopyFileTarget => ({
+      path: it.path,
+      isFolder: it.isFolder,
+      failed: it.failed,
+    }));
+    const msg: string = await FileActionService.copyFilesWithMessage(targets);
+    if (!this.disposed) {
+      this.showToast(msg);
+    }
+  }
+
+  private deleteDialogContent(): string {
+    if (this.pendingDeleteTargets.length > 1) {
+      return `确定将所选的 ${this.pendingDeleteTargets.length} 个项目移至回收站吗？`;
+    }
+    const name: string = this.pendingDeleteTargets.length === 1 ? this.pendingDeleteTargets[0].hit.name : '';
+    return `确定将「${name}」移至回收站吗？`;
+  }
+
   @Builder
   private buildDeleteDialog(): void {
     AlertDialogV2({
       primaryTitle: '移至回收站',
-      content: `确定将「${this.pendingDeleteTarget?.hit.name ?? ''}」移至回收站吗？`,
+      content: this.deleteDialogContent(),
       primaryButton: new AdvancedDialogV2Button({
         content: '取消',
         action: () => {
@@ -745,10 +819,14 @@ struct Index {
         content: '确认',
         role: ButtonRole.ERROR,
         action: () => {
-          const target: ResultItem | null = this.pendingDeleteTarget;
+          const targets: ResultItem[] = this.pendingDeleteTargets.slice();
           this.closeDeleteDialog();
-          if (!this.disposed && target !== null) {
-            this.executeDeleteToTrash(target);
+          if (!this.disposed && targets.length > 0) {
+            if (targets.length === 1) {
+              this.executeDeleteToTrash(targets[0]);
+            } else {
+              this.executeBatchDeleteToTrash(targets);
+            }
           }
         },
       }),
@@ -757,7 +835,7 @@ struct Index {
 
   private closeDeleteDialog(): void {
     this.deleteDialogOpen = false;
-    this.pendingDeleteTarget = null;
+    this.pendingDeleteTargets = [];
     const dialogId: number = this.deleteDialogId;
     this.deleteDialogId = -1;
     if (dialogId >= 0) {
@@ -770,13 +848,18 @@ struct Index {
   }
 
   private requestDeleteItem(item: ResultItem): void {
-    if (this.deleteDialogOpen || this.deletingPaths.has(item.path)) {
+    this.requestBatchDeleteItems([item]);
+  }
+
+  private requestBatchDeleteItems(items: ResultItem[]): void {
+    const filtered: ResultItem[] = items.filter((it: ResultItem): boolean => !this.deletingPaths.has(it.path));
+    if (this.deleteDialogOpen || filtered.length === 0) {
       return;
     }
     this.showQuickActions = false;
     this.focusWorkspace();
     this.deleteDialogOpen = true;
-    this.pendingDeleteTarget = item;
+    this.pendingDeleteTargets = filtered;
     this.getUIContext().getPromptAction().openCustomDialog({
       builder: () => {
         this.buildDeleteDialog();
@@ -786,7 +869,7 @@ struct Index {
       backgroundBlurStyle: BlurStyle.COMPONENT_ULTRA_THICK,
       onDidDisappear: () => {
         this.deleteDialogOpen = false;
-        this.pendingDeleteTarget = null;
+        this.pendingDeleteTargets = [];
         this.deleteDialogId = -1;
       },
     }).then((dialogId: number) => {
@@ -801,9 +884,67 @@ struct Index {
       this.deleteDialogId = dialogId;
     }).catch((_err: BusinessError) => {
       this.deleteDialogOpen = false;
-      this.pendingDeleteTarget = null;
+      this.pendingDeleteTargets = [];
       this.deleteDialogId = -1;
     });
+  }
+
+  private async executeBatchDeleteToTrash(items: ResultItem[]): Promise<void> {
+    // 若同时选中了目录及其子项，按父目录前缀去重，避免重复调用回收站接口或二次扣减计数。
+    const dirPrefixes: string[] = items
+      .filter((it: ResultItem): boolean => it.isFolder)
+      .map((it: ResultItem): string => `${it.path.replace(/\/+$/, '')}/`);
+    const deduped: ResultItem[] = items.filter((it: ResultItem): boolean => {
+      for (const prefix of dirPrefixes) {
+        if (it.path.startsWith(prefix)) {
+          return false;
+        }
+      }
+      return true;
+    });
+
+    let okCount: number = 0;
+    let needAuth: boolean = false;
+    let unsupported: boolean = false;
+    for (const target of deduped) {
+      if (this.disposed || this.deletingPaths.has(target.path)) {
+        continue;
+      }
+      this.deletingPaths.add(target.path);
+      try {
+        const res = await FileActionService.moveToTrash(target.path);
+        if (this.disposed) {
+          return;
+        }
+        if (res === 'ok' || res === 'not_found') {
+          this.vm.removeDeletedItem(target.path, target.isFolder);
+          okCount += 1;
+        } else if (res === 'no_permission') {
+          needAuth = true;
+          break;
+        } else if (res === 'unsupported') {
+          unsupported = true;
+          break;
+        }
+      } finally {
+        this.deletingPaths.delete(target.path);
+      }
+    }
+    if (this.disposed) {
+      return;
+    }
+    if (okCount === deduped.length) {
+      this.showToast(`已将 ${items.length} 项移入回收站`);
+    } else if (unsupported) {
+      this.showToast('当前设备暂不支持移入回收站');
+    } else if (needAuth) {
+      this.showToast(okCount > 0 ? `已移入 ${okCount} 项，其余需重新授权写入权限` : '缺少写入权限，请重新授权');
+      this.reauthorizeForWrite();
+    } else if (okCount > 0) {
+      this.showToast(`已移入 ${okCount} 项，${deduped.length - okCount} 项失败`);
+    } else {
+      this.showToast('移入回收站失败');
+    }
   }
 
   private async reauthorizeForWrite(): Promise<void> {
@@ -1053,6 +1194,7 @@ struct Index {
   }
 
   private openHelpSheet(): void {
+    this.vm.markOnboardingGuideShown();
     this.focusWorkspace();
     this.getUIContext().animateTo({ duration: 240, curve: Curve.Friction }, () => {
       this.showHelpSheet = true;
@@ -1523,12 +1665,27 @@ struct Index {
                 .fontColor(AppColor.textPrimary)
                 .copyOption(CopyOptions.LocalDevice)
                 .onFocus(() => {
+                  if (this.recentBlurTimer >= 0) {
+                    clearTimeout(this.recentBlurTimer);
+                    this.recentBlurTimer = -1;
+                  }
                   this.searchInputFocused = true;
+                  this.showRecentSearches = true;
                   this.vm.refreshWatchedRoots();
                 })
                 .onBlur(() => {
                   this.searchInputFocused = false;
                   this.vm.setComposingIme(false);
+                  // 延迟 160ms 收起最近搜索胶囊，确保鼠标点击胶囊或删除叉号时先完成 onClick。
+                  if (this.recentBlurTimer >= 0) {
+                    clearTimeout(this.recentBlurTimer);
+                  }
+                  this.recentBlurTimer = setTimeout(() => {
+                    this.recentBlurTimer = -1;
+                    if (!this.searchInputFocused) {
+                      this.showRecentSearches = false;
+                    }
+                  }, 160) as number;
                 })
                 .onWillInsert((info: InsertValue): boolean => {
                   this.vm.setComposingIme(false);
@@ -1545,6 +1702,7 @@ struct Index {
                   this.treemapVm.onQueryChanged(value);
                 })
                 .onSubmit(() => {
+                  this.vm.recordRecentSearch();
                   if (this.viewMode === 1) {
                     this.focusWorkspace();
                   } else {
@@ -1725,6 +1883,100 @@ struct Index {
           } else {
             // 中间：通栏无框搜索工作区（顶部筛选条 + 0.5px 发丝线 + 纯平结果列表）
             Column() {
+              if (this.showRecentSearches && this.vm.query.trim().length === 0 &&
+                this.vm.queryTokens.length === 0 && this.vm.recentSearches.length > 0) {
+                Row({ space: 6 }) {
+                  Text('最近')
+                    .fontSize(AppText.micro)
+                    .fontColor(AppColor.textTertiary)
+                    .flexShrink(0)
+
+                  Scroll() {
+                    Row({ space: 6 }) {
+                      ForEach(this.vm.recentSearches, (term: string) => {
+                        Row({ space: 4 }) {
+                          Text(term)
+                            .fontSize(AppText.micro)
+                            .fontColor(AppColor.textPrimary)
+                            .maxLines(1)
+                            .textOverflow({ overflow: TextOverflow.Ellipsis })
+                            .constraintSize({ maxWidth: 140 })
+                            .onClick(() => {
+                              if (this.recentBlurTimer >= 0) {
+                                clearTimeout(this.recentBlurTimer);
+                                this.recentBlurTimer = -1;
+                              }
+                              this.showRecentSearches = false;
+                              this.vm.applyRecentSearch(term);
+                              this.treemapVm.onQueryChanged(term);
+                              this.focusSearch();
+                            })
+                          Stack() {
+                            SymbolGlyph($r('sys.symbol.xmark'))
+                              .fontSize(9)
+                              .fontColor([AppColor.textTertiary])
+                          }
+                          .width(16)
+                          .height(16)
+                          .borderRadius(8)
+                          .hoverEffect(HoverEffect.Highlight)
+                          .onClick(() => {
+                            if (this.recentBlurTimer >= 0) {
+                              clearTimeout(this.recentBlurTimer);
+                              this.recentBlurTimer = -1;
+                            }
+                            this.vm.removeRecentSearchItem(term);
+                            if (this.vm.recentSearches.length > 0) {
+                              this.focusSearch();
+                            }
+                          })
+                        }
+                        .height(24)
+                        .padding({ left: 9, right: 5 })
+                        .borderRadius(12)
+                        .backgroundColor(AppColor.subtleSurface)
+                        .border({ width: 0.5, color: AppColor.cardBorder })
+                        .hoverEffect(HoverEffect.Highlight)
+                        .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+                      }, (term: string): string => term)
+                    }
+                  }
+                  .scrollable(ScrollDirection.Horizontal)
+                  .scrollBar(BarState.Off)
+                  .layoutWeight(1)
+
+                  Text('清空')
+                    .fontSize(AppText.micro)
+                    .fontColor(AppColor.textTertiary)
+                    .padding({ left: 6, right: 6, top: 3, bottom: 3 })
+                    .borderRadius(6)
+                    .hoverEffect(HoverEffect.Highlight)
+                    .onClick(() => {
+                      if (this.recentBlurTimer >= 0) {
+                        clearTimeout(this.recentBlurTimer);
+                        this.recentBlurTimer = -1;
+                      }
+                      this.vm.clearRecentSearches();
+                      this.showRecentSearches = false;
+                    })
+                }
+                .width('100%')
+                .height(34)
+                .padding({ left: AppSpace.lg, right: AppSpace.lg })
+                .backgroundColor(AppColor.surface)
+                .border({ width: { bottom: 0.5 }, color: { bottom: AppColor.divider } })
+                .onTouch((event: TouchEvent) => {
+                  if (event.type === TouchType.Down && this.recentBlurTimer >= 0) {
+                    clearTimeout(this.recentBlurTimer);
+                    this.recentBlurTimer = -1;
+                  }
+                })
+                .transition(
+                  TransitionEffect.OPACITY
+                    .animation({ duration: 150, curve: Curve.EaseOut })
+                )
+              }
+
               Row() {
                 SearchFilterBar({
                   vm: this.vm,
@@ -1766,12 +2018,19 @@ struct Index {
                 PreviewPane({
                   item: this.vm.selectedItem,
                   selectedPath: this.vm.selectedPath,
+                  selectedItems: this.vm.selectedItems,
                   paneWidth: this.previewWidth(),
                   onInteract: () => {
                     this.focusWorkspace();
                   },
                   onRequestDelete: (target: ResultItem) => {
                     this.requestDeleteItem(target);
+                  },
+                  onBatchCopy: (items: ResultItem[]) => {
+                    this.batchCopyItems(items);
+                  },
+                  onBatchDelete: (items: ResultItem[]) => {
+                    this.requestBatchDeleteItems(items);
                   },
                 })
               }
@@ -1878,11 +2137,15 @@ struct Index {
           Column() {
             HelpGuideSheet({
               sheetWidth: Math.min(480, Math.max(380, Math.round(this.windowWidth * 0.42))),
+              activeHotkeyLabel: this.activeHotkeyLabel,
               onClose: () => {
                 this.closeHelpSheet();
               },
               onTrySyntax: (sample: string) => {
                 this.trySyntaxFromGuide(sample);
+              },
+              onOpenSettings: () => {
+                this.openSettingsSheet();
               },
             })
           }

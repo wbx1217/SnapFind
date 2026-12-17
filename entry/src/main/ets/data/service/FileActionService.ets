@@ -12,6 +12,12 @@ import { SearchEngineBridge } from '../native/SearchEngineBridge';
 
 export type TrashResult = 'ok' | 'not_found' | 'no_permission' | 'unsupported' | 'failed';
 
+export interface CopyFileTarget {
+  path: string;
+  isFolder: boolean;
+  failed: boolean;
+}
+
 /**
  * 文件级系统交互能力：打开、PreviewKit 快速预览、打开所在目录、复制路径、ShareKit 系统分享。
  * 所有关键路径均输出 hilog，方便真机与模拟器排查权限或系统拉起问题。
@@ -249,6 +255,30 @@ export class FileActionService {
     return uniformTypeDescriptor.UniformDataType.FILE;
   }
 
+  private static buildFileUriRecord(path: string, isFolder: boolean): unifiedDataChannel.UnifiedRecord | null {
+    const cleanPath: string = FileActionService.normalizePath(path);
+    if (cleanPath.length === 0) {
+      return null;
+    }
+    const uri: string = fileUri.getUriFromPath(cleanPath);
+    const slash: number = cleanPath.lastIndexOf('/');
+    const leaf: string = slash >= 0 ? cleanPath.slice(slash + 1) : cleanPath;
+    const fileType: string = FileActionService.resolveFileUtd(cleanPath, isFolder);
+
+    const fileUriStruct: uniformDataStruct.FileUri = {
+      uniformDataType: 'general.file-uri',
+      oriUri: uri,
+      fileType: fileType,
+      details: {
+        'name': leaf,
+      },
+    };
+    return new unifiedDataChannel.UnifiedRecord(
+      uniformTypeDescriptor.UniformDataType.FILE_URI,
+      fileUriStruct
+    );
+  }
+
   /**
    * 构造可供鸿蒙 2in1 桌面、文件管理器与第三方应用识别的 UDMF FileUri 数据：
    * 使用标准 `uniformDataStruct.FileUri` (`general.file-uri` + 精确 `fileType` UTD + `CROSS_APP`)，
@@ -256,27 +286,10 @@ export class FileActionService {
    */
   static buildFileUnifiedData(path: string, isFolder: boolean): unifiedDataChannel.UnifiedData | null {
     try {
-      const cleanPath: string = FileActionService.normalizePath(path);
-      if (cleanPath.length === 0) {
+      const record: unifiedDataChannel.UnifiedRecord | null = FileActionService.buildFileUriRecord(path, isFolder);
+      if (record === null) {
         return null;
       }
-      const uri: string = fileUri.getUriFromPath(cleanPath);
-      const slash: number = cleanPath.lastIndexOf('/');
-      const leaf: string = slash >= 0 ? cleanPath.slice(slash + 1) : cleanPath;
-      const fileType: string = FileActionService.resolveFileUtd(cleanPath, isFolder);
-
-      const fileUriStruct: uniformDataStruct.FileUri = {
-        uniformDataType: 'general.file-uri',
-        oriUri: uri,
-        fileType: fileType,
-        details: {
-          'name': leaf,
-        },
-      };
-      const record: unifiedDataChannel.UnifiedRecord = new unifiedDataChannel.UnifiedRecord(
-        uniformTypeDescriptor.UniformDataType.FILE_URI,
-        fileUriStruct
-      );
       const data: unifiedDataChannel.UnifiedData = new unifiedDataChannel.UnifiedData(record);
       try {
         data.properties.shareOptions = unifiedDataChannel.ShareOptions.CROSS_APP;
@@ -289,6 +302,54 @@ export class FileActionService {
       const e = err as BusinessError;
       hilog.error(LOG_DOMAIN, LOG_TAG, `buildFileUnifiedData failed: code=${e.code} msg=${e.message}`);
       return null;
+    }
+  }
+
+  /** 批量复制多个文件/目录到系统剪贴板（一次写入多条 FileUri，可在桌面或文件管理器直接 Ctrl+V 粘贴）。 */
+  static async copyFilesWithMessage(targets: CopyFileTarget[]): Promise<string> {
+    if (targets.length === 0) {
+      return '未选中任何项目';
+    }
+    if (targets.length === 1) {
+      return FileActionService.copyFileWithMessage(targets[0].path, targets[0].isFolder, targets[0].failed);
+    }
+    try {
+      let data: unifiedDataChannel.UnifiedData | null = null;
+      let addedCount: number = 0;
+      for (const t of targets) {
+        if (t.failed || !FileActionService.fileExists(t.path)) {
+          continue;
+        }
+        const record: unifiedDataChannel.UnifiedRecord | null =
+          FileActionService.buildFileUriRecord(t.path, t.isFolder);
+        if (record === null) {
+          continue;
+        }
+        if (data === null) {
+          data = new unifiedDataChannel.UnifiedData(record);
+        } else {
+          data.addRecord(record);
+        }
+        addedCount += 1;
+      }
+      if (data === null || addedCount === 0) {
+        return '所选项目均不存在，可能已被移动或删除';
+      }
+      try {
+        data.properties.shareOptions = unifiedDataChannel.ShareOptions.CROSS_APP;
+        data.properties.uriAuthorizationPolicies = [unifiedDataChannel.UriPermission.READ];
+      } catch (_propErr) {
+        // ignore
+      }
+      await pasteboard.getSystemPasteboard().setUnifiedData(data);
+      hilog.info(LOG_DOMAIN, LOG_TAG, `copyFiles ok: count=${addedCount}/${targets.length}`);
+      return addedCount === targets.length
+        ? `已复制 ${addedCount} 项`
+        : `已复制 ${addedCount} 项，${targets.length - addedCount} 项不存在`;
+    } catch (err) {
+      const e = err as BusinessError;
+      hilog.error(LOG_DOMAIN, LOG_TAG, `copyFiles failed: code=${e.code} msg=${e.message}`);
+      return '批量复制失败';
     }
   }
 

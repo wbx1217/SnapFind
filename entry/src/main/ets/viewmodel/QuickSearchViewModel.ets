@@ -110,6 +110,8 @@ export class QuickSearchViewModel {
     this.closeActionMenu();
     if (decision === 'reset') {
       this.resetToZero();
+    } else if (decision === 'keep') {
+      this.syncWindowHeight();
     } else if (this.onSelectAllCb) {
       this.syncWindowHeight();
       this.onSelectAllCb();
@@ -229,7 +231,7 @@ export class QuickSearchViewModel {
     }
   }
 
-  private runSearch(): void {
+  private runSearch(retryCount: number = 0): void {
     if (!this.hasInput()) {
       this.seqGate.nextSeq();
       this.hits = [];
@@ -252,6 +254,11 @@ export class QuickSearchViewModel {
       SEARCH_MODE_PRIMARY,
       seq
     ).then(async (primaryRes) => {
+      if (Boolean(primaryRes.cancelled) && seq === this.seqGate.currentSeq() && retryCount < 1) {
+        // 被主窗口后台轮询顶掉时自动重试一次，确保快搜不会停留在旧结果。
+        this.runSearch(retryCount + 1);
+        return;
+      }
       if (!this.seqGate.shouldApply(seq, Boolean(primaryRes.cancelled))) {
         return;
       }
@@ -271,6 +278,10 @@ export class QuickSearchViewModel {
           SEARCH_MODE_SIMILAR_ONLY,
           seq
         );
+        if (Boolean(similarRes.cancelled) && seq === this.seqGate.currentSeq() && retryCount < 1) {
+          this.runSearch(retryCount + 1);
+          return;
+        }
         if (!this.seqGate.shouldApply(seq, Boolean(similarRes.cancelled))) {
           return;
         }
