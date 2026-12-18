@@ -212,6 +212,8 @@ export class SearchViewModel {
   private lastRevision: number = -1;
   private progressTimer: number = -1;
   private searchTimer: number = -1;
+  /** 前台搜索落定 3 秒无新操作后触发轻量 `trimMmapPages()` 的防抖定时器（V6 Layer 3）。 */
+  private foregroundTrimTimer: number = -1;
   /** 引擎状态观察器：空间分布视图借同一条 500ms 轮询拿校准进度，不另起定时器。 */
   private statusListeners: ((status: EngineStatus) => void)[] = [];
   /** 本轮扫描的起始时刻；0 表示当前没有计时中的扫描。 */
@@ -374,6 +376,7 @@ export class SearchViewModel {
 
   destroy(): void {
     this.destroyed = true;
+    this.cancelForegroundTrim();
     this.statusListeners = [];
     this.searchPending = false;
     this.searchInFlight = false;
@@ -1809,12 +1812,43 @@ export class SearchViewModel {
     this.refreshRescanBlockedReason();
   }
 
+  private cancelForegroundTrim(): void {
+    if (this.foregroundTrimTimer >= 0) {
+      clearTimeout(this.foregroundTrimTimer);
+      this.foregroundTrimTimer = -1;
+    }
+  }
+
+  /** 前台搜索结果落定后 3 秒无新操作时卸下只读 mmap 干净页，压低前台常驻 RSS（保留收窄与 Treemap 缓存）。 */
+  private scheduleForegroundTrim(): void {
+    this.cancelForegroundTrim();
+    if (this.destroyed || this.pageHidden) {
+      return;
+    }
+    this.foregroundTrimTimer = setTimeout(() => {
+      this.foregroundTrimTimer = -1;
+      if (
+        this.destroyed ||
+        this.pageHidden ||
+        this.scanning ||
+        this.calibrating ||
+        this.searchInFlight ||
+        this.searchPending ||
+        this.searchTimer >= 0
+      ) {
+        return;
+      }
+      SearchRepository.trimMmapPages();
+    }, 3_000) as number;
+  }
+
   /** 页面隐藏/退后台（P3-06）：空闲时暂停 500ms 轮询；若扫描/校准尚未结束则继续直到空闲自动停表，避免 lastIdleSyncAt 卡死。 */
   onPageHide(): void {
     if (this.destroyed) {
       return;
     }
     this.pageHidden = true;
+    this.cancelForegroundTrim();
     if (!this.scanning && !this.calibrating) {
       this.stopProgressPolling();
     }
@@ -1833,6 +1867,7 @@ export class SearchViewModel {
     if (this.destroyed) {
       return;
     }
+    this.cancelForegroundTrim();
     if (userInitiated) {
       if (this.searchTimer >= 0) {
         clearTimeout(this.searchTimer);
@@ -1938,6 +1973,7 @@ export class SearchViewModel {
       this.applyPrimaryResult(result, fullQuery, querySnapshot, userInitiated, startedAt);
       if (isActive) {
         this.flushPendingBackgroundRefresh();
+        this.scheduleForegroundTrim();
       }
     }).catch((err: BusinessError) => {
       if (this.destroyed) {
@@ -2451,10 +2487,16 @@ export class SearchViewModel {
         this.updateSearchPending();
       }
     } else if ((wasScanning || namesChanged || calibrationDone) && !allRootsFailed) {
-      // 关键：不传 userInitiated，列表保持在用户当前滚动位置，只是数据变新。
-      triggerSearch = true;
-      // 若此前有被本地删除作废、尚未重放的用户查询，本轮扫描/增量刷新以用户语义重放它（T14）。
-      triggerUserInitiated = this.userQueryReplayPending;
+      // V6 零变动探针优化：若本轮增量探针 0 变动结束且当前列表已有结果、无待重放用户查询，
+      // 跳过冗余后台 doSearch(false)，避免刚结束的零拷贝探针又被多余重查踩脏 .ro 页。
+      const skipUnchangedProbeSearch: boolean = wasScanning && !scanning && !calibrating
+        && !namesChanged && !calibrationDone && this.hits.length > 0 && !this.userQueryReplayPending;
+      if (!skipUnchangedProbeSearch) {
+        // 关键：不传 userInitiated，列表保持在用户当前滚动位置，只是数据变新。
+        triggerSearch = true;
+        // 若此前有被本地删除作废、尚未重放的用户查询，本轮扫描/增量刷新以用户语义重放它（T14）。
+        triggerUserInitiated = this.userQueryReplayPending;
+      }
     }
     if (triggerSearch) {
       this.doSearch(triggerUserInitiated);

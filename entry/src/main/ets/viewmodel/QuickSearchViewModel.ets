@@ -93,6 +93,7 @@ export class QuickSearchViewModel {
   private submitHandledAt: number = 0;
   private compositionEndedAt: number = 0;
   private searchTimer: number = -1;
+  private foregroundTrimTimer: number = -1;
   private seqGate: SearchSeqGate = new SearchSeqGate();
   private toastTimer: number = -1;
   private deleteConfirmOpen: boolean = false;
@@ -190,6 +191,7 @@ export class QuickSearchViewModel {
   // ---------------------------------------------------------------------------
 
   onActivated(decision: ReinvokeDecision, cacheStale: boolean = false, revisionDirty: boolean = false): void {
+    this.cancelForegroundTrim();
     this.userMovedSelection = false;
     this.nativeContextMenuCount = 0;
     this.closeActionMenu();
@@ -268,6 +270,7 @@ export class QuickSearchViewModel {
 
   private applyZeroState(): void {
     this.cancelScheduledSearch();
+    this.cancelForegroundTrim();
     this.seqGate.invalidate();
     this.searchPending = false;
     this.hits = [];
@@ -401,8 +404,28 @@ export class QuickSearchViewModel {
     }
   }
 
+  private cancelForegroundTrim(): void {
+    if (this.foregroundTrimTimer >= 0) {
+      clearTimeout(this.foregroundTrimTimer);
+      this.foregroundTrimTimer = -1;
+    }
+  }
+
+  /** 快搜结果落定后 3 秒无新击键且快搜仍可见时卸下只读 mmap 干净页，压低前台常驻 RSS（保留收窄缓存）。 */
+  private scheduleForegroundTrim(): void {
+    this.cancelForegroundTrim();
+    this.foregroundTrimTimer = setTimeout(() => {
+      this.foregroundTrimTimer = -1;
+      if (this.searchPending || this.searchTimer >= 0 || !QuickLauncherCoordinator.isQuickVisible()) {
+        return;
+      }
+      SearchRepository.trimMmapPages();
+    }, 3_000);
+  }
+
   private scheduleSearch(): void {
     this.cancelScheduledSearch();
+    this.cancelForegroundTrim();
     // 立即推进门禁（不等 80ms 防抖结束）：此前已发出的在途响应从此刻起全部过期，
     // 避免「旧请求在新查询防抖窗口内返回并回填旧命中」。
     this.seqGate.invalidate();
@@ -451,6 +474,7 @@ export class QuickSearchViewModel {
   }
 
   private async startSearch(silent: boolean = false): Promise<void> {
+    this.cancelForegroundTrim();
     if (!this.hasInput()) {
       if (!silent) {
         this.applyZeroState();
@@ -538,6 +562,7 @@ export class QuickSearchViewModel {
     this.selectedIndex = 0;
     this.visualPhase = resolveVisualPhase(this.hasInput(), hydrated.length);
     this.syncWindowHeight();
+    this.scheduleForegroundTrim();
   }
 
   /**
@@ -866,6 +891,7 @@ export class QuickSearchViewModel {
     // 阻断 Ctrl+Enter 紧随其后的 TextInput.onSubmit 误触发打开文件；同时作废在途快搜请求与防抖。
     this.markSubmitHandled();
     this.cancelScheduledSearch();
+    this.cancelForegroundTrim();
     this.seqGate.invalidate();
     this.searchPending = false;
     this.closeActionMenu();
@@ -886,6 +912,7 @@ export class QuickSearchViewModel {
 
   destroy(): void {
     this.cancelScheduledSearch();
+    this.cancelForegroundTrim();
     this.seqGate.invalidate();
     this.searchPending = false;
     if (this.toastTimer >= 0) {

@@ -118,4 +118,9 @@ export class SearchEngineBridge {
   static trimMemory(): void {
     engine.trimMemory();
   }
+
+  /** 前台搜索空闲 3 秒后仅回收只读 mmap 干净页，保留运行期收窄与空间分布缓存。 */
+  static trimMmapPages(): void {
+    engine.trimMmapPages();
+  }
 }

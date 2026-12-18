@@ -161,6 +161,8 @@ export function updateScanRoots(
 export function removeIndexedPath(path: string, isDir: boolean): void;
 /** 后台常驻托盘闲置时触发：通知 OS 回收只读 mmap 干净页，降低后台 RSS。 */
 export function trimMemory(): void;
+/** 前台搜索空闲后触发：仅回收只读 mmap 干净页，保留收窄与空间分布缓存。 */
+export function trimMmapPages(): void;
 /**
  * 搜索。
  * @param sortField 0=名称 1=修改时间 2=大小
@@ -225,6 +227,7 @@ declare const engine: {
   ): void;
   removeIndexedPath(path: string, isDir: boolean): void;
   trimMemory(): void;
+  trimMmapPages(): void;
   search(
     query: string,
     typeMask: number,

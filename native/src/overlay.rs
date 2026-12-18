@@ -141,6 +141,12 @@ impl Overlay {
         !self.removed.is_empty() || !self.removed_dirs.is_empty()
     }
 
+    /// Overlay 当前累积的条目总数（新增 + 删除 + 目录 tombstone），供 V6 探针上限压实判定。
+    #[inline]
+    pub fn total_len(&self) -> usize {
+        self.added.len() + self.removed.len() + self.removed_dirs.len()
+    }
+
     /// 清空全部增量状态（显式清空全部扫描范围时使用）。`seq` 保持单调递增，
     /// 避免旧扫描回调的 `prune_before(old_seq)` 误伤随后产生的新增量。
     pub fn clear(&mut self) {

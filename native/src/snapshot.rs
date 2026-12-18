@@ -28,15 +28,16 @@ const RO_PREFIX: &str = "index.v4.";
 const RO_SUFFIX: &str = ".ro";
 const META_SUFFIX: &str = ".meta";
 
-const RO_MAGIC: &[u8; 4] = b"FSR4";
-const RO_TRAILER_MAGIC: &[u8; 4] = b"4RSF";
+const RO_MAGIC: &[u8; 4] = b"FSR6";
+const RO_TRAILER_MAGIC: &[u8; 4] = b"6RSF";
 const META_MAGIC: &[u8; 4] = b"FSM5";
 const META_TRAILER_MAGIC: &[u8; 4] = b"5MSF";
-const MANIFEST_MAGIC: &[u8; 4] = b"FSF5";
-const FORMAT_VERSION: u32 = 4;
+const MANIFEST_MAGIC: &[u8; 4] = b"FSF6";
+const FORMAT_VERSION: u32 = 6;
 const META_FORMAT_VERSION: u32 = 5;
+const MANIFEST_FORMAT_VERSION: u32 = 6;
 const ENDIAN_TAG: u32 = 0x0102_0304;
-const SECTION_COUNT: usize = 10;
+const SECTION_COUNT: usize = 11;
 
 /// Header: magic(4) + ver(4) + endian(4) + pad(4) + ro_id(8) + config_hash(8)
 /// + entry_count(4) + dir_count(4) + unique_count(4) + pad(4) + 10 * (off:8, len:8) = 208B（8B 对齐）
@@ -327,6 +328,7 @@ fn write_ro_file(
         sec.orig_arena,
         sec.pinyin_arena,
         pod_slice_as_bytes(sec.entries),
+        pod_slice_as_bytes(sec.pinyin_masks),
     ];
 
     let mut table: [(u64, u64); SECTION_COUNT] = [(0, 0); SECTION_COUNT];
@@ -404,7 +406,7 @@ fn write_meta_file(
         let mut big_sizes: Vec<u64> = Vec::new();
         // 段 0: sizes_u32（单遍采样，与 big_ids/big_sizes 严格一致）
         for i in 0..entry_count {
-            let (size, _) = store.metas.load(i);
+            let size = store.metas.load_size(i);
             let s32 = if size >= u64::from(u32::MAX) {
                 big_ids.push(i as u32);
                 big_sizes.push(size);
@@ -418,7 +420,7 @@ fn write_meta_file(
 
         // 段 1: mtimes_u32
         for i in 0..entry_count {
-            let (_, mtime) = store.metas.load(i);
+            let mtime = store.metas.load_mtime(i);
             let m32 = if mtime <= 0 {
                 0u32
             } else if mtime >= i64::from(u32::MAX) {
@@ -513,7 +515,7 @@ fn write_manifest_file(
 ) -> io::Result<()> {
     write_atomic_file(manifest_path, |w| {
         w.write_all(MANIFEST_MAGIC)?;
-        w.write_all(&META_FORMAT_VERSION.to_le_bytes())?;
+        w.write_all(&MANIFEST_FORMAT_VERSION.to_le_bytes())?;
         w.write_all(&ro_id.to_le_bytes())?;
         w.write_all(&meta_id.to_le_bytes())?;
         w.write_all(&config_hash.to_le_bytes())?;
@@ -527,7 +529,7 @@ fn read_manifest(manifest_path: &Path) -> Option<(u64, u64, u64)> {
         return None;
     }
     let ver = u32::from_le_bytes(bytes[4..8].try_into().ok()?);
-    if ver != META_FORMAT_VERSION {
+    if ver != MANIFEST_FORMAT_VERSION {
         return None;
     }
     let ro_id = u64::from_le_bytes(bytes[8..16].try_into().ok()?);
@@ -555,6 +557,7 @@ struct ValidatedRo {
     orig_arena: RoBytes,
     pinyin_arena: RoBytes,
     entries: RoSlice<CompactEntry>,
+    pinyin_masks: RoSlice<u32>,
 }
 
 /// 取条目的文件名字节（原始大小写优先，纯小写时共享 unique name）。
@@ -605,6 +608,7 @@ fn validate_ro_sections(
     orig_arena: &[u8],
     pinyin_arena: &[u8],
     entries: &[CompactEntry],
+    pinyin_masks: &[u32],
 ) -> Option<()> {
     let dir_offsets_len = dir_count.checked_add(1)?;
     if dir_str_offsets.len() != dir_offsets_len
@@ -612,11 +616,12 @@ fn validate_ro_sections(
         || dir_sorted_ids.len() != dir_count
         || dir_docs.len() != entry_count
         || entries.len() != entry_count
+        || pinyin_masks.len() != unique_names.len()
     {
         return None;
     }
 
-    // 1. 唯一名表：lower 字符串边界 + UTF-8；拼音块结构与边界位图。
+    // 1. 唯一名表：lower 字符串边界 + UTF-8；拼音块结构与边界位图（V6 移除 4B 头部掩码）。
     for u in unique_names {
         if u.name_len == 0 {
             return None;
@@ -628,14 +633,14 @@ fn validate_ro_sections(
 
         if u.pinyin_off != u32::MAX {
             let rest = pinyin_arena.get(u.pinyin_off as usize..)?;
-            if rest.len() < 5 {
+            if rest.is_empty() {
                 return None;
             }
-            let count = rest[4] as usize;
+            let count = rest[0] as usize;
             if count == 0 {
                 return None;
             }
-            let mut cur = 5usize;
+            let mut cur = 1usize;
             for _ in 0..count {
                 let len_bytes = rest.get(cur..cur.checked_add(2)?)?;
                 let len = u16::from_le_bytes([len_bytes[0], len_bytes[1]]) as usize;
@@ -810,6 +815,7 @@ fn open_and_validate_ro(ro_path: PathBuf, expected_ro_id: u64) -> Option<Validat
     let orig_arena = RoBytes::from_mapped(Arc::clone(&guard), table[7].0, table[7].1)?;
     let pinyin_arena = RoBytes::from_mapped(Arc::clone(&guard), table[8].0, table[8].1)?;
     let entries = RoSlice::<CompactEntry>::from_mapped(Arc::clone(&guard), table[9].0, table[9].1)?;
+    let pinyin_masks = RoSlice::<u32>::from_mapped(Arc::clone(&guard), table[10].0, table[10].1)?;
 
     // 关键结构计数与端点一致性校验（O(1)，防整数溢出）
     let dir_offsets_expected = dir_count.checked_add(1)?;
@@ -819,6 +825,7 @@ fn open_and_validate_ro(ro_path: PathBuf, expected_ro_id: u64) -> Option<Validat
         || dir_docs.len() != entry_count
         || unique_names.len() != unique_count
         || entries.len() != entry_count
+        || pinyin_masks.len() != unique_count
     {
         return None;
     }
@@ -843,6 +850,7 @@ fn open_and_validate_ro(ro_path: PathBuf, expected_ro_id: u64) -> Option<Validat
         orig_arena.as_slice(),
         pinyin_arena.as_slice(),
         entries.as_slice(),
+        pinyin_masks.as_slice(),
     )?;
 
     Some(ValidatedRo {
@@ -861,6 +869,7 @@ fn open_and_validate_ro(ro_path: PathBuf, expected_ro_id: u64) -> Option<Validat
         orig_arena,
         pinyin_arena,
         entries,
+        pinyin_masks,
     })
 }
 
@@ -894,6 +903,7 @@ fn open_mapped_ro(
         v.orig_arena,
         v.pinyin_arena,
         v.entries,
+        v.pinyin_masks,
         dir_metas,
         metas,
         saved_at_sec,
@@ -1242,6 +1252,7 @@ where
         v.orig_arena,
         v.pinyin_arena,
         v.entries,
+        v.pinyin_masks,
         dir_metas,
         metas,
         saved_at_sec,
@@ -1644,16 +1655,16 @@ mod tests {
         });
         let py_base = table[PINYIN_ARENA].0 + pinyin_off as usize;
         assert_rejected("pinyin text invalid utf8", &|b| {
-            b[py_base + 7] = 0xFF;
+            b[py_base + 3] = 0xFF;
         });
         assert_rejected("pinyin length exceeds block", &|b| {
-            b[py_base + 5..py_base + 7].copy_from_slice(&u16::MAX.to_le_bytes());
+            b[py_base + 1..py_base + 3].copy_from_slice(&u16::MAX.to_le_bytes());
         });
         assert_rejected("pinyin boundary bitmap corrupted (start lost)", &|b| {
-            // 第一组拼写：text 起点 +7，位图紧跟 text 之后。
+            // V6 第一组拼写：[count:1][len:2][text][bmap]，text 起点 +3，位图紧跟 text 之后。
             let first_len =
-                u16::from_le_bytes([orig[py_base + 5], orig[py_base + 6]]) as usize;
-            let bmap_at = py_base + 7 + first_len;
+                u16::from_le_bytes([orig[py_base + 1], orig[py_base + 2]]) as usize;
+            let bmap_at = py_base + 3 + first_len;
             b[bmap_at] = 0;
         });
 

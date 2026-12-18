@@ -44,6 +44,7 @@ fn first_pass_pays(store: &IndexStore, prepared: &[PreparedToken<'_>], unique_co
     if !all_short {
         return true;
     }
+    let any_can_pinyin = prepared.iter().any(|pt| pt.can_pinyin);
     let step = (unique_count / SAMPLE_NAMES).max(1);
     let mut sampled = 0usize;
     let mut passed = 0usize;
@@ -51,9 +52,16 @@ fn first_pass_pays(store: &IndexStore, prepared: &[PreparedToken<'_>], unique_co
     while id < unique_count && sampled < SAMPLE_NAMES {
         let nid = id as u32;
         let n_mask = store.unique_name_mask(nid);
-        let p_mask = store.unique_name_pinyin_mask(nid);
+        let mut p_mask_cache: Option<u32> = None;
         let may_match = prepared.iter().all(|pt| {
-            (n_mask & pt.mask) == pt.mask || (pt.can_pinyin && (p_mask & pt.mask) == pt.mask)
+            if (n_mask & pt.mask) == pt.mask {
+                return true;
+            }
+            if any_can_pinyin && pt.can_pinyin {
+                let pm = *p_mask_cache.get_or_insert_with(|| store.unique_name_pinyin_mask(nid));
+                return (pm & pt.mask) == pt.mask;
+            }
+            false
         });
         sampled += 1;
         if may_match {
@@ -273,7 +281,7 @@ impl<'a> TopK<'a> {
                 }
             }
             TopK::Mtime(heap) => {
-                let (_, mtime) = store.metas.load(idx);
+                let mtime = store.metas.load_mtime(idx);
                 let item = HeapEntry {
                     key: mtime,
                     idx,
@@ -289,7 +297,7 @@ impl<'a> TopK<'a> {
                 }
             }
             TopK::Size(heap) => {
-                let (size, _) = store.metas.load(idx);
+                let size = store.metas.load_size(idx);
                 let item = HeapEntry {
                     key: size,
                     idx,
@@ -397,28 +405,25 @@ fn pass_entry_filters(
             return false;
         }
     }
-    if !exts.is_empty() {
-        if (kind & KIND_FOLDER) != 0 {
-            return false;
-        }
-        let lower = store.name_lower(idx);
-        let bytes = lower.as_bytes();
-        let ok = exts.iter().any(|ext| {
-            let n = ext.len();
-            if n == 0 || bytes.len() <= n {
+    if size_range.is_some() || mtime_range.is_some() {
+        let (size, mtime) = match (size_range.is_some(), mtime_range.is_some()) {
+            (true, true) => store.metas.load(idx),
+            (true, false) => (store.metas.load_size(idx), 0),
+            (false, true) => (0, store.metas.load_mtime(idx)),
+            (false, false) => unreachable!(),
+        };
+        // 阶段二尚未校准且无有效快照值时，跳过区间误判，避免 0B/0s 污染结果。
+        // 单列读取路径仅在已读列为 0 且未验证时才懒读另一列，绝不把真实的 0 字节文件误判为未校准。
+        if !store.metas.is_verified(idx, gen) {
+            let uncalibrated = match (size_range.is_some(), mtime_range.is_some()) {
+                (true, true) => size == 0 && mtime == 0,
+                (true, false) => size == 0 && store.metas.load_mtime(idx) == 0,
+                (false, true) => mtime == 0 && store.metas.load_size(idx) == 0,
+                (false, false) => unreachable!(),
+            };
+            if uncalibrated {
                 return false;
             }
-            bytes[bytes.len() - n - 1] == b'.' && lower.ends_with(ext.as_str())
-        });
-        if !ok {
-            return false;
-        }
-    }
-    if size_range.is_some() || mtime_range.is_some() {
-        let (size, mtime) = store.metas.load(idx);
-        // 阶段二尚未校准且无有效快照值时，跳过区间误判，避免 0B/0s 污染结果。
-        if !store.metas.is_verified(idx, gen) && size == 0 && mtime == 0 {
-            return false;
         }
         if let Some((min_s, max_s)) = size_range {
             if (kind & KIND_FOLDER) != 0 || size < min_s || size > max_s {
@@ -429,6 +434,22 @@ fn pass_entry_filters(
             if mtime < start_t || mtime >= end_t {
                 return false;
             }
+        }
+    }
+    if !exts.is_empty() {
+        if (kind & KIND_FOLDER) != 0 {
+            return false;
+        }
+        let bytes = store.unique_name_lower_bytes(store.entries[idx].name_id);
+        let ok = exts.iter().any(|ext| {
+            let n = ext.len();
+            if n == 0 || bytes.len() <= n {
+                return false;
+            }
+            bytes[bytes.len() - n - 1] == b'.' && bytes.ends_with(ext.as_bytes())
+        });
+        if !ok {
+            return false;
         }
     }
     true
@@ -455,11 +476,6 @@ impl<'a> TokenMatcher<'a> {
             TokenMatcher::Substr(f) => f.find(haystack).is_some(),
         }
     }
-}
-
-#[derive(Clone, Copy, Default)]
-struct NameMatchMeta {
-    matched: bool,
 }
 
 struct PreparedToken<'a> {
@@ -717,24 +733,37 @@ pub fn search_with_options(
         })
         .collect();
 
-    // 阶段一：在去重后的唯一名池上完成匹配。
-    // 当 `within` 候选集远小于唯一名池时，仅惰性求值 `within` 实际引用的 `name_id`，避免全池扫描。
+    // 阶段一：在去重后的唯一名池上完成严格四级懒读匹配：
+    // 1. 只读 `UniqueName.char_mask`；
+    // 2. `SimilarOnly` 先判 `mask_ok` 短路，未通过绝不触碰任何字符串/拼音池；
+    // 3. 字面掩码通过才按需读 `lower_arena` 原始字节切片（零重复 UTF-8 校验）；
+    // 4. 仅在 `can_pinyin` 且字面未命中时才读 2.4MB `pinyin_masks`，通过后才碰 `pinyin_arena`。
     let unique_count = store.unique_name_count();
-    let eval_name = |name_id: u32| -> NameMatchMeta {
+    let eval_name = |name_id: u32| -> bool {
         let n_mask = store.unique_name_mask(name_id);
-        let p_mask = store.unique_name_pinyin_mask(name_id);
-        let name_lower = store.unique_name_lower(name_id);
-        let hay = name_lower.as_bytes();
 
+        if opts.mode == SearchMode::SimilarOnly {
+            let mask_ok = prepared.iter().all(|pt| (n_mask & pt.mask) == pt.mask);
+            if !mask_ok {
+                return false;
+            }
+        }
+
+        let mut hay_cache: Option<&[u8]> = None;
+        let mut py_mask_cache: Option<u32> = None;
         let mut primary_matched = true;
 
         for pt in &prepared {
-            let literal_possible = (n_mask & pt.mask) == pt.mask;
-            if literal_possible && pt.matcher.matches(hay) {
-                continue;
+            if (n_mask & pt.mask) == pt.mask {
+                let hay = *hay_cache.get_or_insert_with(|| store.unique_name_lower_bytes(name_id));
+                if pt.matcher.matches(hay) {
+                    continue;
+                }
             }
-            if pt.can_pinyin && (p_mask & pt.mask) == pt.mask {
-                if match_token_in_spellings(store.unique_name_spellings(name_id), pt.raw).is_some()
+            if pt.can_pinyin {
+                let p_mask = *py_mask_cache.get_or_insert_with(|| store.unique_name_pinyin_mask(name_id));
+                if (p_mask & pt.mask) == pt.mask
+                    && match_token_in_spellings(store.unique_name_spellings(name_id), pt.raw).is_some()
                 {
                     continue;
                 }
@@ -744,45 +773,42 @@ pub fn search_with_options(
         }
 
         if opts.mode == SearchMode::Primary {
-            NameMatchMeta {
-                matched: primary_matched,
-            }
+            primary_matched
         } else {
             if primary_matched {
-                return NameMatchMeta::default();
-            }
-            let mask_ok = prepared.iter().all(|pt| (n_mask & pt.mask) == pt.mask);
-            if !mask_ok {
-                return NameMatchMeta::default();
+                return false;
             }
             // 这里只判断“小写名是否包含全部 token 的子序列”；真实分数在阶段二用
             // 原始文件名逐条重算（保留驼峰加分，使主索引与 Overlay 同文件同分同序），
             // 且使用仅打分路径，不为每个候选构造即将丢弃的 UTF-16 高亮区间。
-            NameMatchMeta {
-                matched: fuzzy_score_only(name_lower, name_lower, orig_tokens).is_some(),
-            }
+            let name_lower = store.unique_name_lower(name_id);
+            fuzzy_score_only(name_lower, name_lower, orig_tokens).is_some()
         }
     };
 
     enum NameMatchTable {
-        Dense(Vec<NameMatchMeta>),
-        Sparse(FxHashMap<u32, NameMatchMeta>),
+        /// V6 1-bit 紧致位图（60 万唯一名仅 75 KB，常驻 L2 Cache，比字节数组小 8 倍）。
+        Dense(Vec<u64>),
+        Sparse(FxHashMap<u32, bool>),
         /// 高频短词跳过唯一名第一遍：零中间表分配，在阶段二按需直接评估。
         Direct,
     }
     impl NameMatchTable {
         #[inline]
-        fn get(&self, name_id: u32, eval: &impl Fn(u32) -> NameMatchMeta) -> NameMatchMeta {
+        fn is_matched(&self, name_id: u32, eval: &impl Fn(u32) -> bool) -> bool {
             match self {
-                NameMatchTable::Dense(v) => v[name_id as usize],
-                NameMatchTable::Sparse(m) => m.get(&name_id).copied().unwrap_or_default(),
+                NameMatchTable::Dense(bits) => {
+                    let idx = name_id as usize;
+                    (bits[idx >> 6] & (1u64 << (idx & 63))) != 0
+                }
+                NameMatchTable::Sparse(m) => m.get(&name_id).copied().unwrap_or(false),
                 NameMatchTable::Direct => eval(name_id),
             }
         }
     }
 
     let name_matches = if let Some(within) = opts.within.filter(|w| w.len() * 4 < unique_count) {
-        let mut map: FxHashMap<u32, NameMatchMeta> = FxHashMap::default();
+        let mut map: FxHashMap<u32, bool> = FxHashMap::default();
         map.reserve(within.len().min(4096));
         let mut chunk_start = 0usize;
         while chunk_start < within.len() {
@@ -800,31 +826,41 @@ pub fn search_with_options(
     } else if !first_pass_pays(store, &prepared, unique_count) {
         NameMatchTable::Direct
     } else if unique_count >= 64_000 {
-        // 百万级索引（>= 64K 唯一名）：按分块并行评估唯一名，每块边界检查取消标志。
-        let mut vec_matches = vec![NameMatchMeta::default(); unique_count];
+        // 百万级索引（>= 64K 唯一名）：按 64 唯一名对齐的 u64 字分块并行写入位图，零锁零伪共享。
+        let word_count = unique_count.div_ceil(64);
+        let mut bitset = vec![0u64; word_count];
         let threads = std::thread::available_parallelism()
             .map(|n| (n.get() / 2).clamp(2, 4))
             .unwrap_or(2);
-        let block = (unique_count + threads - 1) / threads;
+        let words_per_thread = word_count.div_ceil(threads);
         let cancelled = std::sync::atomic::AtomicBool::new(false);
         std::thread::scope(|s| {
-            for (t_idx, slice) in vec_matches.chunks_mut(block).enumerate() {
-                let base = t_idx * block;
+            for (t_idx, word_slice) in bitset.chunks_mut(words_per_thread).enumerate() {
+                let base_word = t_idx * words_per_thread;
                 let eval_ref = &eval_name;
                 let cancel_ref = &is_cancelled;
                 let flag_ref = &cancelled;
                 s.spawn(move || {
-                    let mut off = 0usize;
-                    while off < slice.len() {
+                    const WORDS_PER_CHECK: usize = CHUNK_SIZE / 64;
+                    let mut w_off = 0usize;
+                    while w_off < word_slice.len() {
                         if flag_ref.load(std::sync::atomic::Ordering::Relaxed) || cancel_ref() {
                             flag_ref.store(true, std::sync::atomic::Ordering::Relaxed);
                             return;
                         }
-                        let end = (off + CHUNK_SIZE).min(slice.len());
-                        for i in off..end {
-                            slice[i] = eval_ref((base + i) as u32);
+                        let w_end = (w_off + WORDS_PER_CHECK).min(word_slice.len());
+                        for w in w_off..w_end {
+                            let id_base = (base_word + w) * 64;
+                            let id_end = (id_base + 64).min(unique_count);
+                            let mut word = 0u64;
+                            for id in id_base..id_end {
+                                if eval_ref(id as u32) {
+                                    word |= 1u64 << (id - id_base);
+                                }
+                            }
+                            word_slice[w] = word;
                         }
-                        off = end;
+                        w_off = w_end;
                     }
                 });
             }
@@ -832,21 +868,31 @@ pub fn search_with_options(
         if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
             return empty_cancelled;
         }
-        NameMatchTable::Dense(vec_matches)
+        NameMatchTable::Dense(bitset)
     } else {
-        let mut vec_matches = vec![NameMatchMeta::default(); unique_count];
-        let mut u_start = 0usize;
-        while u_start < unique_count {
+        let word_count = unique_count.div_ceil(64);
+        let mut bitset = vec![0u64; word_count];
+        const WORDS_PER_CHECK: usize = CHUNK_SIZE / 64;
+        let mut w_off = 0usize;
+        while w_off < word_count {
             if is_cancelled() {
                 return empty_cancelled;
             }
-            let u_end = (u_start + CHUNK_SIZE).min(unique_count);
-            for name_id in u_start..u_end {
-                vec_matches[name_id] = eval_name(name_id as u32);
+            let w_end = (w_off + WORDS_PER_CHECK).min(word_count);
+            for w in w_off..w_end {
+                let id_base = w * 64;
+                let id_end = (id_base + 64).min(unique_count);
+                let mut word = 0u64;
+                for id in id_base..id_end {
+                    if eval_name(id as u32) {
+                        word |= 1u64 << (id - id_base);
+                    }
+                }
+                bitset[w] = word;
             }
-            u_start = u_end;
+            w_off = w_end;
         }
-        NameMatchTable::Dense(vec_matches)
+        NameMatchTable::Dense(bitset)
     };
 
     let mut collected_ids: Option<Vec<u32>> = opts.collect_matched.then(Vec::new);
@@ -886,8 +932,7 @@ pub fn search_with_options(
                     continue;
                 }
                 let entry = &store.entries[idx];
-                let nm = name_matches.get(entry.name_id, &eval_name);
-                if !nm.matched {
+                if !name_matches.is_matched(entry.name_id, &eval_name) {
                     continue;
                 }
                 if let Some(ov) = active_overlay {
@@ -936,7 +981,7 @@ pub fn search_with_options(
                     continue;
                 }
                 let name_id = store.entries[idx].name_id;
-                if !name_matches.get(name_id, &eval_name).matched {
+                if !name_matches.is_matched(name_id, &eval_name) {
                     continue;
                 }
                 if let Some(ov) = active_overlay {

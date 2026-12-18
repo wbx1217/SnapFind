@@ -461,6 +461,10 @@ export class QuickLauncherCoordinator {
     return QuickLauncherCoordinator.sessionState.shouldDismissOnBlur();
   }
 
+  static isQuickVisible(): boolean {
+    return QuickLauncherCoordinator.quickVisible;
+  }
+
   private static isQuickWindowShowing(): boolean {
     if (QuickLauncherCoordinator.quickVisible) {
       return true;

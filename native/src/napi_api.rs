@@ -451,6 +451,12 @@ pub fn trim_memory() {
     engine().trim_memory();
 }
 
+/// 前台搜索空闲 3 秒后触发：仅回收只读 `.ro`/`.meta` `mmap` 干净页，保留收窄与空间分布缓存（并发读者活跃时自动跳过）。
+#[napi(js_name = "trimMmapPages", catch_unwind)]
+pub fn trim_mmap_pages() {
+    engine().trim_mmap_pages();
+}
+
 #[napi(js_name = "updateScanRoots", catch_unwind)]
 pub fn update_scan_roots(
     roots: Vec<String>,

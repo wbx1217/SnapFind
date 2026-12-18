@@ -416,6 +416,34 @@ impl MetaStore {
         }
     }
 
+    /// 仅读取文件大小（单列懒读：在 `Mapped` 态不触碰 `mtimes_u32` 只读页）。
+    #[inline]
+    pub fn load_size(&self, idx: usize) -> u64 {
+        match &self.backend {
+            MetaBackend::Mutable(v) => v.get(idx).map_or(0, |c| c.load().0),
+            MetaBackend::Mapped(m) => {
+                if let Some(p) = m.get_patch(idx) {
+                    return p.size;
+                }
+                m.base_size(idx)
+            }
+        }
+    }
+
+    /// 仅读取修改时间（单列懒读：默认按时间排序在 `Mapped` 态不触碰 `sizes_u32` / 大文件溢出表）。
+    #[inline]
+    pub fn load_mtime(&self, idx: usize) -> i64 {
+        match &self.backend {
+            MetaBackend::Mutable(v) => v.get(idx).map_or(0, |c| c.load().1),
+            MetaBackend::Mapped(m) => {
+                if let Some(p) = m.get_patch(idx) {
+                    return i64::from(p.mtime);
+                }
+                m.base_mtime(idx)
+            }
+        }
+    }
+
     #[inline]
     pub fn is_verified(&self, idx: usize, gen: u64) -> bool {
         match &self.backend {
@@ -741,7 +769,7 @@ const _: () = assert!(std::mem::size_of::<CompactEntry>() == 16);
 const _: () = assert!(std::mem::align_of::<CompactEntry>() <= 8);
 unsafe impl Pod for CompactEntry {}
 
-/// 供 V4 只读段落盘使用的 10 段扁平视图。
+/// 供 V6 只读段落盘使用的 11 段扁平视图。
 pub(crate) struct RoSections<'a> {
     pub dir_arena: &'a [u8],
     pub dir_str_offsets: &'a [u32],
@@ -753,13 +781,14 @@ pub(crate) struct RoSections<'a> {
     pub orig_arena: &'a [u8],
     pub pinyin_arena: &'a [u8],
     pub entries: &'a [CompactEntry],
+    pub pinyin_masks: &'a [u32],
 }
 
 /// 不可变命名空间（支持 `Owned` 堆内存与 `Mapped` 零拷贝只读 `mmap`）+ 无锁原子元数据存储。
 pub struct IndexStore {
-    /// 当为 `Some` 时表示 10 个只读段全部零拷贝映射到只读 `mmap` 文件。
+    /// 当为 `Some` 时表示 11 个只读段全部零拷贝映射到只读 `mmap` 文件。
     mmap_guard: Option<Arc<MmapGuard>>,
-    /// 当前只读命名空间文件代号（0 表示尚未落盘为 V4 `.ro`）。
+    /// 当前只读命名空间文件代号（0 表示尚未落盘为 V6 `.ro`）。
     ro_id: u64,
     /// 连续存放全部去重父目录路径（UTF-8），零独立堆分配。
     dir_arena: RoBytes,
@@ -782,10 +811,12 @@ pub struct IndexStore {
     lower_arena: RoBytes,
     /// 仅存放含大写 ASCII 的原始文件名（UTF-8）。
     orig_arena: RoBytes,
-    /// 仅存放含汉字唯一名的拼音拼写块：`[pinyin_mask: u32][count: u8]([len: u16][bytes])*`。
+    /// 仅存放含汉字唯一名的拼音拼写块：`[count: u8]([len: u16][bytes][boundary_bitmap])*`（V6 移除头部 4B 掩码）。
     pinyin_arena: RoBytes,
     /// 紧凑条目数组（16B/条）。
     pub entries: RoSlice<CompactEntry>,
+    /// V6 独立热冷分离的拼音字符掩码数组（4B/唯一名，纯 ASCII 为 0）；拼音搜索仅扫此 2.4MB 紧凑段即可挡掉 90%+ 中文名。
+    pinyin_masks: RoSlice<u32>,
     /// 对应的条目元数据双态存储（校准期为 `Mutable` 堆，落盘后热切换为 0 匿名堆 `Mapped` + `MetaPatch`）。
     pub metas: Arc<MetaStore>,
 }
@@ -835,6 +866,7 @@ impl IndexStore {
             orig_arena: RoBytes::empty(),
             pinyin_arena: RoBytes::empty(),
             entries: RoSlice::empty(),
+            pinyin_masks: RoSlice::empty(),
             metas: Arc::new(MetaStore::empty()),
         }
     }
@@ -909,8 +941,14 @@ impl IndexStore {
             orig_arena: self.orig_arena.clone(),
             pinyin_arena: self.pinyin_arena.clone(),
             entries: self.entries.clone(),
+            pinyin_masks: self.pinyin_masks.clone(),
             metas: new_metas,
         }
+    }
+
+    /// 显式释放常驻索引的 `dir_metas` 匿名堆（零拷贝探针短路后回收冷启动读入的目录时间戳表）。
+    pub fn release_dir_metas(&self) {
+        *self.dir_metas.write() = None;
     }
 
     #[inline]
@@ -926,10 +964,11 @@ impl IndexStore {
             orig_arena: self.orig_arena.as_slice(),
             pinyin_arena: self.pinyin_arena.as_slice(),
             entries: self.entries.as_slice(),
+            pinyin_masks: self.pinyin_masks.as_slice(),
         }
     }
 
-    /// 供 V4 只读 `mmap` 加载或 `Owned -> Mapped` 热切换直接组装零拷贝 `IndexStore`。
+    /// 供 V6 只读 `mmap` 加载或 `Owned -> Mapped` 热切换直接组装零拷贝 `IndexStore`。
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn from_mapped_v4(
         mmap_guard: Arc<MmapGuard>,
@@ -944,6 +983,7 @@ impl IndexStore {
         orig_arena: RoBytes,
         pinyin_arena: RoBytes,
         entries: RoSlice<CompactEntry>,
+        pinyin_masks: RoSlice<u32>,
         dir_metas: Arc<RwLock<Option<Arc<Vec<DirMeta>>>>>,
         metas: Arc<MetaStore>,
         saved_at_sec: i64,
@@ -965,6 +1005,7 @@ impl IndexStore {
             orig_arena,
             pinyin_arena,
             entries,
+            pinyin_masks,
             metas,
         }
     }
@@ -1031,6 +1072,7 @@ impl IndexStore {
     ) -> Self {
         dir_metas.shrink_to_fit();
         metas.shrink_to_fit();
+        let unique_names_len = unique_names.len();
         let dir_sorted_ids = build_dir_sorted_ids(&dir_arena, &dir_str_offsets);
         Self {
             mmap_guard: None,
@@ -1048,6 +1090,7 @@ impl IndexStore {
             orig_arena: RoBytes::from_vec(orig_arena),
             pinyin_arena: RoBytes::from_vec(pinyin_arena),
             entries: RoSlice::from_vec(entries),
+            pinyin_masks: RoSlice::from_vec(vec![0u32; unique_names_len]),
             metas: Arc::new(MetaStore::from_mutable(metas)),
         }
     }
@@ -1057,18 +1100,22 @@ impl IndexStore {
         self.unique_names.len()
     }
 
+    /// 返回唯一名的小写原始字节切片（零重复 UTF-8 校验，供热路径 `TokenMatcher` 使用）。
     #[inline]
-    pub fn unique_name_lower(&self, name_id: u32) -> &str {
+    pub fn unique_name_lower_bytes(&self, name_id: u32) -> &[u8] {
         let Some(u) = self.unique_names.get(name_id as usize) else {
-            return "";
+            return &[];
         };
         let start = u.lower_off as usize;
         let Some(end) = start.checked_add(u.name_len as usize) else {
-            return "";
+            return &[];
         };
-        let Some(bytes) = self.lower_arena.get(start..end) else {
-            return "";
-        };
+        self.lower_arena.get(start..end).unwrap_or(&[])
+    }
+
+    #[inline]
+    pub fn unique_name_lower(&self, name_id: u32) -> &str {
+        let bytes = self.unique_name_lower_bytes(name_id);
         // 打开时已逐条校验 UTF-8；此处仍用安全转换，杜绝 unchecked 构造非法 &str。
         std::str::from_utf8(bytes).unwrap_or("")
     }
@@ -1082,20 +1129,7 @@ impl IndexStore {
 
     #[inline]
     pub fn unique_name_pinyin_mask(&self, name_id: u32) -> u32 {
-        let Some(u) = self.unique_names.get(name_id as usize) else {
-            return 0;
-        };
-        let off = u.pinyin_off;
-        if off == u32::MAX {
-            return 0;
-        }
-        let Some(bytes) = self.pinyin_arena.get(off as usize..) else {
-            return 0;
-        };
-        let Some(head) = bytes.get(..4) else {
-            return 0;
-        };
-        u32::from_le_bytes([head[0], head[1], head[2], head[3]])
+        self.pinyin_masks.get(name_id as usize).copied().unwrap_or(0)
     }
 
     #[inline]
@@ -1110,10 +1144,10 @@ impl IndexStore {
         let Some(rest) = self.pinyin_arena.get(off as usize..) else {
             return PinyinSpellings::empty();
         };
-        let Some(&count) = rest.get(4) else {
+        let Some(&count) = rest.first() else {
             return PinyinSpellings::empty();
         };
-        let Some(bytes) = rest.get(5..) else {
+        let Some(bytes) = rest.get(1..) else {
             return PinyinSpellings::empty();
         };
         PinyinSpellings {
@@ -1142,6 +1176,7 @@ impl IndexStore {
             + self.orig_arena.heap_bytes()
             + self.pinyin_arena.heap_bytes()
             + self.entries.heap_bytes()
+            + self.pinyin_masks.heap_bytes()
             + self.metas.heap_bytes()
     }
 
@@ -1296,6 +1331,7 @@ pub struct IndexBuilder {
     dir_metas: Vec<(i64, i64)>,
     dir_by_path: FxHashMap<Arc<str>, u32>,
     unique_names: Vec<UniqueName>,
+    pinyin_masks: Vec<u32>,
     lower_arena: Vec<u8>,
     orig_arena: Vec<u8>,
     pinyin_arena: Vec<u8>,
@@ -1324,6 +1360,7 @@ impl IndexBuilder {
             dir_metas: Vec::with_capacity((est_entries / 20).max(16)),
             dir_by_path: FxHashMap::default(),
             unique_names: Vec::with_capacity(est_unique),
+            pinyin_masks: Vec::with_capacity(est_unique),
             lower_arena: Vec::with_capacity(est_unique * 20),
             orig_arena: Vec::with_capacity(est_entries * 4),
             pinyin_arena: Vec::with_capacity(est_unique * 8),
@@ -1378,8 +1415,8 @@ impl IndexBuilder {
         self.lower_arena.extend_from_slice(lower_bytes);
         let mask = char_mask(lower_str);
 
-        let pinyin_off = if (mask & MASK_NON_ASCII) != 0 && crate::pinyin::has_han(lower_str) {
-            // 每个拼写块：`[len:u16][text bytes][boundary bitmap]`（位图长度由 text 长度推导）。
+        let (pinyin_off, pinyin_mask) = if (mask & MASK_NON_ASCII) != 0 && crate::pinyin::has_han(lower_str) {
+            // 每个拼写块：`[count:u8]([len:u16][text bytes][boundary bitmap])*`（V6 掩码独立存放于 `pinyin_masks`）。
             let spellings: Vec<crate::pinyin::OwnedSpelling> =
                 crate::pinyin::spellings_owned(lower_str)
                     .into_iter()
@@ -1390,10 +1427,9 @@ impl IndexBuilder {
                     })
                     .collect();
             if spellings.is_empty() {
-                u32::MAX
+                (u32::MAX, 0)
             } else {
-                let needed = 4usize
-                    + 1
+                let needed = 1usize
                     + spellings
                         .iter()
                         .map(|sp| 2 + sp.text.len() + sp.boundaries.len())
@@ -1405,14 +1441,13 @@ impl IndexBuilder {
                     .map_or(true, |n| n > u32::MAX as usize)
                     || spellings.len() > u8::MAX as usize
                 {
-                    u32::MAX
+                    (u32::MAX, 0)
                 } else {
                     let mut py_mask = 0u32;
                     for sp in &spellings {
                         py_mask |= char_mask(&sp.text);
                     }
                     let off = self.pinyin_arena.len() as u32;
-                    self.pinyin_arena.extend_from_slice(&py_mask.to_le_bytes());
                     self.pinyin_arena.push(spellings.len() as u8);
                     for sp in &spellings {
                         let len = sp.text.len() as u16;
@@ -1420,11 +1455,11 @@ impl IndexBuilder {
                         self.pinyin_arena.extend_from_slice(sp.text.as_bytes());
                         self.pinyin_arena.extend_from_slice(&sp.boundaries);
                     }
-                    off
+                    (off, py_mask)
                 }
             }
         } else {
-            u32::MAX
+            (u32::MAX, 0)
         };
 
         let id = self.unique_names.len() as u32;
@@ -1435,6 +1470,7 @@ impl IndexBuilder {
             name_len: lower_bytes.len() as u16,
             _pad: 0,
         });
+        self.pinyin_masks.push(pinyin_mask);
         self.first_orig_off.push(u32::MAX);
         Some(id)
     }
@@ -1783,6 +1819,7 @@ impl IndexBuilder {
         dir_offsets.shrink_to_fit();
         dir_docs.shrink_to_fit();
         self.unique_names.shrink_to_fit();
+        self.pinyin_masks.shrink_to_fit();
         self.lower_arena.shrink_to_fit();
         self.orig_arena.shrink_to_fit();
         self.pinyin_arena.shrink_to_fit();
@@ -1812,6 +1849,7 @@ impl IndexBuilder {
             orig_arena: RoBytes::from_vec(self.orig_arena),
             pinyin_arena: RoBytes::from_vec(self.pinyin_arena),
             entries: RoSlice::from_vec(self.entries),
+            pinyin_masks: RoSlice::from_vec(self.pinyin_masks),
             metas: Arc::new(MetaStore::from_mutable(self.metas)),
         }
     }

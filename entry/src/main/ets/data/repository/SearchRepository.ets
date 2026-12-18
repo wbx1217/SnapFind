@@ -94,6 +94,15 @@ export class SearchRepository {
     }
   }
 
+  /** 前台搜索空闲后仅释放只读 mmap 干净文件页（保留收窄与空间分布缓存）。 */
+  static trimMmapPages(): void {
+    try {
+      SearchEngineBridge.trimMmapPages();
+    } catch (_err) {
+      // ignore
+    }
+  }
+
   /**
    * 读取引擎状态。
    *

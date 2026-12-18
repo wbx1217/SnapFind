@@ -10,7 +10,7 @@ use std::sync::{Arc, Condvar, Mutex};
 /// 热目录时间窗口：最近 7 天内修改过的目录始终执行真实 `stat`，兜底捕获原地改写。
 const HOT_DIR_WINDOW_SECS: i64 = 7 * 86_400;
 /// `racy-git` 防同秒写入竞争窗口（秒）。
-const RACY_GUARD_SECS: i64 = 2;
+pub(crate) const RACY_GUARD_SECS: i64 = 2;
 
 /// 目录时间戳落在扫描起点 racy 窗口内时写入的“不可剪枝”哨兵（P1-01）。
 ///
@@ -210,7 +210,7 @@ impl ScanJob {
         Ok(())
     }
 
-    fn run(self) {
+pub(crate) fn run(self) {
         lower_current_thread_priority();
         let mut guard = ScanGuard::new(&self.index, self.gen);
         let on_ns_done = self.on_namespace_done.as_ref();
@@ -1581,7 +1581,7 @@ fn is_hot_dir(dir_path: &str, dir_mtime: i64, now_sec: i64) -> bool {
 }
 
 #[cfg(unix)]
-fn read_dir_mtime_ctime_result(path: &str) -> Result<(i64, i64), std::io::ErrorKind> {
+pub(crate) fn read_dir_mtime_ctime_result(path: &str) -> Result<(i64, i64), std::io::ErrorKind> {
     use std::os::unix::fs::MetadataExt;
     let meta = std::fs::symlink_metadata(path).map_err(|e| e.kind())?;
     Ok((meta.mtime(), meta.ctime()))
@@ -1593,7 +1593,7 @@ pub fn read_dir_mtime_ctime(path: &str) -> Option<(i64, i64)> {
 }
 
 #[cfg(not(unix))]
-fn read_dir_mtime_ctime_result(path: &str) -> Result<(i64, i64), std::io::ErrorKind> {
+pub(crate) fn read_dir_mtime_ctime_result(path: &str) -> Result<(i64, i64), std::io::ErrorKind> {
     let meta = std::fs::symlink_metadata(path).map_err(|e| e.kind())?;
     let to_sec = |res: std::io::Result<std::time::SystemTime>| -> i64 {
         res.ok()

@@ -8,7 +8,8 @@ use crate::scanner::{ScanJob, ScanMode};
 use crate::snapshot;
 use crate::treemap::{self, Metric, TreemapCache, TreemapResult};
 use parking_lot::{Mutex, RwLock};
-use std::sync::atomic::{AtomicU64, Ordering};
+use rustc_hash::FxHashMap;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 
 /// 快照落盘的最小间隔（非 force 时节流）。
@@ -93,6 +94,32 @@ fn purge_allocator_pages() {
     }
 }
 
+/// 零拷贝目录探针：单轮小变动最多刷新目录数，超出则回落全量增量重建。
+const SMALL_DIFF_DIR_LIMIT: usize = 32;
+/// Overlay 累积上限：超过后触发全量增量重建压实，防止运行期 Overlay 无限增长。
+const OVERLAY_COMPACT_LIMIT: usize = 512;
+
+/// RAII 活跃只读读者守卫：搜索或空间分布建树期间保持 `active_readers > 0`，
+/// 让前台空闲轻回收 `trim_mmap_pages()` 自动避让并发读者，杜绝跨核 TLB 抖动。
+struct ActiveReaderGuard<'a> {
+    counter: &'a AtomicUsize,
+}
+
+impl<'a> ActiveReaderGuard<'a> {
+    #[inline]
+    fn enter(counter: &'a AtomicUsize) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self { counter }
+    }
+}
+
+impl Drop for ActiveReaderGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// 搜索引擎门面：持有扫描根目录、索引与扫描配置，编排扫描 / 查询 / 水合 / 落盘。
 pub struct SearchEngine {
     index: Arc<FileIndex>,
@@ -120,6 +147,10 @@ pub struct SearchEngine {
     /// 主窗与快搜各自推进自己的水位，不再互相取消在途请求。
     search_lanes: [AtomicU64; SEARCH_LANE_COUNT],
     narrow_cache: Mutex<Option<NarrowCacheEntry>>,
+    /// 活跃只读读者计数（搜索 / 空间分布建树期间 > 0），用于前台轻回收 `trim_mmap_pages()` 避让并发读者防 TLB 抖动。
+    active_readers: AtomicUsize,
+    /// 轻量目录探针覆盖的目录时间戳（仅记录经 Overlay 局部刷新的目录，全量重建裁剪 Overlay 时同步清空）。
+    probe_dir_metas: Mutex<FxHashMap<String, (i64, i64)>>,
     /// 测试钩子：在 refresh_dir 持有 config 读锁、完成策略校验之后、写入 Overlay 之前调用。
     #[cfg(test)]
     refresh_policy_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
@@ -148,6 +179,8 @@ impl SearchEngine {
             overlay: RwLock::new(Overlay::new()),
             search_lanes: [AtomicU64::new(0), AtomicU64::new(0)],
             narrow_cache: Mutex::new(None),
+            active_readers: AtomicUsize::new(0),
+            probe_dir_metas: Mutex::new(FxHashMap::default()),
             #[cfg(test)]
             refresh_policy_hook: Mutex::new(None),
         }
@@ -200,54 +233,364 @@ impl SearchEngine {
         // 连续 A→B→B/C 更新时，B 的 Full 扫描尚未提交前 store 仍是 A，
         // 旧实现比较的是 EngineConfig 字段（已等于 B）从而误走 Incremental 继承 A 的剪枝结果。
         let force_full = self.scan_force_full(&cfg, force_full);
-
-        let overlay_seq_at_start = self.overlay.read().seq();
-        let gen = self.index.begin_generation();
         let mode = if force_full {
             ScanMode::Full
         } else {
             ScanMode::Incremental
         };
+
+        let prev_store = self.index.current_store();
+        let snap_before = self.index.snapshot();
+        let can_try_probe = mode == ScanMode::Incremental
+            && !self.index.has_walk_degraded()
+            && !snap_before.scanning
+            && !snap_before.calibrating
+            && snap_before.failed_count == 0
+            && !prev_store.is_empty()
+            && prev_store.config_matches_snapshot
+            && self.overlay.read().total_len() < OVERLAY_COMPACT_LIMIT;
+
+        let overlay_seq_at_start = self.overlay.read().seq();
+        let gen = self.index.begin_generation();
         let job_hash = snapshot::config_hash(&cfg.roots, &cfg.exclude_names, &cfg.exclude_paths);
-        // 若当前常驻索引已释放 `dir_metas` 匿名堆，增量扫描前按需从磁盘 `.meta` 读回目录时间戳供剪枝。
+        // 若当前常驻索引已释放 `dir_metas` 匿名堆，增量扫描前按需从磁盘 `.meta` 读回目录时间戳供剪枝/探针。
         let prev_dir_metas = if mode == ScanMode::Incremental {
-            let prev = self.index.current_store();
-            if !prev.is_empty() && !prev.has_dir_metas() && prev.ro_id() != 0 {
+            if !prev_store.is_empty() && !prev_store.has_dir_metas() && prev_store.ro_id() != 0 {
                 Self::snapshot_path_from(&cfg.cache_dir)
-                    .and_then(|p| snapshot::load_dir_metas(&p, prev.ro_id(), prev.dir_count()))
+                    .and_then(|p| snapshot::load_dir_metas(&p, prev_store.ro_id(), prev_store.dir_count()))
             } else {
                 None
             }
         } else {
             None
         };
+        let has_dir_metas_for_probe = prev_store.has_dir_metas() || prev_dir_metas.is_some();
+
+        let me_ns = Arc::clone(self);
+        let me_cal = Arc::clone(self);
         let job = ScanJob::new(
-            cfg.roots,
-            cfg.exclude_names,
-            cfg.exclude_paths,
+            cfg.roots.clone(),
+            cfg.exclude_names.clone(),
+            cfg.exclude_paths.clone(),
             Arc::clone(&self.index),
             gen,
         )
         .with_mode(mode)
         .with_config_hash(job_hash)
-        .with_prev_dir_metas(prev_dir_metas);
-        // 阶段 1 命名空间完成仅裁剪扫描前旧 Overlay，不提前落盘（避免与阶段 2 fstatat 抢 I/O 及写两遍 .ro）；
-        // 阶段 2 元数据校准完成后统一落盘一次（force=true，同步切换为零堆 mmap 并释放临时内存）。
-        let me_ns = Arc::clone(self);
-        let me_cal = Arc::clone(self);
-        let job = job.with_callbacks(
+        .with_prev_dir_metas(prev_dir_metas.clone())
+        .with_callbacks(
             Box::new(move || {
-                // 新 store 已提交：它不再对应某个可剪枝的快照基线。
+                // 新 store 已提交：它不再对应某个可剪枝的快照基线；同步清空探针时间戳覆盖表。
                 me_ns.prune_baseline_hash.store(0, Ordering::Release);
+                me_ns.probe_dir_metas.lock().clear();
                 me_ns.overlay.write().prune_before(overlay_seq_at_start);
             }),
             Box::new(move || me_cal.save_snapshot(true)),
         );
+
+        if can_try_probe && has_dir_metas_for_probe {
+            let me_probe = Arc::clone(self);
+            let spawned = std::thread::Builder::new()
+                .name("filesearch-probe".to_string())
+                .spawn(move || {
+                    // RAII 兜底守卫：探针线程任意 panic 或早退都保证释放 `scanning = true`，绝不死锁。
+                    struct ProbeGuard<'a> {
+                        index: &'a FileIndex,
+                        gen: u64,
+                        armed: bool,
+                    }
+                    impl Drop for ProbeGuard<'_> {
+                        fn drop(&mut self) {
+                            if self.armed {
+                                self.index.abort_generation(self.gen);
+                            }
+                        }
+                    }
+                    let mut pguard = ProbeGuard {
+                        index: &me_probe.index,
+                        gen,
+                        armed: true,
+                    };
+                    if !me_probe.try_zero_copy_probe(gen, &cfg, &prev_store, prev_dir_metas.as_deref()) {
+                        // 变动超过小补丁上限或遇根级不可读：先撤防再由 ScanJob 接管同一代次的 ScanGuard。
+                        pguard.armed = false;
+                        job.run();
+                    } else {
+                        pguard.armed = false;
+                    }
+                });
+            if let Err(err) = spawned {
+                self.index.abort_generation(gen);
+                return Err(format!("failed to spawn probe thread: {}", err.kind()));
+            }
+            return Ok(());
+        }
+
         if let Err(err) = job.spawn() {
             self.index.abort_generation(gen);
             return Err(format!("failed to spawn scanner thread: {}", err.kind()));
         }
         Ok(())
+    }
+
+    /// V6 Layer 1 零拷贝目录探针：
+    /// - 仅顺序遍历 `0..prev_store.dir_count()`（仅触碰 `dir_arena` + `dir_str_offsets` ≈ 1~2MB 与 `dir_metas` ≈ 300KB，
+    ///   **0 字节触碰** `entries` / `dir_docs` / `unique_names` / `lower_arena` / `pinyin_arena` / `.meta` 条目数组）；
+    /// - 0 变动 → 零拷贝直接结束，释放冷启动残留的 `prev_store.dir_metas`；
+    /// - 小变动（<= 32 目录且应用后 Overlay <= 512）→ 持 `config.read()` 精准局部刷新 Overlay 并记录 `probe_dir_metas`；
+    /// - 其它情况（> 32 目录 / 单目录爆发海量新文件 / 根级权限异常）→ 返回 `false` 由调用方回落全量 `ScanJob`。
+    fn try_zero_copy_probe(
+        &self,
+        gen: u64,
+        cfg: &EngineConfig,
+        prev_store: &IndexStore,
+        loaded_dir_metas: Option<&[(i64, i64)]>,
+    ) -> bool {
+        use crate::overlay::{normalize_dir_path, RefreshPolicy};
+        use crate::scanner::{read_dir_mtime_ctime_result, DIR_META_SENTINEL, RACY_GUARD_SECS};
+        use rustc_hash::FxHashSet;
+
+        if self.index.generation() != gen {
+            return true;
+        }
+        let started_ms = std::time::Instant::now();
+        let probe_started_sec = (Self::now_ms() / 1000) as i64;
+        let policy = RefreshPolicy::new(&cfg.roots, &cfg.exclude_names, &cfg.exclude_paths);
+        let probe_overrides = self.probe_dir_metas.lock().clone();
+        let ov_snap = self.overlay.read().filter_snapshot();
+        let saved_at_sec = prev_store.saved_at_sec;
+        let racy_threshold = saved_at_sec.saturating_sub(RACY_GUARD_SECS);
+        let probe_racy_threshold = probe_started_sec.saturating_sub(RACY_GUARD_SECS);
+
+        let mut changed_dirs: Vec<(String, Option<(i64, i64)>)> = Vec::new();
+        let mut seen_changed: FxHashSet<String> = FxHashSet::default();
+
+        // 1. 先检查全部配置根目录本身是否仍可读；根不可读时回落全量扫描走标准错误报告。
+        for root in &cfg.roots {
+            let norm = normalize_dir_path(root);
+            if norm.is_empty() && !root.starts_with('/') {
+                continue;
+            }
+            if read_dir_mtime_ctime_result(norm).is_err() {
+                return false;
+            }
+        }
+
+        // 2. 平坦遍历 `0..dir_count()`（绝不碰 `docs_in_dir` / `entries`）。
+        let dir_count = prev_store.dir_count();
+        for d in 0..dir_count {
+            if (d & 0xFF) == 0 && self.index.generation() != gen {
+                return true;
+            }
+            let dir_path = prev_store.dir_path(d as u32);
+            if dir_path.is_empty() || !policy.allows_dir(dir_path) {
+                continue;
+            }
+            let already_removed = ov_snap.is_removed(dir_path);
+            let (pm, pc) = if let Some(&ov_meta) = probe_overrides.get(dir_path) {
+                ov_meta
+            } else if let Some(loaded) = loaded_dir_metas {
+                loaded.get(d).copied().unwrap_or((0, 0))
+            } else {
+                prev_store.dir_meta(d as u32)
+            };
+
+            match read_dir_mtime_ctime_result(dir_path) {
+                Ok((cm, cc)) => {
+                    let has_probe_override = probe_overrides.contains_key(dir_path);
+                    let same_ts = pm != 0
+                        && (pm, pc) != DIR_META_SENTINEL
+                        && pm == cm
+                        && pc == cc;
+                    let safe_racy = has_probe_override
+                        || (saved_at_sec > 0 && cm < racy_threshold && cc < racy_threshold);
+                    // 若目录此前在 Overlay 被标删后又重建，即使时间戳碰巧一致也必须重新刷新。
+                    if !already_removed && same_ts && safe_racy {
+                        continue;
+                    }
+                    if seen_changed.insert(dir_path.to_string()) {
+                        changed_dirs.push((dir_path.to_string(), Some((cm, cc))));
+                        if changed_dirs.len() > SMALL_DIFF_DIR_LIMIT {
+                            return false;
+                        }
+                    }
+                }
+                Err(std::io::ErrorKind::NotFound) => {
+                    // 此前已记入 Overlay tombstone 的已删目录直接跳过，避免每 60s 重复触发 NotFound。
+                    if already_removed {
+                        continue;
+                    }
+                    if seen_changed.insert(dir_path.to_string()) {
+                        changed_dirs.push((dir_path.to_string(), None));
+                        if changed_dirs.len() > SMALL_DIFF_DIR_LIMIT {
+                            return false;
+                        }
+                    }
+                }
+                Err(_) => {
+                    // 权限/IO 错误：回落完整扫描以走标准降级健康上报。
+                    return false;
+                }
+            }
+        }
+
+        // 3. 检查此前经 Overlay 补丁新增的目录（尚未在 `prev_store` 目录表中）。
+        for (extra_dir, &(pm, pc)) in &probe_overrides {
+            if prev_store.dir_id_of(extra_dir).is_some() || !policy.allows_dir(extra_dir) {
+                continue;
+            }
+            let already_removed = ov_snap.is_removed(extra_dir);
+            match read_dir_mtime_ctime_result(extra_dir) {
+                Ok((cm, cc)) => {
+                    if !already_removed && pm != 0 && (pm, pc) != DIR_META_SENTINEL && pm == cm && pc == cc {
+                        continue;
+                    }
+                    if seen_changed.insert(extra_dir.clone()) {
+                        changed_dirs.push((extra_dir.clone(), Some((cm, cc))));
+                        if changed_dirs.len() > SMALL_DIFF_DIR_LIMIT {
+                            return false;
+                        }
+                    }
+                }
+                Err(std::io::ErrorKind::NotFound) => {
+                    if already_removed {
+                        continue;
+                    }
+                    if seen_changed.insert(extra_dir.clone()) {
+                        changed_dirs.push((extra_dir.clone(), None));
+                        if changed_dirs.len() > SMALL_DIFF_DIR_LIMIT {
+                            return false;
+                        }
+                    }
+                }
+                Err(_) => return false,
+            }
+        }
+
+        // 4. 0 变动快路径：零堆拷贝、零 `.ro` 缺页、直接结束！
+        if changed_dirs.is_empty() {
+            prev_store.release_dir_metas();
+            self.index.finish_probe(gen, false);
+            crate::log_info!(
+                "probe gen={} unchanged dirs={} in {}ms",
+                gen,
+                dir_count,
+                started_ms.elapsed().as_millis()
+            );
+            return true;
+        }
+
+        // 5. 递归发现变动目录下新出现的子目录（仅统计新增目录/超深保护，绝不把大目录里的未变旧文件计入上限）。
+        let mut queue: std::collections::VecDeque<(String, usize)> = changed_dirs
+            .iter()
+            .filter_map(|(p, meta)| meta.map(|_| (p.clone(), 0usize)))
+            .collect();
+        while let Some((dir, depth)) = queue.pop_front() {
+            if depth >= 32 {
+                return false;
+            }
+            let rd = match std::fs::read_dir(&dir) {
+                Ok(rd) => rd,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => return false,
+            };
+            for entry_res in rd {
+                let Ok(entry) = entry_res else {
+                    return false;
+                };
+                let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+                    continue;
+                };
+                if !policy.allows_entry_basic(&dir, &name) {
+                    continue;
+                }
+                let Ok(ft) = entry.file_type() else {
+                    return false;
+                };
+                if ft.is_dir() {
+                    let child = crate::model::join_dir_name(&dir, &name);
+                    if prev_store.dir_id_of(&child).is_none()
+                        && !probe_overrides.contains_key(&child)
+                        && policy.allows_dir(&child)
+                        && seen_changed.insert(child.clone())
+                    {
+                        match read_dir_mtime_ctime_result(&child) {
+                            Ok(meta) => {
+                                changed_dirs.push((child.clone(), Some(meta)));
+                                if changed_dirs.len() > SMALL_DIFF_DIR_LIMIT {
+                                    return false;
+                                }
+                                queue.push_back((child, depth + 1));
+                            }
+                            Err(std::io::ErrorKind::NotFound) => {}
+                            Err(_) => return false,
+                        }
+                    }
+                }
+            }
+        }
+
+        // 6. 持 `config.read()` + 复核 `!is_stale()` 后原子应用 Overlay 补丁。
+        let cfg_guard = self.config.read();
+        if self.index.generation() != gen {
+            return true;
+        }
+        let current_hash = snapshot::config_hash(
+            &cfg_guard.roots,
+            &cfg_guard.exclude_names,
+            &cfg_guard.exclude_paths,
+        );
+        let expected_hash =
+            snapshot::config_hash(&cfg.roots, &cfg.exclude_names, &cfg.exclude_paths);
+        if current_hash != expected_hash {
+            self.index.abort_generation(gen);
+            return true;
+        }
+
+        let mut any_changed = false;
+        {
+            let mut ov = self.overlay.write();
+            for (dir_path, _) in &changed_dirs {
+                if ov.refresh_dir(dir_path, prev_store, &policy) {
+                    any_changed = true;
+                }
+            }
+        }
+        {
+            let mut pm = self.probe_dir_metas.lock();
+            for (dir_path, meta_opt) in &changed_dirs {
+                match meta_opt {
+                    Some(m) => {
+                        // 严格遵守 racy-git 2s 保护窗：同秒内被修改的目录写入哨兵，确保下轮探针复核不漏文件。
+                        let stored = if m.0 >= probe_racy_threshold || m.1 >= probe_racy_threshold {
+                            DIR_META_SENTINEL
+                        } else {
+                            *m
+                        };
+                        pm.insert(dir_path.clone(), stored);
+                    }
+                    None => {
+                        pm.remove(dir_path);
+                    }
+                }
+            }
+        }
+        drop(cfg_guard);
+
+        if any_changed {
+            *self.treemap_cache.lock() = None;
+            *self.narrow_cache.lock() = None;
+        }
+        prev_store.release_dir_metas();
+        self.index.finish_probe(gen, any_changed);
+        crate::log_info!(
+            "probe gen={} patched_dirs={} changed={} in {}ms",
+            gen,
+            changed_dirs.len(),
+            any_changed,
+            started_ms.elapsed().as_millis()
+        );
+        true
     }
 
     /// 是否必须以 Full 模式启动本次扫描：只有「当前 store 是从与本次配置**完全相同**的
@@ -274,6 +617,7 @@ impl SearchEngine {
         let gen = self.index.begin_generation();
         // 先清 Overlay 再提交空 store，避免搜索在两步之间看到“空 store + 旧 added 命中”。
         self.overlay.write().clear();
+        self.probe_dir_metas.lock().clear();
         *self.treemap_cache.lock() = None;
         *self.narrow_cache.lock() = None;
         self.prune_baseline_hash.store(0, Ordering::Release);
@@ -561,6 +905,17 @@ impl SearchEngine {
         purge_allocator_pages();
     }
 
+    /// 前台空闲轻回收（V6 Layer 3）：
+    /// 仅在无活跃搜索/空间分布建树读者时，通知内核卸下只读 `.ro`/`.meta` `mmap` 干净页并归还分配器空闲页；
+    /// 保留 `narrow_cache` 与 `treemap_cache`，兼得前台低 RSS 与继续打字/缩放零卡顿。
+    pub fn trim_mmap_pages(&self) {
+        if self.active_readers.load(Ordering::Acquire) > 0 {
+            return;
+        }
+        self.index.current_store().trim_memory();
+        purge_allocator_pages();
+    }
+
     /// 异步落盘（供扫描线程回调使用），通过 `snapshot_io_lock` + `snapshot_seq` 保证顺序不倒挂。
     pub fn save_snapshot(self: &Arc<Self>, force: bool) {
         if self.index.has_walk_degraded() {
@@ -672,6 +1027,11 @@ impl SearchEngine {
                 ov.record_removed(clean);
             }
         }
+        if is_dir {
+            self.probe_dir_metas
+                .lock()
+                .retain(|k, _| k != clean && !crate::overlay::is_descendant_path(k, clean));
+        }
         *self.treemap_cache.lock() = None;
         *self.narrow_cache.lock() = None;
         self.index.bump_revision();
@@ -731,6 +1091,7 @@ impl SearchEngine {
         seq: Option<u64>,
         lane: u32,
     ) -> (QueryResult, IndexSnapshot) {
+        let _reader_guard = ActiveReaderGuard::enter(&self.active_readers);
         let lane = normalize_search_lane(lane);
         let (store, gen, snap) = self.index.store_with_snapshot();
         let now_sec = (Self::now_ms() / 1000) as i64;
@@ -771,17 +1132,17 @@ impl SearchEngine {
             cancel: seq.map(|_| &cancel_fn as &(dyn Fn() -> bool + Sync)),
             overlay: Some(&*overlay_guard),
         };
-        let result = crate::query::search_with_options(&store, gen, &opts);
+        let mut result = crate::query::search_with_options(&store, gen, &opts);
         drop(overlay_guard);
 
         if !result.cancelled && collect_matched {
-            if let Some(ref ids) = result.matched_ids {
+            if let Some(ids) = result.matched_ids.take() {
                 *self.narrow_cache.lock() = Some(NarrowCacheEntry {
                     index: Arc::downgrade(&store),
                     query: query.trim().to_string(),
                     type_mask,
                     exts: exts.to_vec(),
-                    ids: Arc::new(ids.clone()),
+                    ids: Arc::new(ids),
                 });
             }
         }
@@ -800,6 +1161,7 @@ impl SearchEngine {
         max_depth: u32,
         metric: Metric,
     ) -> TreemapResult {
+        let _reader_guard = ActiveReaderGuard::enter(&self.active_readers);
         let (store, gen, snapshot) = self.index.store_with_snapshot();
         let roots = self.config.read().roots.clone();
         let overlay_seq = self.overlay.read().seq();
@@ -2085,5 +2447,152 @@ mod tests {
         assert_eq!(st3.metas.load(idx3).0, 17);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn v6_zero_copy_probe_unchanged_small_patch_and_nested_dir() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target/test-tmp")
+            .join(format!("v6_probe_{}_{}", std::process::id(), nanos));
+        let docs = root.join("docs");
+        let cache = root.join("cache");
+        std::fs::create_dir_all(&docs).unwrap();
+        std::fs::create_dir_all(&cache).unwrap();
+        let f1 = docs.join("初始报告.txt");
+        std::fs::write(&f1, b"init").unwrap();
+
+        let docs_str = docs.to_string_lossy().to_string();
+        let cache_str = cache.to_string_lossy().to_string();
+
+        // 1. 首次全量扫描 + 落盘，随后用新引擎冷恢复快照（触发 prune_baseline_hash + config_matches_snapshot）。
+        {
+            let e0 = Arc::new(SearchEngine::new());
+            e0.update_and_start_scan(vec![docs_str.clone()], vec![], vec![], Some(cache_str.clone()), true)
+                .unwrap();
+            for _ in 0..200 {
+                let st = e0.index.snapshot();
+                if !st.scanning && !st.calibrating {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(15));
+            }
+            e0.flush_snapshot_sync();
+        }
+        // 等待超过 racy-git 2s 保护窗，使目录时间戳稳定可剪枝。
+        std::thread::sleep(std::time::Duration::from_secs(3));
+
+        let engine = Arc::new(SearchEngine::new());
+        // 首次冷恢复 + 增量（0 变动走零拷贝探针短路）
+        engine
+            .update_and_start_scan(vec![docs_str.clone()], vec![], vec![], Some(cache_str.clone()), false)
+            .unwrap();
+        for _ in 0..200 {
+            let st = engine.index.snapshot();
+            if !st.scanning && !st.calibrating {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        let store_ptr_1 = Arc::as_ptr(&engine.index.current_store()) as usize;
+        let rev_1 = engine.index.snapshot().revision;
+        assert!(
+            !engine.index.current_store().has_dir_metas(),
+            "zero-copy probe must release cold-start dir_metas heap"
+        );
+
+        // 2. 小变动：在 docs 新增 1 文件 + 新建嵌套子目录 newsub/deep.pdf
+        let f2 = docs.join("新增合同.pdf");
+        let nested = docs.join("newsub");
+        std::fs::create_dir_all(&nested).unwrap();
+        let f3 = nested.join("deep.pdf");
+        std::fs::write(&f2, b"contract").unwrap();
+        std::fs::write(&f3, b"deep").unwrap();
+
+        engine
+            .update_and_start_scan(vec![docs_str.clone()], vec![], vec![], Some(cache_str.clone()), false)
+            .unwrap();
+        for _ in 0..200 {
+            let st = engine.index.snapshot();
+            if !st.scanning && !st.calibrating {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        let store_ptr_2 = Arc::as_ptr(&engine.index.current_store()) as usize;
+        let rev_2 = engine.index.snapshot().revision;
+        assert_eq!(store_ptr_2, store_ptr_1, "small diff must patch via Overlay without rebuilding store");
+        assert!(rev_2 > rev_1, "small diff must bump revision");
+
+        let (r_new, _) = engine.search("xinzeng", crate::file_kind::KIND_ALL, 10, SortSpec::new(crate::query::SortField::Name, true), &[]);
+        assert_eq!(r_new.total_matched, 1, "pinyin search must find Overlay-patched file");
+        let (r_deep, _) = engine.search("deep", crate::file_kind::KIND_ALL, 10, SortSpec::new(crate::query::SortField::Name, true), &[]);
+        assert_eq!(r_deep.total_matched, 1, "nested new subdir file must be discovered by probe");
+
+        // 3. 再次 0 变动增量：probe_dir_metas 记住已补丁目录的新时间戳，不重复推进 revision。
+        engine
+            .update_and_start_scan(vec![docs_str.clone()], vec![], vec![], Some(cache_str.clone()), false)
+            .unwrap();
+        for _ in 0..200 {
+            let st = engine.index.snapshot();
+            if !st.scanning && !st.calibrating {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        assert_eq!(engine.index.snapshot().revision, rev_2, "second unchanged probe must not re-detect patched dirs");
+
+        // 4. 删除嵌套目录 newsub：增量探针隐藏其子树。
+        std::fs::remove_dir_all(&nested).unwrap();
+        engine
+            .update_and_start_scan(vec![docs_str], vec![], vec![], Some(cache_str), false)
+            .unwrap();
+        for _ in 0..200 {
+            let st = engine.index.snapshot();
+            if !st.scanning && !st.calibrating {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        let (r_gone, _) = engine.search("deep", crate::file_kind::KIND_ALL, 10, SortSpec::new(crate::query::SortField::Name, true), &[]);
+        assert_eq!(r_gone.total_matched, 0, "deleted nested subdir must be hidden after probe");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn v6_trim_mmap_pages_preserves_narrow_and_treemap_caches() {
+        let engine = Arc::new(SearchEngine::new());
+        let mut builder = crate::model::IndexBuilder::with_capacity(8);
+        builder.push_path("/docs/年度报告.pdf", crate::file_kind::KIND_DOCUMENT, 4096, 1_700_000_000);
+        builder.push_path("/docs/季度报告.docx", crate::file_kind::KIND_DOCUMENT, 8192, 1_700_000_100);
+        let store = builder.finish();
+        {
+            let mut cfg = engine.config.write();
+            cfg.roots = vec!["/docs".to_string()];
+        }
+        let gen = engine.index.begin_generation();
+        let _ = engine.index.commit_namespace(gen, store, true);
+        let _ = engine.index.finish_calibration(gen, false);
+
+        // 填充 narrow_cache 与 treemap_cache
+        let (r1, _) = engine.search("baogao", crate::file_kind::KIND_ALL, 10, SortSpec::new(crate::query::SortField::Mtime, false), &[]);
+        assert_eq!(r1.total_matched, 2);
+        let _ = engine.compute_treemap("", 800.0, 600.0, 3, Metric::Bytes);
+        assert!(engine.narrow_cache.lock().is_some());
+        assert!(engine.treemap_cache.lock().is_some());
+
+        // 前台轻回收 trim_mmap_pages：必须保留 narrow_cache 与 treemap_cache，且单列 load_size/load_mtime 与搜索均正常。
+        engine.trim_mmap_pages();
+        assert!(engine.narrow_cache.lock().is_some(), "trim_mmap_pages must preserve narrow_cache");
+        assert!(engine.treemap_cache.lock().is_some(), "trim_mmap_pages must preserve treemap_cache");
+
+        let (r2, _) = engine.search("baogao", crate::file_kind::KIND_ALL, 10, SortSpec::new(crate::query::SortField::Mtime, false), &[]);
+        assert_eq!(r2.total_matched, 2);
+        assert_eq!(r2.hits[0].name, "季度报告.docx");
+        assert_eq!(r2.hits[0].size, 8192);
+        assert_eq!(r2.hits[0].mtime, 1_700_000_100);
     }
 }

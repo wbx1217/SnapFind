@@ -216,6 +216,21 @@ impl FileIndex {
         }
     }
 
+    /// 零拷贝目录探针短路完成：不替换 `store`、不清空 `prune_baseline_hash`，
+    /// 仅结束 `scanning` 并在实际有 Overlay 增量变动时推进 `revision`。
+    pub fn finish_probe(&self, gen: u64, changed: bool) -> bool {
+        let mut guard = self.data.write();
+        if gen != guard.generation {
+            return false;
+        }
+        guard.scanning = false;
+        guard.calibrating = false;
+        if changed {
+            self.revision.fetch_add(1, Ordering::Relaxed);
+        }
+        true
+    }
+
     /// 登记本代扫描的健康状态（仅当前代生效）。
     ///
     /// - `failed_count`: 失败计数（目录读取 + 根不可读 + stat 失败）
