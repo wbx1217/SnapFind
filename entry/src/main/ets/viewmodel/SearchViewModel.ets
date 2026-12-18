@@ -221,6 +221,8 @@ export class SearchViewModel {
   private calibrationStartedAt: number = 0;
   /** 上次「重新扫描」的点击时刻，用于节流（0 = 从未点过）。 */
   private lastRescanAt: number = 0;
+  /** 上次空闲同步完成（或自动增量刷新触发）的时刻，用于 60 秒按需静默增量刷新节流。 */
+  private lastIdleSyncAt: number = 0;
   /** 偏好持久化（显示数量、排序方式）。初始化前为 null。 */
   private prefs: PreferenceStore | null = null;
   /** 冷启动异步读盘完成前，用户是否已主动修改过显示数量或排序。 */
@@ -1721,8 +1723,8 @@ export class SearchViewModel {
     }, 120) as number;
   }
 
-  private startProgressPolling(): void {
-    if (this.progressTimer >= 0 || this.pageHidden || this.destroyed) {
+  private startProgressPolling(allowWhenHidden: boolean = false): void {
+    if (this.progressTimer >= 0 || (!allowWhenHidden && this.pageHidden) || this.destroyed) {
       return;
     }
     this.progressTimer = setInterval(() => {
@@ -1732,6 +1734,40 @@ export class SearchViewModel {
       const status = SearchRepository.status();
       this.observeStatus(status);
     }, PROGRESS_POLL_MS) as number;
+  }
+
+  /**
+   * 60 秒按需静默增量刷新：
+   * 仅在引擎已启动、已授权、有索引目录、且当前完全空闲（未扫描、未校准、无配置提交窗口）
+   * 且距上次完成已满 60 秒时触发增量刷新；磁盘未变化时 Rust 侧修订号不变、UI 零闪烁。
+   */
+  maybeAutoIncrementalRefresh(): boolean {
+    if (this.destroyed || !this.engineStarted || !this.authorized || this.selectedCount === 0) {
+      return false;
+    }
+    if (this.pageHidden && (this.scanning || this.calibrating)) {
+      // 主窗隐藏期间若正在扫描/校准，先同步一次引擎状态，避免因轮询未跑导致 scanning/calibrating 长期卡死。
+      const latest: EngineStatus = SearchRepository.status();
+      if (latest.revision >= 0) {
+        this.observeStatus(latest);
+      }
+    }
+    if (this.scanning || this.calibrating || this.configCommitPending || this.appliedConfig === null) {
+      return false;
+    }
+    const now: number = Date.now();
+    if (this.lastIdleSyncAt <= 0 || now - this.lastIdleSyncAt < 60_000) {
+      return false;
+    }
+    // 先记录本次触发时间：避免极快结束或异常情况下在 60s 窗口内反复重入。
+    this.lastIdleSyncAt = now;
+    const started: boolean = this.applyScanConfig(true, false);
+    if (started && this.pageHidden) {
+      // 主窗隐藏在托盘时由快搜窗唤起触发：临时启表直到 !scanning && !calibrating，
+      // 让 observeStatus 在修订变化时通知快搜窗，并在空闲后自动停表。
+      this.startProgressPolling(true);
+    }
+    return started;
   }
 
   private stopProgressPolling(): void {
@@ -1769,16 +1805,19 @@ export class SearchViewModel {
       // 后台刷新：不失效当前选中、不抢用户待防抖查询（P3-05）。
       this.doSearch(false);
     }
+    this.maybeAutoIncrementalRefresh();
     this.refreshRescanBlockedReason();
   }
 
-  /** 页面隐藏/退后台（P3-06）：暂停 500ms 轮询；恢复时由 onPageShow 补状态与刷新。 */
+  /** 页面隐藏/退后台（P3-06）：空闲时暂停 500ms 轮询；若扫描/校准尚未结束则继续直到空闲自动停表，避免 lastIdleSyncAt 卡死。 */
   onPageHide(): void {
     if (this.destroyed) {
       return;
     }
     this.pageHidden = true;
-    this.stopProgressPolling();
+    if (!this.scanning && !this.calibrating) {
+      this.stopProgressPolling();
+    }
   }
 
   /**
@@ -2353,6 +2392,7 @@ export class SearchViewModel {
       // 名字变了就后台刷新，但这是「引擎推进」不是用户操作 → 不回顶、不失效选中（P3-05 合并）。
       if (namesChanged) {
         this.doSearch(false);
+        QuickLauncherCoordinator.notifyIndexRevisionChanged(status.revision);
       }
       // 扫描中同样转发状态（含 revision/校准进度）给 Treemap 等观察者（P2-07）。
       this.forwardStatus(status);
@@ -2418,6 +2458,12 @@ export class SearchViewModel {
     }
     if (triggerSearch) {
       this.doSearch(triggerUserInitiated);
+    }
+    if (namesChanged && !allRootsFailed) {
+      QuickLauncherCoordinator.notifyIndexRevisionChanged(status.revision);
+    }
+    if ((scanCompleted || calibrationDone) && !scanning && !calibrating && !allRootsFailed) {
+      this.lastIdleSyncAt = Date.now();
     }
     // 转发给空间分布视图：校准进度的自动重算挂在列表已有的轮询上，零额外定时器。
     this.forwardStatus(status);

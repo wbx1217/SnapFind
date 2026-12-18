@@ -64,13 +64,17 @@ export class QuickLauncherCoordinator {
   private static indexScopeEpoch: number = 0;
   /** 快搜缓存是否已因作用域变化而过期（由下一次激活时的 consumeQuickCacheStale 一次性消费）。 */
   private static quickCacheStale: boolean = false;
+  /** 快搜隐藏期间索引修订号是否发生变化（10s 记忆窗内重新唤起时静默补查一次，避免显示旧缓存）。 */
+  private static quickRevisionDirty: boolean = false;
 
   private static onQuickActivatedCb: ((decision: ReinvokeDecision) => void) | null = null;
   private static hasQuickInputCb: (() => boolean) | null = null;
+  private static onQuickIndexRevisionCb: ((revision: number) => void) | null = null;
   private static onHandoffCb: ((payload: HandoffPayload) => void) | null = null;
   private static onRescanCb: (() => void) | null = null;
   private static onPrefsChangedCb: (() => void) | null = null;
   private static onPathRemovedCb: ((path: string, isDir: boolean) => void) | null = null;
+  private static onSilentRefreshCb: (() => void) | null = null;
   private static pendingHandoff: HandoffPayload | null = null;
   private static idleTrimTimer: number = -1;
 
@@ -297,10 +301,43 @@ export class QuickLauncherCoordinator {
 
   static setQuickCallbacks(
     onActivated: ((decision: ReinvokeDecision) => void) | null,
-    hasInput: (() => boolean) | null
+    hasInput: (() => boolean) | null,
+    onIndexRevision: ((revision: number) => void) | null = null
   ): void {
     QuickLauncherCoordinator.onQuickActivatedCb = onActivated;
     QuickLauncherCoordinator.hasQuickInputCb = hasInput;
+    QuickLauncherCoordinator.onQuickIndexRevisionCb = onIndexRevision;
+  }
+
+  /**
+   * 后台静默增量刷新或扫描导致索引修订号变化时，由主窗 ViewModel 通知快搜窗：
+   * - 快搜可见时立即派发；
+   * - 快搜隐藏时登记 dirty 标记，10s 记忆窗内重新唤起时静默重查，避免展示旧缓存。
+   */
+  static notifyIndexRevisionChanged(revision: number): void {
+    if (!QuickLauncherCoordinator.quickVisible) {
+      QuickLauncherCoordinator.quickRevisionDirty = true;
+      return;
+    }
+    const cb = QuickLauncherCoordinator.onQuickIndexRevisionCb;
+    if (!cb) {
+      return;
+    }
+    try {
+      cb(revision);
+    } catch (err) {
+      const e = err as BusinessError;
+      hilog.warn(LOG_DOMAIN, TAG, 'onQuickIndexRevision callback threw: code=%{public}d', e.code);
+    }
+  }
+
+  /** 消费一次性“隐藏期间索引修订变化”标记。 */
+  static consumeQuickRevisionDirty(): boolean {
+    if (!QuickLauncherCoordinator.quickRevisionDirty) {
+      return false;
+    }
+    QuickLauncherCoordinator.quickRevisionDirty = false;
+    return true;
   }
 
   /**
@@ -309,17 +346,20 @@ export class QuickLauncherCoordinator {
    * @param onRescan 托盘「重新扫描」
    * @param onPrefsChanged 热键/托盘偏好变化
    * @param onPathRemoved 快搜删除/水合发现失效路径后同步移除主窗与 Treemap 中的对应项（可省略）
+   * @param onSilentRefresh 快搜窗唤起时按需触发 60 秒静默增量刷新（可省略）
    */
   static setMainCallbacks(
     onHandoff: ((payload: HandoffPayload) => void) | null,
     onRescan: (() => void) | null,
     onPrefsChanged: (() => void) | null,
-    onPathRemoved: ((path: string, isDir: boolean) => void) | null = null
+    onPathRemoved: ((path: string, isDir: boolean) => void) | null = null,
+    onSilentRefresh: (() => void) | null = null
   ): void {
     QuickLauncherCoordinator.onHandoffCb = onHandoff;
     QuickLauncherCoordinator.onRescanCb = onRescan;
     QuickLauncherCoordinator.onPrefsChangedCb = onPrefsChanged;
     QuickLauncherCoordinator.onPathRemovedCb = onPathRemoved;
+    QuickLauncherCoordinator.onSilentRefreshCb = onSilentRefresh;
     if (onHandoff && QuickLauncherCoordinator.pendingHandoff) {
       const p = QuickLauncherCoordinator.pendingHandoff;
       QuickLauncherCoordinator.pendingHandoff = null;
@@ -448,6 +488,14 @@ export class QuickLauncherCoordinator {
     const decision = QuickLauncherCoordinator.sessionState.decideReinvoke(Date.now(), hasInput);
     if (QuickLauncherCoordinator.onQuickActivatedCb) {
       QuickLauncherCoordinator.onQuickActivatedCb(decision);
+    }
+    if (QuickLauncherCoordinator.onSilentRefreshCb) {
+      try {
+        QuickLauncherCoordinator.onSilentRefreshCb();
+      } catch (err) {
+        const e = err as BusinessError;
+        hilog.warn(LOG_DOMAIN, TAG, 'onSilentRefresh callback threw: code=%{public}d', e.code);
+      }
     }
   }
 

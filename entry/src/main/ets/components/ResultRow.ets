@@ -23,11 +23,15 @@ export struct ResultRow {
   @Param rowIndex: number = 0;
   @Param animBatch: number = 0;
   @Param animBatchAt: number = 0;
+  /** 当前列表多选集合：仅当本行已选中且 > 1 项时，右键按值快照该集合弹出批量菜单，防后台刷新串行误操作。 */
+  @Param batchItems: ResultItem[] = [];
   @Event onSelect: (ctrl: boolean, shift: boolean) => void = (_ctrl: boolean, _shift: boolean): void => {};
   @Event onHoverChanged: (hovered: boolean) => void = (): void => {};
   @Event onContextMenuOpen: (path: string) => void = (): void => {};
   @Event onContextMenuClose: (path: string) => void = (): void => {};
   @Event onRequestDelete: (item: ResultItem) => void = (_item: ResultItem): void => {};
+  @Event onBatchCopy: (items: ResultItem[]) => void = (_items: ResultItem[]): void => {};
+  @Event onBatchDelete: (items: ResultItem[]) => void = (_items: ResultItem[]): void => {};
 
   @Local hovered: boolean = false;
   private lastClickAt: number = 0;
@@ -127,14 +131,18 @@ export struct ResultRow {
 
   @Builder
   private rowContextMenu() {
-    // 通过按值传参快照菜单弹出时的目标项，防止后台扫描复用行节点导致误操作其他文件。
-    this.rowContextMenuFor(this.item)
+    // 通过按值传参快照菜单弹出时的目标项与批量集合，防止后台扫描/水合修改列表导致误操作其他文件。
+    this.rowContextMenuFor(
+      this.item,
+      this.selected && this.batchItems.length > 1 ? this.batchItems.slice() : []
+    )
   }
 
   @Builder
-  private rowContextMenuFor(target: ResultItem) {
+  private rowContextMenuFor(target: ResultItem, batchSnapshot: ResultItem[]) {
     ResultContextMenu({
       isFolder: target.isFolder,
+      batchCount: batchSnapshot.length,
       onOpen: () => {
         this.openNow(target);
       },
@@ -155,6 +163,16 @@ export struct ResultRow {
       },
       onDelete: () => {
         this.onRequestDelete(target);
+      },
+      onBatchCopy: () => {
+        if (batchSnapshot.length > 0) {
+          this.onBatchCopy(batchSnapshot);
+        }
+      },
+      onBatchDelete: () => {
+        if (batchSnapshot.length > 0) {
+          this.onBatchDelete(batchSnapshot);
+        }
       },
     })
   }
@@ -310,7 +328,10 @@ export struct ResultRow {
       borderRadius: 12,
       aboutToAppear: () => {
         this.activeMenuPath = this.item.path;
-        this.onSelect(false, false);
+        // 若当前处于多选态且右键命中已选行，保留多选集合；右键未选行则折叠为单选（对齐 Finder/Explorer）。
+        if (!(this.selected && this.batchItems.length > 1)) {
+          this.onSelect(false, false);
+        }
         this.onContextMenuOpen(this.activeMenuPath);
       },
       aboutToDisappear: () => {

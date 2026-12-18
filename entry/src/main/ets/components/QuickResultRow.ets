@@ -27,12 +27,14 @@ export struct QuickResultRow {
   @Event onHoverSelect: () => void = () => {};
   @Event onPrimaryOpen: () => void = () => {};
   @Event onContextAction: (target: SearchHit, actionKey: string) => void = () => {};
+  @Event onContextMenuChange: (open: boolean) => void = () => {};
   @Local hovered: boolean = false;
   @Local contextMenuOpen: boolean = false;
 
   aboutToDisappear(): void {
     if (this.contextMenuOpen) {
       this.contextMenuOpen = false;
+      this.onContextMenuChange(false);
       QuickLauncherCoordinator.releaseDismiss();
     }
   }
@@ -135,12 +137,14 @@ export struct QuickResultRow {
         this.onHoverSelect();
         if (!this.contextMenuOpen) {
           this.contextMenuOpen = true;
+          this.onContextMenuChange(true);
           QuickLauncherCoordinator.holdDismiss();
         }
       },
       aboutToDisappear: () => {
         if (this.contextMenuOpen) {
           this.contextMenuOpen = false;
+          this.onContextMenuChange(false);
           QuickLauncherCoordinator.releaseDismiss();
         }
       }

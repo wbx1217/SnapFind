@@ -46,6 +46,7 @@ export struct TreemapCanvas {
   @Param actionKind: number = 0;
   @Param indexedRoots: string[] = [];
   @Event onInteract: () => void = (): void => {};
+  @Event onRequestDeleteTile: (tile: TreemapTile) => void = (_tile: TreemapTile): void => {};
 
   private settings: RenderingContextSettings = new RenderingContextSettings(true);
   private staticCtx: CanvasRenderingContext2D = new CanvasRenderingContext2D(this.settings);
@@ -1049,9 +1050,9 @@ export struct TreemapCanvas {
   private tileMenuFor(tile: TreemapTile) {
     ResultContextMenu({
       isFolder: tile.isDir,
-      // SPEC-TREEMAP-VIEW：空间分布是只读分析视图，不提供删除；「复制」是复制文件动作，也不适用。
+      // 空间分布不提供「复制」文件动作；支持直接「删除」（复用主窗 V2 删除确认弹窗并自动刷新视图）。
       allowFileCopy: false,
-      allowDelete: false,
+      allowDelete: true,
       onOpen: () => {
         this.openTile(tile);
       },
@@ -1066,6 +1067,9 @@ export struct TreemapCanvas {
       },
       onShare: () => {
         this.shareTile(tile);
+      },
+      onDelete: () => {
+        this.onRequestDeleteTile(tile);
       },
     })
   }

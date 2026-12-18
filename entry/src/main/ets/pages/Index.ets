@@ -3,7 +3,7 @@ import { AdvancedDialogV2Button, AlertDialogV2 } from '@kit.ArkUI';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { KeyCode } from '@kit.InputKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
-import { EngineStatus } from 'libfilesearch.so';
+import { EngineStatus, TreemapTile } from 'libfilesearch.so';
 import {
   LOG_DOMAIN, LOG_TAG, TREEMAP_ANIM_ZOOM_IN, TREEMAP_ANIM_ZOOM_OUT
 } from '../common/constants/AppConfig';
@@ -179,6 +179,10 @@ struct Index {
       (path: string, isDir: boolean) => {
         this.vm.removeDeletedItem(path, isDir);
         this.refreshTreemapAfterMutation();
+      },
+      // 快搜窗唤起时按需触发 60 秒静默增量刷新。
+      () => {
+        this.vm.maybeAutoIncrementalRefresh();
       }
     );
     this.initApp();
@@ -266,7 +270,7 @@ struct Index {
       clearTimeout(this.onboardingGuideTimer);
       this.onboardingGuideTimer = -1;
     }
-    QuickLauncherCoordinator.setMainCallbacks(null, null, null, null);
+    QuickLauncherCoordinator.setMainCallbacks(null, null, null, null, null);
     this.closeDeleteDialog();
     this.vm.offStatus(this.statusListener);
     FileActionService.clearActiveKnockShare();
@@ -1016,14 +1020,19 @@ struct Index {
     if (this.pendingDeleteTargets.length > 1) {
       return `确定将所选的 ${this.pendingDeleteTargets.length} 个项目移至回收站吗？`;
     }
-    const name: string = this.pendingDeleteTargets.length === 1 ? this.pendingDeleteTargets[0].hit.name : '';
-    return `确定将「${name}」移至回收站吗？`;
+    if (this.pendingDeleteTargets.length === 1) {
+      const target: ResultItem = this.pendingDeleteTargets[0];
+      return target.isFolder
+        ? `确定将文件夹「${target.hit.name}」及其中的全部内容移至回收站吗？`
+        : `确定将「${target.hit.name}」移至回收站吗？`;
+    }
+    return '';
   }
 
   @Builder
   private buildDeleteDialog(): void {
     AlertDialogV2({
-      primaryTitle: '移至回收站',
+      primaryTitle: this.pendingDeleteTargets.length > 1 ? '批量删除' : '删除',
       content: this.deleteDialogContent(),
       primaryButton: new AdvancedDialogV2Button({
         content: '取消',
@@ -1070,6 +1079,28 @@ struct Index {
 
   private requestDeleteItem(item: ResultItem): void {
     this.requestBatchDeleteItems([item]);
+  }
+
+  /** 空间分布块（TreemapCanvas 右键 / TreemapInspector 删除按钮）统一复用主窗 V2 删除确认框。 */
+  private requestDeleteTile(tile: TreemapTile): void {
+    if (tile.isOthers || tile.path.length === 0) {
+      return;
+    }
+    if (this.vm.authorizedPath.length > 0 && tile.path === this.vm.authorizedPath) {
+      this.showToast('不能直接删除已授权的根目录');
+      return;
+    }
+    const syntheticItem: ResultItem = new ResultItem({
+      name: tile.name,
+      path: tile.path,
+      kind: tile.isDir ? KIND_FOLDER : tile.kind,
+      size: tile.bytes,
+      mtime: 0,
+      verified: true,
+      failed: false,
+      ranges: [],
+    }, false);
+    this.requestDeleteItem(syntheticItem);
   }
 
   private requestBatchDeleteItems(items: ResultItem[]): void {
@@ -1205,15 +1236,9 @@ struct Index {
       }
       if (res === 'ok') {
         this.vm.removeDeletedItem(target.path, target.isFolder);
-        if (this.viewMode === 1) {
-          this.treemapVm.onEngineStatus(SearchRepository.status());
-        }
         this.showToast('已移至回收站');
       } else if (res === 'not_found') {
         this.vm.removeDeletedItem(target.path, target.isFolder);
-        if (this.viewMode === 1) {
-          this.treemapVm.onEngineStatus(SearchRepository.status());
-        }
         this.showToast('文件已不存在，已从索引移除');
       } else if (res === 'no_permission') {
         this.showToast('需要写入权限，请重新授权个人目录');
@@ -1529,11 +1554,12 @@ struct Index {
   }
 
   @Builder
-  private sidebarPane(treemap: boolean) {
+  private sidebarPane() {
     SearchSidebar({
       vm: this.vm,
       sidebarWidth: this.sidebarWidth(),
-      treemapMode: treemap,
+      // ArkUI V2 下 @Builder 按值参数不具备响应式更新能力，必须在此直接读取 this.viewMode。
+      treemapMode: this.viewMode === 1,
       treemapMask: this.treemapVm.categoryMask,
       treemapRoot: this.treemapVm.currentRootPath,
       onInteract: () => {
@@ -1543,13 +1569,12 @@ struct Index {
         this.openDirectory();
       },
       onTreemapCategory: (mask: number) => {
-        if (this.treemapVm.categoryMask !== mask) {
-          this.treemapVm.onCategoryChanged(mask);
-        }
+        this.treemapVm.onCategoryChanged(mask);
         this.focusWorkspace();
       },
       onTreemapRoot: (path: string) => {
-        this.treemapRootChanged(path);
+        const next: string = this.treemapVm.currentRootPath === path ? '' : path;
+        this.treemapRootChanged(next);
       },
       onRescan: (): boolean => {
         const ok: boolean = this.vm.rescan();
@@ -1721,6 +1746,9 @@ struct Index {
             onInteract: () => {
               this.focusWorkspace();
             },
+            onRequestDeleteTile: (tile: TreemapTile) => {
+              this.requestDeleteTile(tile);
+            },
           })
         }
         .width('100%')
@@ -1742,6 +1770,9 @@ struct Index {
               this.vm.scopeToDirectory(dirPath);
               this.switchViewMode(0);
               this.focusSearchLater();
+            },
+            onRequestDeleteTile: (tile: TreemapTile) => {
+              this.requestDeleteTile(tile);
             },
           })
         }
@@ -2124,7 +2155,7 @@ struct Index {
         Row() {
           // P2-20：窄窗（< 820vp）收起侧边栏，把宽度让给搜索框与结果；拉宽后恢复。
           if (this.showSidebar()) {
-            this.sidebarPane(this.viewMode === 1)
+            this.sidebarPane()
           }
 
           if (this.viewMode === 1) {
@@ -2148,6 +2179,16 @@ struct Index {
                 },
                 onRequestDelete: (target: ResultItem) => {
                   this.requestDeleteItem(target);
+                },
+                onBatchCopy: (items: ResultItem[]) => {
+                  if (items.length > 0) {
+                    this.batchCopyItems(items);
+                  }
+                },
+                onBatchDelete: (items: ResultItem[]) => {
+                  if (items.length > 0) {
+                    this.requestBatchDeleteItems(items);
+                  }
                 },
               })
             }

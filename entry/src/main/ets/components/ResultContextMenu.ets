@@ -7,6 +7,8 @@ const KEY_COPY_FILE: string = 'copy_file';
 const KEY_COPY_PATH: string = 'copy_path';
 const KEY_SHARE: string = 'share';
 const KEY_DELETE: string = 'delete';
+const KEY_BATCH_COPY: string = 'batch_copy';
+const KEY_BATCH_DELETE: string = 'batch_delete';
 
 /** 菜单项固定尺寸常量，用于零测量精确驱动底层滑动胶囊的纵向位移。 */
 const ITEM_HEIGHT: number = 34;
@@ -29,6 +31,8 @@ export struct ResultContextMenu {
   @Param allowFileCopy: boolean = true;
   @Param allowDelete: boolean = true;
   @Param allowShare: boolean = true;
+  /** 多选批量模式：> 1 时仅展示「批量复制 N 项」与「批量删除 N 项」。 */
+  @Param batchCount: number = 0;
   @Event onOpen: () => void = (): void => {};
   @Event onPreview: () => void = (): void => {};
   @Event onLocate: () => void = (): void => {};
@@ -36,6 +40,8 @@ export struct ResultContextMenu {
   @Event onCopyPath: () => void = (): void => {};
   @Event onShare: () => void = (): void => {};
   @Event onDelete: () => void = (): void => {};
+  @Event onBatchCopy: () => void = (): void => {};
+  @Event onBatchDelete: () => void = (): void => {};
 
   @Local hoveredKey: string = '';
   @Local pillY: number = 0;
@@ -53,6 +59,15 @@ export struct ResultContextMenu {
    * 必须与 build() 中的渲染顺序严格一致（隐藏项不占位、空组不画分隔线）。
    */
   private offsetYOf(key: string): number {
+    if (this.batchCount > 1) {
+      if (key === KEY_BATCH_COPY) {
+        return 0;
+      }
+      if (key === KEY_BATCH_DELETE) {
+        return ITEM_HEIGHT + ITEM_GAP + DIVIDER_BLOCK_HEIGHT + ITEM_GAP;
+      }
+      return 0;
+    }
     const groups: string[][] = [];
     const primary: string[] = [KEY_OPEN];
     if (!this.isFolder) {
@@ -215,89 +230,112 @@ export struct ResultContextMenu {
         .hitTestBehavior(HitTestMode.None)
 
       Column({ space: ITEM_GAP }) {
-        this.menuActionRow(
-          KEY_OPEN,
-          this.isFolder ? '打开文件夹' : '打开文件',
-          $r('sys.symbol.arrow_up_right'),
-          () => {
-            this.onOpen();
-          }
-        )
-
-        if (!this.isFolder) {
+        if (this.batchCount > 1) {
           this.menuActionRow(
-            KEY_PREVIEW,
-            '快速预览',
-            $r('sys.symbol.eye'),
-            () => {
-              this.onPreview();
-            }
-          )
-        }
-
-        this.menuDivider()
-
-        if (!this.isFolder) {
-          this.menuActionRow(
-            KEY_LOCATE,
-            '打开目录',
-            $r('sys.symbol.folder'),
-            () => {
-              this.onLocate();
-            }
-          )
-        }
-
-        if (this.allowFileCopy) {
-          this.menuActionRow(
-            KEY_COPY_FILE,
-            '复制',
+            KEY_BATCH_COPY,
+            `批量复制 ${this.batchCount} 项`,
             $r('sys.symbol.doc_text_on_doc_text'),
             () => {
-              this.onCopyFile();
+              this.onBatchCopy();
             }
           )
-        }
 
-        this.menuActionRow(
-          KEY_COPY_PATH,
-          '复制路径',
-          $r('sys.symbol.link'),
-          () => {
-            this.onCopyPath();
-          }
-        )
-
-        if (this.hasDangerGroup()) {
           this.menuDivider()
 
-          if (!this.isFolder && this.allowShare) {
+          this.menuActionRow(
+            KEY_BATCH_DELETE,
+            `批量删除 ${this.batchCount} 项`,
+            $r('sys.symbol.trash'),
+            () => {
+              this.onBatchDelete();
+            },
+            true
+          )
+        } else {
+          this.menuActionRow(
+            KEY_OPEN,
+            this.isFolder ? '打开文件夹' : '打开文件',
+            $r('sys.symbol.arrow_up_right'),
+            () => {
+              this.onOpen();
+            }
+          )
+
+          if (!this.isFolder) {
             this.menuActionRow(
-              KEY_SHARE,
-              '分享',
-              $r('sys.symbol.share'),
+              KEY_PREVIEW,
+              '快速预览',
+              $r('sys.symbol.eye'),
               () => {
-                this.onShare();
+                this.onPreview();
               }
             )
           }
 
-          if (this.allowDelete) {
+          this.menuDivider()
+
+          if (!this.isFolder) {
             this.menuActionRow(
-              KEY_DELETE,
-              '删除',
-              $r('sys.symbol.trash'),
+              KEY_LOCATE,
+              '打开目录',
+              $r('sys.symbol.folder'),
               () => {
-                this.onDelete();
-              },
-              true
+                this.onLocate();
+              }
             )
+          }
+
+          if (this.allowFileCopy) {
+            this.menuActionRow(
+              KEY_COPY_FILE,
+              '复制',
+              $r('sys.symbol.doc_text_on_doc_text'),
+              () => {
+                this.onCopyFile();
+              }
+            )
+          }
+
+          this.menuActionRow(
+            KEY_COPY_PATH,
+            '复制路径',
+            $r('sys.symbol.link'),
+            () => {
+              this.onCopyPath();
+            }
+          )
+
+          if (this.hasDangerGroup()) {
+            this.menuDivider()
+
+            if (!this.isFolder && this.allowShare) {
+              this.menuActionRow(
+                KEY_SHARE,
+                '分享',
+                $r('sys.symbol.share'),
+                () => {
+                  this.onShare();
+                }
+              )
+            }
+
+            if (this.allowDelete) {
+              this.menuActionRow(
+                KEY_DELETE,
+                '删除',
+                $r('sys.symbol.trash'),
+                () => {
+                  this.onDelete();
+                },
+                true
+              )
+            }
           }
         }
       }
       .width('100%')
     }
-    .width(128)
+    .width(this.batchCount > 1 ? 152 : 128)
     .padding(AppSpace.xs + 1)
     .borderRadius(12)
     .onHover((isHover: boolean) => {

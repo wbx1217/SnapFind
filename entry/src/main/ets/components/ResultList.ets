@@ -26,6 +26,8 @@ export struct ResultList {
   @Event onRequestAuth: () => void = (): void => {};
   @Event onRowInteract: () => void = (): void => {};
   @Event onRequestDelete: (item: ResultItem) => void = (_item: ResultItem): void => {};
+  @Event onBatchCopy: (items: ResultItem[]) => void = (_items: ResultItem[]): void => {};
+  @Event onBatchDelete: (items: ResultItem[]) => void = (_items: ResultItem[]): void => {};
 
   @Local hoveredIndex: number = -1;
   @Local hoveredCol: number = -1;
@@ -84,6 +86,21 @@ export struct ResultList {
     setTimeout((): void => {
       this.onRowInteract();
     }, 50) as number;
+  }
+
+  /** 右键菜单打开时的聚光灯压暗判定：多选右键时同属当前多选集合的所有行一起保持高亮。 */
+  private isRowDimmedByContextMenu(path: string): boolean {
+    if (this.contextMenuPath.length === 0 || path === this.contextMenuPath) {
+      return false;
+    }
+    if (
+      this.vm.selectedPaths.length > 1 &&
+      this.vm.isPathSelected(this.contextMenuPath) &&
+      this.vm.isPathSelected(path)
+    ) {
+      return false;
+    }
+    return true;
   }
 
   /** 判断第 index 行下方的分割线是否应隐藏：自身或下一行处于选中/悬停/右键聚光灯态时同时消隐。 */
@@ -528,10 +545,11 @@ export struct ResultList {
                     selected: this.vm.isPathSelected(ri.item.path),
                     hideDivider: this.hideDividerAfter(ri.index),
                     contextMenuFocused: this.contextMenuPath.length > 0 && ri.item.path === this.contextMenuPath,
-                    contextMenuDimmed: this.contextMenuPath.length > 0 && ri.item.path !== this.contextMenuPath,
+                    contextMenuDimmed: this.isRowDimmedByContextMenu(ri.item.path),
                     rowIndex: ri.index,
                     animBatch: this.vm.animBatch,
                     animBatchAt: this.vm.animBatchAt,
+                    batchItems: this.vm.selectedItems,
                     onSelect: (ctrl: boolean, shift: boolean) => {
                       this.onRowInteract();
                       this.vm.selectItem(ri.item, ctrl, shift);
@@ -566,6 +584,12 @@ export struct ResultList {
                     },
                     onRequestDelete: (target: ResultItem) => {
                       this.onRequestDelete(target);
+                    },
+                    onBatchCopy: (items: ResultItem[]) => {
+                      this.onBatchCopy(items);
+                    },
+                    onBatchDelete: (items: ResultItem[]) => {
+                      this.onBatchDelete(items);
                     },
                   })
                 }
@@ -618,10 +642,11 @@ export struct ResultList {
                       selected: this.vm.isPathSelected(simItem.path),
                       hideDivider: simIdx === this.vm.similarHits.length - 1,
                       contextMenuFocused: this.contextMenuPath.length > 0 && simItem.path === this.contextMenuPath,
-                      contextMenuDimmed: this.contextMenuPath.length > 0 && simItem.path !== this.contextMenuPath,
+                      contextMenuDimmed: this.isRowDimmedByContextMenu(simItem.path),
                       rowIndex: this.vm.hits.length + 1 + simIdx,
                       animBatch: this.vm.animBatch,
                       animBatchAt: this.vm.animBatchAt,
+                      batchItems: this.vm.selectedItems,
                       onSelect: (ctrl: boolean, shift: boolean) => {
                         this.onRowInteract();
                         this.vm.selectItem(simItem, ctrl, shift);
@@ -638,6 +663,12 @@ export struct ResultList {
                       },
                       onRequestDelete: (target: ResultItem) => {
                         this.onRequestDelete(target);
+                      },
+                      onBatchCopy: (items: ResultItem[]) => {
+                        this.onBatchCopy(items);
+                      },
+                      onBatchDelete: (items: ResultItem[]) => {
+                        this.onBatchDelete(items);
                       },
                     })
                   }

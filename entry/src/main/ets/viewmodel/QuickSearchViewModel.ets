@@ -97,6 +97,10 @@ export class QuickSearchViewModel {
   private toastTimer: number = -1;
   private deleteConfirmOpen: boolean = false;
   private pendingDeleteItem: SearchHit | null = null;
+  /** 防误触标记：用户通过 ↑↓ 或鼠标悬停移动过选中行时为 true，期间后台静默增量刷新不替换当前 7 条结果。 */
+  private userMovedSelection: boolean = false;
+  /** 原生右键菜单（QuickResultRow.bindContextMenu）打开计数，打开期间同样禁止后台静默替换列表。 */
+  private nativeContextMenuCount: number = 0;
   private onSelectAllCb: (() => void) | null = null;
   private onFocusInputCb: (() => void) | null = null;
   private onRequestDeleteConfirmCb: ((item: SearchHit) => void) | null = null;
@@ -185,7 +189,9 @@ export class QuickSearchViewModel {
   // 会话与输入
   // ---------------------------------------------------------------------------
 
-  onActivated(decision: ReinvokeDecision, cacheStale: boolean = false): void {
+  onActivated(decision: ReinvokeDecision, cacheStale: boolean = false, revisionDirty: boolean = false): void {
+    this.userMovedSelection = false;
+    this.nativeContextMenuCount = 0;
     this.closeActionMenu();
     if (this.deleteConfirmOpen) {
       // 窗口被隐藏/重新唤起时清理悬挂的删除确认态，并让视图层关闭可能残留的弹窗。
@@ -211,6 +217,9 @@ export class QuickSearchViewModel {
         } else {
           this.applyZeroState();
         }
+      } else if (revisionDirty && this.hasInput()) {
+        // 隐藏期间索引修订号发生变化（10s 记忆窗内重新唤起）：静默补查一次，同步最新文件状态。
+        this.startSearch(true);
       }
       this.syncWindowHeight();
       if (decision === 'keep_and_select' && this.onSelectAllCb) {
@@ -241,6 +250,7 @@ export class QuickSearchViewModel {
     this.totalMatched = 0;
     this.isSimilarFallback = false;
     this.selectedIndex = 0;
+    this.userMovedSelection = false;
     this.searchPending = true;
     // 旧结果已不可信且新结果未到：保持展开区不塌缩；页面在 searchPending 时显示“正在搜索…”，不误报未找到。
     this.visualPhase = 'empty';
@@ -264,6 +274,7 @@ export class QuickSearchViewModel {
     this.totalMatched = 0;
     this.isSimilarFallback = false;
     this.selectedIndex = 0;
+    this.userMovedSelection = false;
     this.visualPhase = 'zero';
     this.syncWindowHeight();
   }
@@ -288,6 +299,7 @@ export class QuickSearchViewModel {
     }
 
     this.selectedIndex = 0;
+    this.userMovedSelection = false;
     this.closeActionMenu();
     this.scheduleSearch();
   }
@@ -295,6 +307,7 @@ export class QuickSearchViewModel {
   removeToken(id: string): void {
     this.tokens = this.tokens.filter((t: QueryToken) => t.id !== id);
     this.selectedIndex = 0;
+    this.userMovedSelection = false;
     this.closeActionMenu();
     this.scheduleSearch();
   }
@@ -305,6 +318,7 @@ export class QuickSearchViewModel {
     }
     this.tokens = this.tokens.slice(0, this.tokens.length - 1);
     this.selectedIndex = 0;
+    this.userMovedSelection = false;
     this.closeActionMenu();
     this.scheduleSearch();
     return true;
@@ -316,8 +330,21 @@ export class QuickSearchViewModel {
     }
     this.typeMask = mask;
     this.selectedIndex = 0;
+    this.userMovedSelection = false;
     this.closeActionMenu();
     this.scheduleSearch();
+  }
+
+  hoverSelect(idx: number): void {
+    if (this.searchPending || idx < 0 || idx >= this.hits.length) {
+      return;
+    }
+    if (idx !== this.selectedIndex) {
+      this.selectedIndex = idx;
+      this.userMovedSelection = true;
+    } else if (idx > 0) {
+      this.userMovedSelection = true;
+    }
   }
 
   moveSelection(delta: number): void {
@@ -335,6 +362,7 @@ export class QuickSearchViewModel {
       return;
     }
     this.selectedIndex = (this.selectedIndex + delta + this.hits.length) % this.hits.length;
+    this.userMovedSelection = true;
   }
 
   openActionMenu(): void {
@@ -389,9 +417,44 @@ export class QuickSearchViewModel {
     }, QUICK_SEARCH_DEBOUNCE_MS);
   }
 
-  private async startSearch(): Promise<void> {
+  setNativeContextMenuOpen(open: boolean): void {
+    if (open) {
+      this.nativeContextMenuCount += 1;
+    } else {
+      this.nativeContextMenuCount = Math.max(0, this.nativeContextMenuCount - 1);
+    }
+  }
+
+  /**
+   * 后台静默增量刷新导致索引修订号变化时由 QuickLauncherCoordinator 回调：
+   * - 零态（无输入）直接忽略；
+   * - 防误触保护：用户正在选行（↑↓ / 悬停切行）、打开了动作菜单/原生右键菜单/删除确认弹窗、IME 组字中或已有查询在途时，
+   *   锁定当前 7 条结果不动，避免结果跳动导致 Enter 误开错文件；
+   * - 否则静默重跑当前查询，把最新新增/改名/删除同步到当前命中列表。
+   */
+  onIndexRevisionChanged(): void {
     if (!this.hasInput()) {
-      this.applyZeroState();
+      return;
+    }
+    if (this.isSilentRefreshBlocked() || this.searchPending) {
+      return;
+    }
+    this.startSearch(true);
+  }
+
+  private isSilentRefreshBlocked(): boolean {
+    return this.userMovedSelection ||
+      this.actionMenuOpen ||
+      this.nativeContextMenuCount > 0 ||
+      this.deleteConfirmOpen ||
+      this.imeComposing;
+  }
+
+  private async startSearch(silent: boolean = false): Promise<void> {
+    if (!this.hasInput()) {
+      if (!silent) {
+        this.applyZeroState();
+      }
       return;
     }
     const seq: number = this.seqGate.nextSeq();
@@ -412,9 +475,12 @@ export class QuickSearchViewModel {
         // 过期响应（有新查询接管）直接丢弃，由新查询继续持有 pending。
         // 若仍是当前最新请求却被取消（quick 独占 lane 1 理论上不会发生）：不能拿旧命中冒充当前结果，
         // 清空旧结果并解除 pending，避免旧目标在新查询文本下仍可操作。
-        if (seq === this.seqGate.currentSeq()) {
+        if (!silent && seq === this.seqGate.currentSeq()) {
           this.applyResults([], 0, false);
         }
+        return;
+      }
+      if (silent && this.isSilentRefreshBlocked()) {
         return;
       }
       if (primaryRes.hits.length > 0) {
@@ -435,9 +501,12 @@ export class QuickSearchViewModel {
           1
         );
         if (!this.seqGate.shouldApply(seq, Boolean(similarRes.cancelled))) {
-          if (seq === this.seqGate.currentSeq()) {
+          if (!silent && seq === this.seqGate.currentSeq()) {
             this.applyResults([], 0, false);
           }
+          return;
+        }
+        if (silent && this.isSilentRefreshBlocked()) {
           return;
         }
         if (similarRes.hits.length > 0) {
@@ -449,7 +518,7 @@ export class QuickSearchViewModel {
       this.applyResults([], 0, false);
     } catch (_err) {
       // 仓储层现在失败即 reject（不再伪装成空结果）：保留上一次命中，只提示、不转圈、不自动重试。
-      if (seq === this.seqGate.currentSeq()) {
+      if (!silent && seq === this.seqGate.currentSeq()) {
         this.searchPending = false;
         this.showToast('搜索失败，请稍后重试');
       }

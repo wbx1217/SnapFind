@@ -26,6 +26,7 @@ export struct TreemapInspector {
   @Require @Param vm: TreemapViewModel;
   @Event onInteract: () => void = (): void => {};
   @Event onSearchInDir: (dirPath: string) => void = (_dirPath: string): void => {};
+  @Event onRequestDeleteTile: (tile: TreemapTile) => void = (_tile: TreemapTile): void => {};
 
   private lastTopClickAt: number = 0;
   private lastTopClickPath: string = '';
@@ -399,6 +400,32 @@ export struct TreemapInspector {
           }
         })
       }
+
+      Row({ space: 6 }) {
+        SymbolGlyph($r('sys.symbol.trash'))
+          .fontSize(13)
+          .fontColor([AppColor.danger])
+        Text('删除')
+          .fontSize(AppText.caption)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(AppColor.danger)
+          .maxLines(1)
+      }
+      .width('100%')
+      .height(32)
+      .borderRadius(9)
+      .backgroundColor(AppColor.subtleSurface)
+      .border({ width: 0.5, color: AppColor.cardBorder })
+      .justifyContent(FlexAlign.Center)
+      .hoverEffect(HoverEffect.Highlight)
+      .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.97 })
+      .onClick(() => {
+        const tile: TreemapTile | null = this.vm.selectedTile;
+        if (tile !== null && !tile.isOthers) {
+          this.onInteract();
+          this.onRequestDeleteTile(tile);
+        }
+      })
     }
   }
 

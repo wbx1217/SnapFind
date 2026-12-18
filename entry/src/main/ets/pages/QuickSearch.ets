@@ -64,9 +64,13 @@ struct QuickSearch {
         this.shiftPressed = false;
         // 若主窗在快搜隐藏期间应用了扫描范围/清空/撤权，快搜缓存的旧命中必须作废并按当前查询重跑。
         const cacheStale: boolean = QuickLauncherCoordinator.consumeQuickCacheStale();
-        this.vm.onActivated(decision, cacheStale);
+        const revisionDirty: boolean = QuickLauncherCoordinator.consumeQuickRevisionDirty();
+        this.vm.onActivated(decision, cacheStale, revisionDirty);
       },
-      () => this.vm.hasInput()
+      () => this.vm.hasInput(),
+      (_revision: number) => {
+        this.vm.onIndexRevisionChanged();
+      }
     );
     this.focusInput();
   }
@@ -75,7 +79,7 @@ struct QuickSearch {
     this.disposed = true;
     this.closeDeleteDialog();
     this.vm.cancelPendingDelete();
-    QuickLauncherCoordinator.setQuickCallbacks(null, null);
+    QuickLauncherCoordinator.setQuickCallbacks(null, null, null);
     this.vm.destroy();
   }
 
@@ -242,7 +246,7 @@ struct QuickSearch {
   @Builder
   private buildDeleteDialog(): void {
     AlertDialogV2({
-      primaryTitle: '移至回收站',
+      primaryTitle: '删除',
       content: this.deleteDialogContent(),
       primaryButton: new AdvancedDialogV2Button({
         content: '取消',
@@ -491,9 +495,7 @@ struct QuickSearch {
                     hit: item,
                     selected: this.vm.selectedIndex === idx,
                     onHoverSelect: () => {
-                      if (!this.vm.searchPending) {
-                        this.vm.selectedIndex = idx;
-                      }
+                      this.vm.hoverSelect(idx);
                     },
                     onPrimaryOpen: () => {
                       if (this.vm.searchPending) {
@@ -508,6 +510,9 @@ struct QuickSearch {
                       }
                       this.vm.selectedIndex = idx;
                       this.vm.executeActionForItem(this.getHostCtx(), target, actionKey);
+                    },
+                    onContextMenuChange: (open: boolean) => {
+                      this.vm.setNativeContextMenuOpen(open);
                     }
                   })
                 }, (item: SearchHit) => item.path)
