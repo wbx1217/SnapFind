@@ -1,5 +1,5 @@
 import { common, ConfigurationConstant } from '@kit.AbilityKit';
-import { displaySync } from '@kit.ArkGraphics2D';
+import lazy { displaySync } from '@kit.ArkGraphics2D';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { UIUtils } from '@kit.ArkUI';
 import { TreemapTile } from 'libfilesearch.so';

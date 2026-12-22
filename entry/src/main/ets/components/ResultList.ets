@@ -1,11 +1,14 @@
+import { common } from '@kit.AbilityKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { LOG_DOMAIN, LOG_TAG } from '../common/constants/AppConfig';
 import { SORT_MTIME, SORT_NAME, SORT_SIZE } from '../common/constants/SearchKinds';
 import { AppColor, AppSpace, AppText } from '../common/theme/AppTheme';
 import { ResultItem } from '../data/model/ResultItem';
+import { FileActionService } from '../data/service/FileActionService';
 import { SimilarListModel } from '../domain/SimilarListModel';
 import { SearchViewModel } from '../viewmodel/SearchViewModel';
+import lazy { ResultContextMenu } from './ResultContextMenu';
 import { ResultRow } from './ResultRow';
 
 const VISIBLE_GUESS: number = 18;
@@ -33,12 +36,206 @@ export struct ResultList {
   @Local hoveredCol: number = -1;
   @Local sortPulseSeq: number = 0;
   @Local contextMenuPath: string = '';
+  @Local menuOpen: boolean = false;
+  @Local menuAnchorX: number = 0;
+  @Local menuAnchorY: number = 0;
+  @Local menuTarget: ResultItem | null = null;
+  @Local menuBatchSnapshot: ResultItem[] = [];
+  private listOriginX: number = 0;
+  private listOriginY: number = 0;
   private scrollResetTimer: number = -1;
 
   aboutToDisappear(): void {
+    this.menuOpen = false;
+    this.contextMenuPath = '';
     if (this.scrollResetTimer >= 0) {
       clearTimeout(this.scrollResetTimer);
       this.scrollResetTimer = -1;
+    }
+  }
+
+  private showToast(msg: string): void {
+    try {
+      this.getUIContext().getPromptAction().showToast({
+        message: msg,
+        duration: 1600,
+      });
+    } catch (_err) {
+      // ignore
+    }
+  }
+
+  private async openTarget(target: ResultItem): Promise<void> {
+    if (target.failed || !FileActionService.fileExists(target.path)) {
+      this.showToast(target.isFolder ? '文件夹不存在，可能已被移动或删除' : '文件不存在，可能已被移动或删除');
+      return;
+    }
+    const context: common.UIAbilityContext = this.getUIContext().getHostContext() as common.UIAbilityContext;
+    const ok: boolean = await FileActionService.openFile(context, target.path, target.isFolder);
+    if (!ok) {
+      this.showToast(target.isFolder ? '打开文件夹失败' : '未找到可打开此文件的应用');
+    }
+  }
+
+  private async previewTarget(target: ResultItem): Promise<void> {
+    if (target.isFolder) {
+      return;
+    }
+    if (target.failed || !FileActionService.fileExists(target.path)) {
+      this.showToast('文件不存在，可能已被移动或删除');
+      return;
+    }
+    const context: common.UIAbilityContext = this.getUIContext().getHostContext() as common.UIAbilityContext;
+    const ok: boolean = await FileActionService.previewFile(context, target.path, target.hit.name);
+    if (!ok) {
+      this.showToast('该文件类型暂不支持系统快速预览');
+    }
+  }
+
+  private async locateTarget(target: ResultItem): Promise<void> {
+    if (target.failed || !FileActionService.fileExists(target.path)) {
+      this.showToast(target.isFolder ? '文件夹不存在，可能已被移动或删除' : '文件不存在，可能已被移动或删除');
+      return;
+    }
+    const context: common.UIAbilityContext = this.getUIContext().getHostContext() as common.UIAbilityContext;
+    const ok: boolean = await FileActionService.locateParent(context, target.path, target.isFolder);
+    if (!ok) {
+      this.showToast('打开所在目录失败');
+    }
+  }
+
+  private async copyFileTarget(target: ResultItem): Promise<void> {
+    const msg: string = await FileActionService.copyFileWithMessage(target.path, target.isFolder, target.failed);
+    this.showToast(msg);
+  }
+
+  private async copyPathTarget(target: ResultItem): Promise<void> {
+    const ok: boolean = await FileActionService.copyPath(target.path);
+    this.showToast(ok ? '已复制文件路径' : '复制路径失败');
+  }
+
+  private async shareTarget(target: ResultItem): Promise<void> {
+    if (target.isFolder) {
+      return;
+    }
+    if (target.failed || !FileActionService.fileExists(target.path)) {
+      this.showToast('文件不存在，可能已被移动或删除');
+      return;
+    }
+    const context: common.UIAbilityContext = this.getUIContext().getHostContext() as common.UIAbilityContext;
+    const ok: boolean = await FileActionService.shareFile(context, target.path, target.hit.name);
+    if (!ok) {
+      this.showToast('拉起系统分享失败');
+    }
+  }
+
+  /** 列表级单右键菜单打开入口：冻结目标项与多选快照，避免每行各自挂载 bindContextMenu 吃掉数 MB C++ 堆。 */
+  private openContextMenu(target: ResultItem, windowX: number, windowY: number): void {
+    this.onRowInteract();
+    const keepBatch: boolean = this.vm.isPathSelected(target.path) && this.vm.selectedItems.length > 1;
+    if (!keepBatch) {
+      this.vm.selectItem(target, false, false);
+    }
+    this.menuTarget = target;
+    this.menuBatchSnapshot = keepBatch ? this.vm.selectedItems.slice() : [];
+    this.menuAnchorX = Math.max(0, windowX - this.listOriginX);
+    this.menuAnchorY = Math.max(0, windowY - this.listOriginY);
+    this.hoveredIndex = -1;
+    this.getUIContext().animateTo({
+      duration: 160,
+      curve: Curve.EaseOut,
+    }, () => {
+      this.contextMenuPath = target.path;
+    });
+    this.menuOpen = true;
+  }
+
+  private closeContextMenu(): void {
+    const wasOpen: boolean = this.menuOpen || this.contextMenuPath.length > 0;
+    this.menuOpen = false;
+    if (this.contextMenuPath.length > 0) {
+      this.getUIContext().animateTo({
+        duration: 150,
+        curve: Curve.EaseOut,
+      }, () => {
+        this.contextMenuPath = '';
+      });
+    }
+    if (wasOpen) {
+      this.refocusWorkspaceAfterMenu();
+    }
+  }
+
+  @Builder
+  private sharedContextMenu() {
+    if (this.menuTarget !== null) {
+      ResultContextMenu({
+        isFolder: this.menuTarget.isFolder,
+        batchCount: this.menuBatchSnapshot.length,
+        onOpen: () => {
+          const t: ResultItem | null = this.menuTarget;
+          this.closeContextMenu();
+          if (t !== null) {
+            this.openTarget(t);
+          }
+        },
+        onPreview: () => {
+          const t: ResultItem | null = this.menuTarget;
+          this.closeContextMenu();
+          if (t !== null) {
+            this.previewTarget(t);
+          }
+        },
+        onLocate: () => {
+          const t: ResultItem | null = this.menuTarget;
+          this.closeContextMenu();
+          if (t !== null) {
+            this.locateTarget(t);
+          }
+        },
+        onCopyFile: () => {
+          const t: ResultItem | null = this.menuTarget;
+          this.closeContextMenu();
+          if (t !== null) {
+            this.copyFileTarget(t);
+          }
+        },
+        onCopyPath: () => {
+          const t: ResultItem | null = this.menuTarget;
+          this.closeContextMenu();
+          if (t !== null) {
+            this.copyPathTarget(t);
+          }
+        },
+        onShare: () => {
+          const t: ResultItem | null = this.menuTarget;
+          this.closeContextMenu();
+          if (t !== null) {
+            this.shareTarget(t);
+          }
+        },
+        onDelete: () => {
+          const t: ResultItem | null = this.menuTarget;
+          this.closeContextMenu();
+          if (t !== null) {
+            this.onRequestDelete(t);
+          }
+        },
+        onBatchCopy: () => {
+          const batch: ResultItem[] = this.menuBatchSnapshot.slice();
+          this.closeContextMenu();
+          if (batch.length > 0) {
+            this.onBatchCopy(batch);
+          }
+        },
+        onBatchDelete: () => {
+          const batch: ResultItem[] = this.menuBatchSnapshot.slice();
+          this.closeContextMenu();
+          if (batch.length > 0) {
+            this.onBatchDelete(batch);
+          }
+        },
+      })
     }
   }
 
@@ -61,6 +258,7 @@ export struct ResultList {
   @Monitor('scrollResetToken')
   onScrollReset(): void {
     this.hoveredIndex = -1;
+    this.menuOpen = false;
     this.contextMenuPath = '';
     this.scrollListsToTop();
     // 延迟一帧再置顶一次：确保 Repeat 完成新数组布局后视口稳稳回到第 0 项，不会停在旧锚点。
@@ -168,7 +366,8 @@ export struct ResultList {
   }
 
   build() {
-    Column() {
+    Stack({ alignContent: Alignment.TopStart }) {
+      Column() {
 
       if (!this.vm.initialized) {
         // 冷启动检查持久化授权的极短间隙，只给轻柔准备态，绝不闪现「未授权」。
@@ -549,7 +748,6 @@ export struct ResultList {
                     rowIndex: ri.index,
                     animBatch: this.vm.animBatch,
                     animBatchAt: this.vm.animBatchAt,
-                    batchItems: this.vm.selectedItems,
                     onSelect: (ctrl: boolean, shift: boolean) => {
                       this.onRowInteract();
                       this.vm.selectItem(ri.item, ctrl, shift);
@@ -561,35 +759,8 @@ export struct ResultList {
                         this.hoveredIndex = -1;
                       }
                     },
-                    onContextMenuOpen: (path: string) => {
-                      this.hoveredIndex = -1;
-                      this.getUIContext().animateTo({
-                        duration: 160,
-                        curve: Curve.EaseOut,
-                      }, () => {
-                        this.contextMenuPath = path;
-                      });
-                    },
-                    onContextMenuClose: (path: string) => {
-                      if (this.contextMenuPath !== path) {
-                        return;
-                      }
-                      this.getUIContext().animateTo({
-                        duration: 150,
-                        curve: Curve.EaseOut,
-                      }, () => {
-                        this.contextMenuPath = '';
-                      });
-                      this.refocusWorkspaceAfterMenu();
-                    },
-                    onRequestDelete: (target: ResultItem) => {
-                      this.onRequestDelete(target);
-                    },
-                    onBatchCopy: (items: ResultItem[]) => {
-                      this.onBatchCopy(items);
-                    },
-                    onBatchDelete: (items: ResultItem[]) => {
-                      this.onBatchDelete(items);
+                    onRightClick: (target: ResultItem, windowX: number, windowY: number) => {
+                      this.openContextMenu(target, windowX, windowY);
                     },
                   })
                 }
@@ -646,29 +817,13 @@ export struct ResultList {
                       rowIndex: this.vm.hits.length + 1 + simIdx,
                       animBatch: this.vm.animBatch,
                       animBatchAt: this.vm.animBatchAt,
-                      batchItems: this.vm.selectedItems,
                       onSelect: (ctrl: boolean, shift: boolean) => {
                         this.onRowInteract();
                         this.vm.selectItem(simItem, ctrl, shift);
                       },
                       onHoverChanged: (_hovered: boolean) => {},
-                      onContextMenuOpen: (path: string) => {
-                        this.contextMenuPath = path;
-                      },
-                      onContextMenuClose: (path: string) => {
-                        if (this.contextMenuPath === path) {
-                          this.contextMenuPath = '';
-                          this.refocusWorkspaceAfterMenu();
-                        }
-                      },
-                      onRequestDelete: (target: ResultItem) => {
-                        this.onRequestDelete(target);
-                      },
-                      onBatchCopy: (items: ResultItem[]) => {
-                        this.onBatchCopy(items);
-                      },
-                      onBatchDelete: (items: ResultItem[]) => {
-                        this.onBatchDelete(items);
+                      onRightClick: (target: ResultItem, windowX: number, windowY: number) => {
+                        this.openContextMenu(target, windowX, windowY);
                       },
                     })
                   }
@@ -711,9 +866,30 @@ export struct ResultList {
           .alignItems(VerticalAlign.Center)
         }
       }
+      }
+      .width('100%')
+      .height('100%')
+
+      // 列表级单一右键菜单锚点：按鼠标窗口坐标定位，避免 20~50 行各自挂载 bindContextMenu 占掉数 MB C++ 堆。
+      Row()
+        .width(1)
+        .height(1)
+        .hitTestBehavior(HitTestMode.None)
+        .position({ x: this.menuAnchorX, y: this.menuAnchorY })
+        .bindContextMenu(this.menuOpen, this.sharedContextMenu, {
+          placement: Placement.BottomLeft,
+          borderRadius: 12,
+          onDisappear: () => {
+            this.closeContextMenu();
+          },
+        })
     }
     .width('100%')
     .layoutWeight(1)
     .backgroundColor(AppColor.surface)
+    .onAreaChange((_oldVal: Area, newVal: Area) => {
+      this.listOriginX = Number(newVal.globalPosition.x ?? 0);
+      this.listOriginY = Number(newVal.globalPosition.y ?? 0);
+    })
   }
 }

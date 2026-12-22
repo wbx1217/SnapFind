@@ -214,6 +214,8 @@ export class SearchViewModel {
   private searchTimer: number = -1;
   /** 前台搜索落定 3 秒无新操作后触发轻量 `trimMmapPages()` 的防抖定时器（V6 Layer 3）。 */
   private foregroundTrimTimer: number = -1;
+  /** 页面隐藏/收至托盘 3 秒后卸载不可见列表节点与缓存，把后台常驻压到贴近空壳水平。 */
+  private hiddenReleaseTimer: number = -1;
   /** 引擎状态观察器：空间分布视图借同一条 500ms 轮询拿校准进度，不另起定时器。 */
   private statusListeners: ((status: EngineStatus) => void)[] = [];
   /** 本轮扫描的起始时刻；0 表示当前没有计时中的扫描。 */
@@ -377,6 +379,7 @@ export class SearchViewModel {
   destroy(): void {
     this.destroyed = true;
     this.cancelForegroundTrim();
+    this.cancelHiddenRelease();
     this.statusListeners = [];
     this.searchPending = false;
     this.searchInFlight = false;
@@ -1789,6 +1792,7 @@ export class SearchViewModel {
       return;
     }
     this.pageHidden = false;
+    this.cancelHiddenRelease();
     if (this.engineStarted) {
       // 隐藏期间可能已扫完/校准结束/出错：先对账一次；observeStatus 会按需转发 Treemap 并重查。
       const status: EngineStatus = SearchRepository.status();
@@ -1842,7 +1846,14 @@ export class SearchViewModel {
     }, 3_000) as number;
   }
 
-  /** 页面隐藏/退后台（P3-06）：空闲时暂停 500ms 轮询；若扫描/校准尚未结束则继续直到空闲自动停表，避免 lastIdleSyncAt 卡死。 */
+  private cancelHiddenRelease(): void {
+    if (this.hiddenReleaseTimer >= 0) {
+      clearTimeout(this.hiddenReleaseTimer);
+      this.hiddenReleaseTimer = -1;
+    }
+  }
+
+  /** 页面隐藏/退后台（P3-06）：空闲时暂停 500ms 轮询，并预约 3 秒后释放不可见列表节点树与运行期缓存。 */
   onPageHide(): void {
     if (this.destroyed) {
       return;
@@ -1852,6 +1863,30 @@ export class SearchViewModel {
     if (!this.scanning && !this.calibrating) {
       this.stopProgressPolling();
     }
+    this.cancelHiddenRelease();
+    this.hiddenReleaseTimer = setTimeout(() => {
+      this.hiddenReleaseTimer = -1;
+      if (this.destroyed || !this.pageHidden || this.scanning || this.calibrating) {
+        return;
+      }
+      // 保留 selectedPath 以便回到前台 onPageShow 静默重查时无缝恢复选中；
+      // 清空 hits/lastRawHits/similarHits/selectedItem 卸载不可见的 Repeat 列表节点树。
+      if (
+        this.hits.length > 0 ||
+        this.lastRawHits.length > 0 ||
+        this.similarHits.length > 0 ||
+        this.selectedItem !== null
+      ) {
+        this.hits = [];
+        this.resultCount = 0;
+        this.lastRawHits = [];
+        this.similarHits = [];
+        this.selectedItem = null;
+      }
+      if (!QuickLauncherCoordinator.isQuickVisible()) {
+        SearchRepository.trimMemory();
+      }
+    }, 3_000) as number;
   }
 
   /**
@@ -2209,6 +2244,8 @@ export class SearchViewModel {
     if (touched > 0) {
       hilog.info(LOG_DOMAIN, LOG_TAG, `hydrated ${touched}/${paths.length} visible rows`);
     }
+    // 水合调用 find_by_path 会按需拉入少量 `.ro` 目录页，落定 3 秒后自动轻回收。
+    this.scheduleForegroundTrim();
   }
 
   /**

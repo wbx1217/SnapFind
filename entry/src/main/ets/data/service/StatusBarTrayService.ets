@@ -1,6 +1,6 @@
 import { common } from '@kit.AbilityKit';
 import { BusinessError, emitter } from '@kit.BasicServicesKit';
-import { image } from '@kit.ImageKit';
+import lazy { image } from '@kit.ImageKit';
 import { statusBarManager } from '@kit.StatusBarExtensionKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { LOG_DOMAIN } from '../../common/constants/AppConfig';
@@ -189,11 +189,21 @@ export class StatusBarTrayService {
       this.adding = true;
       const whiteIcon = await this.decodeIcon(context, $r('app.media.tray_icon_white').id);
       const blackIcon = await this.decodeIcon(context, $r('app.media.tray_icon_black').id);
+      const releaseIcons = (): void => {
+        if (whiteIcon) {
+          whiteIcon.release().catch(() => {});
+        }
+        if (blackIcon) {
+          blackIcon.release().catch(() => {});
+        }
+      };
       if (seq !== this.opSeq) {
-        // 更新请求已接管/已销毁：不能改动它的 adding 状态。
+        // 更新请求已接管/已销毁：释放临时 PixelMap，且不能改动新请求的 adding 状态。
+        releaseIcons();
         return false;
       }
       if (!whiteIcon || !blackIcon) {
+        releaseIcons();
         this.adding = false;
         this.addAttempted = false;
         this.lastError = '托盘图标加载失败';
@@ -237,6 +247,9 @@ export class StatusBarTrayService {
           this.cleanupPendingStaleIcon(context);
         }
         return false;
+      } finally {
+        // addToStatusBar 已通过 IPC 序列化图标像素，注册结束后立即释放本地 PixelMap ashmem。
+        releaseIcons();
       }
     });
   }

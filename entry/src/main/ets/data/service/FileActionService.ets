@@ -3,10 +3,10 @@ import { unifiedDataChannel, uniformDataStruct, uniformTypeDescriptor } from '@k
 import { window } from '@kit.ArkUI';
 import { BusinessError, pasteboard } from '@kit.BasicServicesKit';
 import { fileIo, fileUri } from '@kit.CoreFileKit';
-import { fileManagerService } from '@kit.FileManagerServiceKit';
+import lazy { fileManagerService } from '@kit.FileManagerServiceKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
-import { filePreview } from '@kit.PreviewKit';
-import { harmonyShare, systemShare } from '@kit.ShareKit';
+import lazy { filePreview } from '@kit.PreviewKit';
+import lazy { harmonyShare, systemShare } from '@kit.ShareKit';
 import { LOG_DOMAIN, LOG_TAG } from '../../common/constants/AppConfig';
 
 export type TrashResult = 'ok' | 'not_found' | 'no_permission' | 'unsupported' | 'failed';

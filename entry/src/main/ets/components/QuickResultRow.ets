@@ -131,7 +131,7 @@ export struct QuickResultRow {
     .onClick(() => {
       this.onPrimaryOpen();
     })
-    .bindContextMenu(this.rowContextMenu(), ResponseType.RightClick, {
+    .bindContextMenu(this.rowContextMenu, ResponseType.RightClick, {
       borderRadius: 12,
       aboutToAppear: () => {
         this.onHoverSelect();

@@ -852,6 +852,8 @@ fn open_and_validate_ro(ro_path: PathBuf, expected_ro_id: u64) -> Option<Validat
         entries.as_slice(),
         pinyin_masks.as_slice(),
     )?;
+    // 校验完成后立即通知内核卸下只读映射干净页（OS Page Cache 仍保留热页，避免 60~70MB 滞留进程 PSS）。
+    guard.advise_dontneed();
 
     Some(ValidatedRo {
         guard,
@@ -1046,6 +1048,8 @@ fn open_and_validate_meta(
     if sentinel_count != big_ids.len() {
         return None;
     }
+    // 校验完成后立即卸下 `.meta` 干净页，避免整表哨兵扫描后 9~10MB 滞留进程 PSS。
+    guard.advise_dontneed();
 
     let meta_store = MetaStore::from_mapped(
         guard,

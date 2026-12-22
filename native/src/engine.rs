@@ -71,9 +71,12 @@ fn purge_allocator_pages() {
             }
         });
         if let Some(f) = mallopt_fn {
-            // OpenHarmony musl `<malloc.h>`：`M_PURGE = -101`（释放 jemalloc/scudo 闲置页给 OS）。
+            // OpenHarmony NDK `<malloc.h>` 官方公开常量：`M_FLUSH_THREAD_CACHE = -1002`；
+            // 同步兼容旧版内部 `M_PURGE = -101`（不支持时安全返回 0）。
+            const OHOS_M_FLUSH_THREAD_CACHE: libc::c_int = -1002;
             const OHOS_M_PURGE: libc::c_int = -101;
             unsafe {
+                let _ = f(OHOS_M_FLUSH_THREAD_CACHE, 0);
                 let _ = f(OHOS_M_PURGE, 0);
             }
         }
@@ -471,6 +474,7 @@ impl SearchEngine {
         if changed_dirs.is_empty() {
             prev_store.release_dir_metas();
             self.index.finish_probe(gen, false);
+            self.trim_mmap_pages();
             crate::log_info!(
                 "probe gen={} unchanged dirs={} in {}ms",
                 gen,
@@ -583,6 +587,7 @@ impl SearchEngine {
         }
         prev_store.release_dir_metas();
         self.index.finish_probe(gen, any_changed);
+        self.trim_mmap_pages();
         crate::log_info!(
             "probe gen={} patched_dirs={} changed={} in {}ms",
             gen,

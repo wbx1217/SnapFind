@@ -5,7 +5,6 @@ import { kindSymbol, kindSymbolColors } from '../common/util/FileKindIcon';
 import { buildHighlightSegments } from '../common/util/HighlightUtils';
 import { ResultItem } from '../data/model/ResultItem';
 import { FileActionService } from '../data/service/FileActionService';
-import { ResultContextMenu } from './ResultContextMenu';
 
 /**
  * 桌面级单条搜索结果行（macOS Finder / Linear 风格）：
@@ -23,27 +22,14 @@ export struct ResultRow {
   @Param rowIndex: number = 0;
   @Param animBatch: number = 0;
   @Param animBatchAt: number = 0;
-  /** 当前列表多选集合：仅当本行已选中且 > 1 项时，右键按值快照该集合弹出批量菜单，防后台刷新串行误操作。 */
-  @Param batchItems: ResultItem[] = [];
   @Event onSelect: (ctrl: boolean, shift: boolean) => void = (_ctrl: boolean, _shift: boolean): void => {};
   @Event onHoverChanged: (hovered: boolean) => void = (): void => {};
-  @Event onContextMenuOpen: (path: string) => void = (): void => {};
-  @Event onContextMenuClose: (path: string) => void = (): void => {};
-  @Event onRequestDelete: (item: ResultItem) => void = (_item: ResultItem): void => {};
-  @Event onBatchCopy: (items: ResultItem[]) => void = (_items: ResultItem[]): void => {};
-  @Event onBatchDelete: (items: ResultItem[]) => void = (_items: ResultItem[]): void => {};
+  @Event onRightClick: (item: ResultItem, windowX: number, windowY: number) => void = (
+    _item: ResultItem, _windowX: number, _windowY: number
+  ): void => {};
 
   @Local hovered: boolean = false;
   private lastClickAt: number = 0;
-  private activeMenuPath: string = '';
-
-  aboutToDisappear(): void {
-    if (this.activeMenuPath.length > 0) {
-      const closingPath: string = this.activeMenuPath;
-      this.activeMenuPath = '';
-      this.onContextMenuClose(closingPath);
-    }
-  }
 
   @Monitor('item')
   onItemChanged(): void {
@@ -75,106 +61,6 @@ export struct ResultRow {
     if (!ok) {
       this.showToast(target.isFolder ? '打开文件夹失败' : '未找到可打开此文件的应用');
     }
-  }
-
-  private async previewNow(target: ResultItem = this.item): Promise<void> {
-    if (target.isFolder) {
-      return;
-    }
-    if (target.failed || !FileActionService.fileExists(target.path)) {
-      this.showToast('文件不存在，可能已被移动或删除');
-      return;
-    }
-    const context: common.UIAbilityContext = this.getUIContext().getHostContext() as common.UIAbilityContext;
-    const ok: boolean = await FileActionService.previewFile(context, target.path, target.hit.name);
-    if (!ok) {
-      this.showToast('该文件类型暂不支持系统快速预览');
-    }
-  }
-
-  private async locateNow(target: ResultItem = this.item): Promise<void> {
-    if (target.failed || !FileActionService.fileExists(target.path)) {
-      this.showToast(target.isFolder ? '文件夹不存在，可能已被移动或删除' : '文件不存在，可能已被移动或删除');
-      return;
-    }
-    const context: common.UIAbilityContext = this.getUIContext().getHostContext() as common.UIAbilityContext;
-    const ok: boolean = await FileActionService.locateParent(context, target.path, target.isFolder);
-    if (!ok) {
-      this.showToast('打开所在目录失败');
-    }
-  }
-
-  private async copyFileNow(target: ResultItem = this.item): Promise<void> {
-    const msg: string = await FileActionService.copyFileWithMessage(target.path, target.isFolder, target.failed);
-    this.showToast(msg);
-  }
-
-  private async copyPathNow(target: ResultItem = this.item): Promise<void> {
-    const ok: boolean = await FileActionService.copyPath(target.path);
-    this.showToast(ok ? '已复制文件路径' : '复制路径失败');
-  }
-
-  private async shareNow(target: ResultItem = this.item): Promise<void> {
-    if (target.isFolder) {
-      return;
-    }
-    if (target.failed || !FileActionService.fileExists(target.path)) {
-      this.showToast('文件不存在，可能已被移动或删除');
-      return;
-    }
-    const context: common.UIAbilityContext = this.getUIContext().getHostContext() as common.UIAbilityContext;
-    const ok: boolean = await FileActionService.shareFile(context, target.path, target.hit.name);
-    if (!ok) {
-      this.showToast('拉起系统分享失败');
-    }
-  }
-
-  @Builder
-  private rowContextMenu() {
-    // 通过按值传参快照菜单弹出时的目标项与批量集合，防止后台扫描/水合修改列表导致误操作其他文件。
-    this.rowContextMenuFor(
-      this.item,
-      this.selected && this.batchItems.length > 1 ? this.batchItems.slice() : []
-    )
-  }
-
-  @Builder
-  private rowContextMenuFor(target: ResultItem, batchSnapshot: ResultItem[]) {
-    ResultContextMenu({
-      isFolder: target.isFolder,
-      batchCount: batchSnapshot.length,
-      onOpen: () => {
-        this.openNow(target);
-      },
-      onPreview: () => {
-        this.previewNow(target);
-      },
-      onLocate: () => {
-        this.locateNow(target);
-      },
-      onCopyFile: () => {
-        this.copyFileNow(target);
-      },
-      onCopyPath: () => {
-        this.copyPathNow(target);
-      },
-      onShare: () => {
-        this.shareNow(target);
-      },
-      onDelete: () => {
-        this.onRequestDelete(target);
-      },
-      onBatchCopy: () => {
-        if (batchSnapshot.length > 0) {
-          this.onBatchCopy(batchSnapshot);
-        }
-      },
-      onBatchDelete: () => {
-        if (batchSnapshot.length > 0) {
-          this.onBatchDelete(batchSnapshot);
-        }
-      },
-    })
   }
 
   /** 拖拽浮窗：通透毛玻璃胶囊（多色文件图标 + 文件名），与全应用设计语言统一。 */
@@ -221,18 +107,27 @@ export struct ResultRow {
         .flexShrink(0)
 
         Column({ space: 2 }) {
-          Text() {
-            ForEach(buildHighlightSegments(this.item.hit.name, this.item.ranges),
-              (segment: HighlightSegment, idx: number) => {
-                Span(segment.text)
-                  .fontColor(segment.highlight ? AppColor.textEmphasize : AppColor.textPrimary)
-                  .fontWeight(segment.highlight ? FontWeight.Bold : (this.isActive() ? FontWeight.Medium : FontWeight.Regular))
-              },
-              (segment: HighlightSegment, idx: number) => `${idx}_${segment.highlight ? 1 : 0}_${segment.text}`)
+          if (this.item.ranges.length === 0) {
+            Text(this.item.hit.name)
+              .fontSize(13.5)
+              .fontWeight(this.isActive() ? FontWeight.Medium : FontWeight.Regular)
+              .fontColor(AppColor.textPrimary)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+          } else {
+            Text() {
+              ForEach(buildHighlightSegments(this.item.hit.name, this.item.ranges),
+                (segment: HighlightSegment, idx: number) => {
+                  Span(segment.text)
+                    .fontColor(segment.highlight ? AppColor.textEmphasize : AppColor.textPrimary)
+                    .fontWeight(segment.highlight ? FontWeight.Bold : (this.isActive() ? FontWeight.Medium : FontWeight.Regular))
+                },
+                (segment: HighlightSegment, idx: number) => `${idx}_${segment.highlight ? 1 : 0}_${segment.text}`)
+            }
+            .fontSize(13.5)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
           }
-          .fontSize(13.5)
-          .maxLines(1)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
 
           Text(this.item.parentDir)
             .fontSize(AppText.caption)
@@ -324,23 +219,10 @@ export struct ResultRow {
         this.buildDragPill(target);
       };
     })
-    .bindContextMenu(this.rowContextMenu(), ResponseType.RightClick, {
-      borderRadius: 12,
-      aboutToAppear: () => {
-        this.activeMenuPath = this.item.path;
-        // 若当前处于多选态且右键命中已选行，保留多选集合；右键未选行则折叠为单选（对齐 Finder/Explorer）。
-        if (!(this.selected && this.batchItems.length > 1)) {
-          this.onSelect(false, false);
-        }
-        this.onContextMenuOpen(this.activeMenuPath);
-      },
-      aboutToDisappear: () => {
-        const closingPath: string = this.activeMenuPath;
-        this.activeMenuPath = '';
-        if (closingPath.length > 0) {
-          this.onContextMenuClose(closingPath);
-        }
-      },
+    .onMouse((event: MouseEvent) => {
+      if (event.button === MouseButton.Right && event.action === MouseAction.Release) {
+        this.onRightClick(this.item, event.windowX, event.windowY);
+      }
     })
   }
 }
